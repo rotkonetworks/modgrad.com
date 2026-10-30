@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show } from 'solid-js';
+import LiveChase from '@/views/LiveChase';
 import { f32 } from '@/lib/fmt';
 import { themeVersion } from '@/lib/theme';
 import { S, runsVersion, selection, arrayOf, err, runVersion } from '@/stores/runs';
@@ -17,6 +18,8 @@ const [failOnly, setFailOnly] = createSignal(false);
 const [failK, setFailK] = createSignal<number | null>(null); // null = the last tick
 const [logScale, setLogScale] = createSignal(false);
 const [playing, setPlaying] = createSignal(false);
+/** live: run a trained brain in the page (views/LiveChase); `?brain=<url>` opens it with that brain */
+const [live, setLive] = createSignal(new URLSearchParams(location.search).has('brain'));
 
 /** the bench's eval-kind order, when the config does not carry one (rl-* kinds after these) */
 const KIND_ORDER = ['own', 'hard-own', 'gold', 'blank', 'wrong'];
@@ -99,7 +102,13 @@ export default function ChaseView() {
 
   return (
     <section class="chaseview">
-      <h2>Chase replay</h2>
+      <h2>Chase {live() ? 'live' : 'replay'}</h2>
+      <div class="controls modes" role="group" aria-label="chase mode">
+        <button type="button" classList={{ on: !live() }} aria-pressed={!live()} title="replay a bench dump (C27_DUMP) imported as a run" onClick={() => setLive(false)}>replay</button>
+        <button type="button" classList={{ on: live() }} aria-pressed={live()} title="load a trained brain (.brain, C27_SAVE) and run it here on any question" onClick={() => { stop(); setLive(true); }}>live</button>
+      </div>
+      <Show when={live()}><LiveChase /></Show>
+      <Show when={!live()}>
       <Show when={runs().length} fallback={
         <div class="note">No run with chase arrays. Import a C27_DUMP file: <code>MODGRAD_URL=&lt;server&gt; python3 benchmarks/obs_feed.py chase dump_c27f/CHAINN_seed0.jsonl --result result_c27f_seed0.txt</code> (arrays <code>chase/&lt;kind&gt;/scores</code> [questions x ticks x lines] and <code>chase/&lt;kind&gt;/hops</code>).</div>
       }>
@@ -173,6 +182,7 @@ export default function ChaseView() {
           </>
         )}</Show>
         <div class="grid chasegrid" ref={box} />
+      </Show>
       </Show>
     </section>
   );

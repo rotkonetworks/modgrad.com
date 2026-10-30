@@ -434,3 +434,15 @@ table.ptable td.act button, table.ptable td.act a.btnlink { font: 11px var(--mon
 .chaseview button.mini.on { background: var(--accent-soft); border-color: var(--accent); }
 .chaseview .chasecol { display: flex; flex-direction: column; gap: 10px; width: 100%; max-width: 540px; }
 .chaseview .chasewrap { overflow-x: auto; max-width: 100%; }
+/* chase live (views/LiveChase) */
+.chaseview .modes button { font: 11px var(--mono); padding: 1px 8px; }
+.chaseview .modes button.on { background: var(--accent-soft); border-color: var(--accent); font-weight: 600; }
+.livechase label.drop { border: 1px dashed var(--rule); padding: 2px 6px; }
+.livechase details.tokedit { margin: 2px 0 8px; font-size: 12px; }
+.livechase details.tokedit summary { cursor: pointer; color: var(--muted); }
+.livechase table.tokens { width: auto; margin: 4px 0; }
+.livechase table.tokens td { padding: 1px 4px; }
+.livechase input.tok { width: 5.2em; font: 11px var(--mono); }
+.livechase input.tok.changed { border-color: var(--accent); background: var(--accent-soft); }
+.livechase .note.bad { color: var(--accent); }
+.livechase input[type=file] { max-width: 220px; }

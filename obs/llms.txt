@@ -44,10 +44,10 @@ and never paste a token into a tracked file.
 Binaries: `modgrad` (CLI and MCP server) and `modgrad-server` (HTTP API, dashboard).
 If `modgrad --version` works, they are installed; skip this step.
 No prebuilt binaries yet; install from https://github.com/rotkonetworks/modgrad.com
-(Rust >= 1.85):
+(Rust >= 1.89):
 
-    cargo install --git https://github.com/rotkonetworks/modgrad.com modgrad-obs          # -> modgrad
-    cargo install --git https://github.com/rotkonetworks/modgrad.com modgrad-obs-server   # -> modgrad-server
+    cargo install --locked --git https://github.com/rotkonetworks/modgrad.com modgrad-obs          # -> modgrad
+    cargo install --locked --git https://github.com/rotkonetworks/modgrad.com modgrad-obs-server   # -> modgrad-server
     pip install "git+https://github.com/rotkonetworks/modgrad.com#subdirectory=clients/python"   # optional: import modgrad as wandb
 
 A running server serves a one-screen quickstart for its own URL at `<server>/llms.txt`

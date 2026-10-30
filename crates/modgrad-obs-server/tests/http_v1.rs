@@ -414,7 +414,7 @@ async fn a_cold_client_is_led_to_the_quickstart() {
         let (c, _, body) = get_with(&app, path, &[("x-forwarded-proto", "https"), ("x-forwarded-host", "modgrad.com"), ("x-forwarded-prefix", "/app")]).await;
         assert_eq!(c, StatusCode::OK);
         assert!(body.contains("export MODGRAD_URL=https://modgrad.com/app ") && body.contains("https://modgrad.com/app/api/v1/runs/exp1/finish"), "{body}");
-        assert!(body.contains("cargo install --git https://github.com/rotkonetworks/modgrad.com modgrad-obs"));
+        assert!(body.contains("cargo install --locked --git https://github.com/rotkonetworks/modgrad.com modgrad-obs"));
     }
     // /docs: HTML for browsers, the same text for curl
     let (_, h, page) = get_with(&app, "/docs", &[("accept", BROWSER)]).await;
@@ -487,4 +487,19 @@ async fn text_with_finish_ends_the_run() {
     send(&app, "POST", "/api/v1/runs/e/text", Some(&tok), "step 1 loss 1\n").await;
     let (c, v) = send(&app, "POST", "/api/v1/runs/e/text?finish=1", Some(&tok), "").await;
     assert_eq!((c, v["finished"].clone()), (StatusCode::OK, json!(true)), "{v}");
+}
+
+#[tokio::test]
+async fn without_anonymous_projects_the_quickstart_asks_for_a_token() {
+    let root = tmp("noanon");
+    let (ingest, read) = open(&root, IngestConfig::default()).unwrap();
+    let auth = Auth::open(&root, AuthConfig { anon_projects: false, ..Default::default() }).unwrap();
+    let app = router(AppState::new(ingest, read, None, auth));
+    let (c, _, body) = get_with(&app, "/", &[]).await;
+    assert_eq!(c, StatusCode::OK);
+    assert!(body.contains("Anonymous projects are off") && body.contains("http://obs.test/account") && !body.contains("/api/v1/projects"), "{body}");
+    assert!(body.contains("2. Send metrics.") && body.contains("http://obs.test/pipe.py"));
+    // and the API agrees
+    let (c, _) = send(&app, "POST", "/api/v1/projects", None, "").await;
+    assert_eq!(c, StatusCode::FORBIDDEN);
 }

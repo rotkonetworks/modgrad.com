@@ -537,6 +537,11 @@ impl Auth {
         self.cfg.dev
     }
 
+    /// `POST /api/v1/projects` issues anonymous projects (no `--no-anon`).
+    pub fn anon_projects(&self) -> bool {
+        self.cfg.anon_projects
+    }
+
     /// Prune, then write the whole store (tmp + rename, mode 0600).
     pub(crate) fn persist(&self, db: &mut Db) -> io::Result<()> {
         db.prune(modgrad_obs::now_unix());

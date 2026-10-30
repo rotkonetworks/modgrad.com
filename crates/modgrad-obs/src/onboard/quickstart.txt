@@ -32,8 +32,8 @@ QUICKSTART (curl and python3 are enough; no account, no install)
      curl -s "{base}/api/v1/runs/anon-myproj-<hex>/exp1/history?keys=loss"
 
 5. The CLI `modgrad` (optional; wrap, tail, MCP server). No prebuilt binaries yet:
-     cargo install --git https://github.com/rotkonetworks/modgrad.com modgrad-obs
-   (Rust >= 1.85; installs `modgrad`. The server is package modgrad-obs-server.)
+     cargo install --locked --git https://github.com/rotkonetworks/modgrad.com modgrad-obs
+   (Rust >= 1.89; installs `modgrad`. The server is package modgrad-obs-server.)
 
 More: {base}/api/v1 (full API reference, plain text) · {base}/skill.md (a Claude
 Code skill: add modgrad logging to any repo) · {base}/docs (this page for people).

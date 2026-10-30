@@ -26,7 +26,7 @@ export default function Waiting() {
         <div class="live-wait" role="status">
           <div><b>Listening</b> for {what()}. Graphs appear here when the first row arrives.</div>
           <For each={blocks}>{([label, text]) => (<><div><b>{label}</b></div><pre>{text}</pre></>)}</For>
-          <div class="dim">{token ? 'This token writes to this board; keep it to yourself. Anyone with this page URL can read the board.' : dev ? 'Dev server: writes need no token.' : 'Use the token that came with this board (POST /api/v1/projects issues one).'} The CLI: cargo install --git https://github.com/rotkonetworks/modgrad.com modgrad-obs. Quickstart: <a href={`${origin}/docs`}>docs</a>.</div>
+          <div class="dim">{token ? 'This token writes to this board; keep it to yourself. Anyone with this page URL can read the board.' : dev ? 'Dev server: writes need no token.' : 'Use the token that came with this board (POST /api/v1/projects issues one).'} The CLI: cargo install --locked --git https://github.com/rotkonetworks/modgrad.com modgrad-obs. Quickstart: <a href={`${origin}/docs`}>docs</a>.</div>
         </div>
       );
     }}</Show>

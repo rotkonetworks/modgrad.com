@@ -24,7 +24,10 @@ def main():
     every = 5.0
     if "--every" in args:
         i = args.index("--every")
-        every = float(args[i + 1])
+        try:
+            every = max(0.5, float(args[i + 1]))
+        except (IndexError, ValueError):
+            sys.exit("modgrad: --every takes seconds, e.g. --every 5")
         del args[i:i + 2]
     if len(args) != 1:
         sys.exit(__doc__)

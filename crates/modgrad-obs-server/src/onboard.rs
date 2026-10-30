@@ -11,7 +11,7 @@ use axum::extract::State as AxState;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use modgrad_obs::onboard::{PIPE_PY, QUICKSTART, SKILL_MD, render};
+use modgrad_obs::onboard::{PIPE_PY, SKILL_MD, render};
 
 const TEXT: &str = "text/plain; charset=utf-8";
 
@@ -33,7 +33,7 @@ pub fn add_help_link(r: &mut Response, base: &str) {
 /// The quickstart for a request with headers `h`.
 pub fn quickstart(st: &AppState, h: &HeaderMap) -> Response {
     let base = st.base_url(h);
-    let mut r = ([(header::CONTENT_TYPE, TEXT)], render(QUICKSTART, &base)).into_response();
+    let mut r = ([(header::CONTENT_TYPE, TEXT)], modgrad_obs::onboard::quickstart(&base, st.auth.anon_projects())).into_response();
     add_help_link(&mut r, &base);
     r
 }
@@ -62,7 +62,7 @@ async fn docs(AxState(st): AxState<AppState>, h: HeaderMap) -> Response {
     }
     let base = st.base_url(&h);
     let b = esc(&base);
-    let body = esc(&render(QUICKSTART, &base));
+    let body = esc(&modgrad_obs::onboard::quickstart(&base, st.auth.anon_projects()));
     let page = format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

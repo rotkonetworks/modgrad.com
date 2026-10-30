@@ -10,28 +10,30 @@ QUICKSTART (curl and python3 are enough; no account, no install)
    token's project: run "exp1" is stored as "anon-myproj-<hex>/exp1".
 
 2. Send metrics. Pick one.
-   wrap  (needs the CLI, see 5; also samples CPU/GPU and spools if offline):
-     modgrad run --server $MODGRAD_URL --token $MODGRAD_TOKEN --name exp1 -- python train.py
-   pipe  (stdlib Python, streams every 5 s, finishes the run at EOF):
+   wrap  (stdlib Python; runs your command, streams every 5 s, records its exit code):
      curl -fsSo modgrad_pipe.py {base}/pipe.py
-     python -u train.py 2>&1 | python3 modgrad_pipe.py exp1
+     python3 modgrad_pipe.py exp1 -- python -u train.py
+   10-second demo (open the board URL first and watch the curve grow):
+     python3 modgrad_pipe.py demo -- python3 -uc "import time,math;[print(f'step {s} loss {math.exp(-s/5):.4f}') or time.sleep(0.5) for s in range(20)]"
+   pipe  (any producer; no exit code): python -u train.py 2>&1 | python3 modgrad_pipe.py exp1
+   cli   (see 5; also samples CPU/GPU, spools offline): modgrad run --name exp1 -- python train.py
    code  (one POST per logging step, any language):
      curl -sX POST {base}/api/v1/runs/exp1/log -H "Authorization: Bearer $MODGRAD_TOKEN" -d '{"step": 10, "loss": 0.52}'
-     requests.post(f"{URL}/api/v1/runs/exp1/log", json={"step": step, "loss": loss}, headers={"Authorization": f"Bearer {TOKEN}"}, timeout=5)
-   wrap and pipe parse printed lines: "step 10 loss 0.52 acc 7.5%", "loss=0.52 lr=3e-4",
-   "[epoch 2/10] train_loss: 0.45", HF Trainer dicts, tqdm postfixes. Use python -u
-   (or PYTHONUNBUFFERED=1), or Python holds output back in 8 KB blocks. Units are dropped:
-   "7.5%" is stored as 7.5. Text values are skipped and listed under "ignored".
+   Printed lines that parse: "step 10 loss 0.52 acc 7.5%", "loss=0.52 lr=3e-4", "[epoch 2/10]
+   train_loss: 0.45", HF Trainer dicts, tqdm postfixes. Keys: printed names are lower-cased
+   with spaces and "-" as "_" ("Train Loss" -> train_loss); JSON keys are kept as sent, nested
+   objects joined with "/" ({"train": {"loss": 1}} -> train/loss). "7.5%" is stored as 7.5;
+   text values are skipped and listed under "ignored". Unbuffered Python: -u or PYTHONUNBUFFERED=1.
 
-3. Finish, or the run shows "running" forever. wrap and pipe do it for you; otherwise:
+3. Finish, or the run shows "running" forever. wrap, pipe and cli do it; otherwise:
      curl -sX POST {base}/api/v1/runs/exp1/finish -H "Authorization: Bearer $MODGRAD_TOKEN" -d '{"exit_code": 0}'
    or in the last write: {"rows": [...], "finish": true} to .../log, or .../text?finish=1.
 
 4. Verify, then give the user the board URL from step 1.
      curl -s "{base}/api/index?project=anon-myproj-<hex>"     -> runs, last_step, finished
-     curl -s "{base}/api/v1/runs/anon-myproj-<hex>/exp1/history?keys=loss"
+     curl -s "{base}/api/v1/runs/anon-myproj-<hex>/exp1/history"   (?keys=loss for one; an unknown key lists the real ones)
 
-5. The CLI `modgrad` (optional; wrap, tail, MCP server). No prebuilt binaries yet:
+5. The CLI `modgrad` (optional; cli door, tail, MCP server). No prebuilt binaries yet:
      cargo install --locked --git https://github.com/rotkonetworks/modgrad.com modgrad-obs
    (Rust >= 1.89; installs `modgrad`. The server is package modgrad-obs-server.)
 

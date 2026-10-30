@@ -503,3 +503,24 @@ async fn without_anonymous_projects_the_quickstart_asks_for_a_token() {
     let (c, _) = send(&app, "POST", "/api/v1/projects", None, "").await;
     assert_eq!(c, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn unknown_history_keys_list_the_real_ones() {
+    let (app, _) = app("keys", true);
+    send(&app, "POST", "/api/v1/runs/k/text", None, "step 1 Train Loss 0.5 val-acc 7%\n").await;
+    // the name as printed: 404 with the run's keys and the likely match
+    let (c, e) = send(&app, "GET", "/api/v1/runs/k/history?keys=train%20loss", None, "").await;
+    assert_eq!(c, StatusCode::NOT_FOUND, "{e}");
+    let msg = e["error"].as_str().unwrap();
+    assert!(msg.contains(r#""train loss" (did you mean "train_loss"?)"#) && msg.contains("its keys: train_loss, val_acc"), "{msg}");
+    for k in ["example", "help", "message"] {
+        assert!(e[k].is_string(), "{k}: {e}");
+    }
+    // some known, some not: the data, and which keys were not found
+    let (c, v) = send(&app, "GET", "/api/v1/runs/k/history?keys=train_loss,nope", None, "").await;
+    assert_eq!(c, StatusCode::OK);
+    assert_eq!((v["columns"]["train_loss"].clone(), v["unknown_keys"].clone(), v["keys"].clone()), (json!([0.5]), json!(["nope"]), json!(["train_loss", "val_acc"])), "{v}");
+    // known keys only: no extra fields
+    let (_, v) = send(&app, "GET", "/api/v1/runs/k/history?keys=val_acc", None, "").await;
+    assert!(v.get("unknown_keys").is_none() && v["columns"]["val_acc"] == json!([7.0]), "{v}");
+}

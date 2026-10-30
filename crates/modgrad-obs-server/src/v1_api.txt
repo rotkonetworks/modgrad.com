@@ -68,8 +68,12 @@ Write
       ?finish=1 finishes the run after this body (the last batch of a stream).
       Streaming: POST new lines every few seconds (each body whole lines); a
       stepless line at the start of a body gets "next", so print the step on
-      every metric line. GET /pipe.py does this from a pipe:
+      every metric line. GET /pipe.py does this, wrapping a command (records
+      its exit code) or reading a pipe:
+        python3 modgrad_pipe.py my-run -- python -u train.py
         python -u train.py 2>&1 | python3 modgrad_pipe.py my-run
+      Printed names become keys lower-cased, spaces and "-" as "_"
+      ("Train Loss" -> train_loss).
       Response: {"run", "dashboard", "lines", "rows", "unparsed", "unparsed_sample", "finished"}
 
   POST /api/v1/runs/<id>/samples
@@ -104,6 +108,8 @@ Read
   GET /api/index[?project=<p>]                    run list (same schema as the static index.json)
   GET /api/v1/runs/<id>/history?keys=a,b&from=&to=&stride=
                                                   {"steps", "t", "columns": {key: [...]}}
+      Keys the run does not have: 404 listing its keys when none exist, else
+      "unknown_keys" and "keys" (all of the run's keys) in the reply.
   GET /api/v1/runs/<id>/config | /summary | /events
   GET /api/v1/runs/<id>/samples?from=&to=&key=&limit=
                                                   {"samples": [...newest limit (default 5000)...],

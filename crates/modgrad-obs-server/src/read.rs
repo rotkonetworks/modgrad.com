@@ -43,6 +43,9 @@ pub struct HistoryBlock {
     pub t: Vec<f64>,
     /// One column per key, `NaN` where a row lacks the key.
     pub columns: Vec<(String, Vec<f64>)>,
+    /// Every metric key the run has (for telling a caller which asked-for
+    /// keys do not exist).
+    pub known: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,7 +126,8 @@ fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
         }
         ReadRequest::History { run, keys, range, stride } => {
             let rd = load(commit(snap, &run)?)?;
-            let keys = if keys.is_empty() { rd.metric_keys() } else { keys };
+            let known = rd.metric_keys();
+            let keys = if keys.is_empty() { known.clone() } else { keys };
             // merge rows by step (later wins), as the static export does
             let mut rows: std::collections::BTreeMap<u64, (f64, std::collections::BTreeMap<&str, f64>)> = Default::default();
             for r in &rd.metrics {
@@ -142,7 +146,7 @@ fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
             let n = rows.len();
             let stride = stride.max(1);
             let pick: Vec<usize> = (0..n).filter(|i| i % stride == 0 || i + 1 == n).collect();
-            let mut b = HistoryBlock { steps: Vec::new(), t: Vec::new(), columns: keys.iter().map(|k| (k.clone(), Vec::new())).collect() };
+            let mut b = HistoryBlock { steps: Vec::new(), t: Vec::new(), columns: keys.iter().map(|k| (k.clone(), Vec::new())).collect(), known };
             for i in pick {
                 let (s, (t, m)) = &rows[i];
                 b.steps.push(*s);

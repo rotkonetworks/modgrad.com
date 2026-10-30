@@ -18,8 +18,8 @@ export default function Waiting() {
       // same three ways, same order and wording as the quickstart (GET /llms.txt)
       const blocks: [string, string][] = [
         ['Ask your coding agent', `Add modgrad logging to this repo. Read ${origin}/llms.txt first (or install the skill: ${origin}/skill.md). Server: ${origin}${dev ? '' : '  Token: ' + tok}  Run: ${run}`],
-        ['Or wrap your training command (modgrad CLI)', `modgrad run --server ${origin}${dev ? '' : ' --token ' + tok} --name ${run} -- python train.py`],
-        ['Or pipe its output (curl + python3, nothing to install)', `curl -fsSo modgrad_pipe.py ${origin}/pipe.py\npython -u train.py 2>&1 | ${env}python3 modgrad_pipe.py ${run}`],
+        ['Or wrap your training command (curl + python3, nothing to install)', `curl -fsSo modgrad_pipe.py ${origin}/pipe.py\n${env}python3 modgrad_pipe.py ${run} -- python -u train.py`],
+        ['Or with the modgrad CLI', `modgrad run --server ${origin}${dev ? '' : ' --token ' + tok} --name ${run} -- python train.py`],
         ['Or send rows from code, then finish the run', `curl -X POST ${origin}/api/v1/runs/${run}/log${dev ? '' : ` -H "Authorization: Bearer ${tok}"`} -d '{"step": 1, "loss": 0.5}'\ncurl -X POST ${origin}/api/v1/runs/${run}/finish${dev ? '' : ` -H "Authorization: Bearer ${tok}"`}`],
       ];
       return (

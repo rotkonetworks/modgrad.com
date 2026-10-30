@@ -360,7 +360,13 @@ pub(crate) async fn history(AxState(st): AxState<AppState>, Path(run): Path<Stri
     st.guard(&h, &run)?;
     let keys: Vec<String> = q.get("keys").map(|k| k.split(',').filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default();
     let stride = q.get("stride").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let asked = !keys.is_empty();
     let ReadResponse::History(b) = read(&st, ReadRequest::History { run: run.clone(), keys, range: range_of(&q), stride }).await? else { return Err(ApiError::NotFound) };
+    // asked-for keys the run does not have: an error when none exist, else listed
+    let unknown: Vec<&str> = b.columns.iter().map(|(k, _)| k.as_str()).filter(|k| asked && !b.known.iter().any(|x| x == k)).collect();
+    if !unknown.is_empty() && unknown.len() == b.columns.len() && !b.known.is_empty() {
+        return Err(ApiError::Teach { status: StatusCode::NOT_FOUND, error: unknown_keys_message(&run, &unknown, &b.known), example: r#"curl "$OBS/api/v1/runs/my-project/my-run/history"   # no ?keys= returns every key"# });
+    }
     if wants_frames(&h) {
         let n = b.steps.len();
         let mut frames = vec![
@@ -373,7 +379,39 @@ pub(crate) async fn history(AxState(st): AxState<AppState>, Path(run): Path<Stri
         return Ok(frames_response(wire::encode(&frames, json!({ "run": run }))));
     }
     let cols: serde_json::Map<String, Value> = b.columns.iter().map(|(k, c)| (k.clone(), json!(c.iter().map(|&v| jnum(v)).collect::<Vec<_>>()))).collect();
-    ok_json(json!({ "run": run, "steps": b.steps, "t": b.t.iter().map(|&v| jnum(v)).collect::<Vec<_>>(), "columns": cols }))
+    let mut v = json!({ "run": run, "steps": b.steps, "t": b.t.iter().map(|&v| jnum(v)).collect::<Vec<_>>(), "columns": cols });
+    if !unknown.is_empty() {
+        v["unknown_keys"] = json!(unknown);
+        v["keys"] = json!(b.known);
+        v["note"] = json!(unknown_keys_message(&run, &unknown, &b.known));
+    }
+    ok_json(v)
+}
+
+/// How a printed name becomes a key, for matching a caller's guess:
+/// lower case, runs of anything but `[a-z0-9/.]` -> `_`.
+fn key_shape(k: &str) -> String {
+    let mut out = String::new();
+    for c in k.trim().chars().map(|c| c.to_ascii_lowercase()) {
+        if c.is_ascii_alphanumeric() || c == '/' || c == '.' {
+            out.push(c);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// "run r has no key "train loss" (did you mean "train_loss"?); its keys: …"
+fn unknown_keys_message(run: &str, unknown: &[&str], known: &[String]) -> String {
+    let guesses: Vec<String> = unknown.iter().map(|u| match known.iter().find(|k| key_shape(k) == key_shape(u)) {
+        Some(k) => format!("{u:?} (did you mean {k:?}?)"),
+        None => format!("{u:?}"),
+    }).collect();
+    const MAX: usize = 50;
+    let list: Vec<&str> = known.iter().take(MAX).map(String::as_str).collect();
+    let more = if known.len() > MAX { format!(" … and {} more", known.len() - MAX) } else { String::new() };
+    format!("run {run} has no key {}; its keys: {}{more}. Printed names become keys in lower case with spaces and '-' as '_' (\"train loss\" -> train_loss); JSON keys are kept as sent, nested objects joined with '/'", guesses.join(", "), list.join(", "))
 }
 
 /// Same schema as the static `metrics/<key>.json`. `?max_points=N` picks

@@ -23,6 +23,8 @@ const STEP1_SIGNED_IN: &str = "1. Token. Anonymous projects are off on this serv
 ";
 
 /// `template` with every `{base}` replaced by `base` (no trailing `/`).
+/// Every `{base}` in a template is the placeholder, so code in them must
+/// not name a variable `base` inside an f-string.
 pub fn render(template: &str, base: &str) -> String {
     template.replace("{base}", base.trim_end_matches('/'))
 }
@@ -53,6 +55,7 @@ mod tests {
         let off = quickstart("https://o.example", false);
         assert!(off.contains("Anonymous projects are off") && !off.contains("POST https://o.example/api/v1/projects") && off.contains("\n\n2. Send metrics."), "{off}");
         assert_eq!(quickstart("https://o.example", true), render(QUICKSTART, "https://o.example"));
+        assert_eq!(PIPE_PY.matches("{base}").count(), 2, "pipe.py: only the docstring and the URL default");
         assert!(SKILL_MD.starts_with("---\nname: modgrad\ndescription: "));
     }
 }

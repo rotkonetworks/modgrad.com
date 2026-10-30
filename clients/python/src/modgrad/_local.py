@@ -194,6 +194,18 @@ class LocalRun:
             cfg["config"].update(patch)
             _replace(p, _pretty(cfg))
 
+    def update_meta_extra(self, patch: Dict[str, Any]) -> None:
+        """Merge into config.json's `meta.extra` (display name, tags, notes set after init)."""
+        with self._lock:
+            p = self.dir / "config.json"
+            cfg = json.loads(p.read_text("utf-8"))
+            meta = cfg.get("meta") if isinstance(cfg.get("meta"), dict) else {}
+            extra = meta.get("extra") if isinstance(meta.get("extra"), dict) else {}
+            extra.update(patch)
+            meta["extra"] = extra
+            cfg["meta"] = meta
+            _replace(p, _pretty(cfg))
+
     def _write_summary(self, finished: bool) -> None:
         e = self.elapsed()
         v: Dict[str, Any] = {"summary": self.summary, "elapsed_s": _r6(e)}

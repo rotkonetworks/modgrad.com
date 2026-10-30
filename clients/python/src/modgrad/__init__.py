@@ -11,7 +11,11 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from ._run import DEFAULT_URL, AlertLevel, Config, Error, Run, Summary, init, parse_parent
-from ._types import Artifact, Audio, Histogram, Html, Image, Object3D, Table, Tensor, Video
+from ._types import Audio, Graph, Histogram, Html, Image, Molecule, Object3D, Plotly, Table, Tensor, Video
+from ._artifact import Artifact
+from ._api import Api
+from ._sweep import agent, controller, sweep
+from . import errors, plot, sdk, util, wandb_run  # noqa: F401  (W&B module paths)
 
 __version__ = "0.1.0"
 
@@ -72,9 +76,18 @@ def watch_grads(model: Any, every: int = 100, run: Optional[Run] = None, prefix:
     return _wg(model, every=every, run=run, prefix=prefix)
 
 
-def save(*a: Any, **k: Any) -> List[str]:
-    """No-op: files are not uploaded yet."""
-    return []
+def save(glob_str: Optional[str] = None, base_path: Optional[str] = None, policy: str = "live") -> List[str]:
+    """`run.save` on the current run (see `Run.save`)."""
+    return _need_run("save").save(glob_str, base_path, policy)
+
+
+def require(*a: Any, **k: Any) -> None:
+    """Accepted and ignored (`wandb.require("core")`, `"service"`)."""
+    return None
+
+
+def restore(name: str, run_path: Optional[str] = None, replace: bool = False, root: Optional[str] = None) -> Any:
+    raise Error("restore() is not supported: the server does not store files yet")
 
 
 def login(*a: Any, **k: Any) -> bool:
@@ -92,15 +105,23 @@ def teardown(*a: Any, **k: Any) -> None:
 
 
 def log_artifact(artifact: Any, *a: Any, **k: Any) -> Any:
-    return artifact
+    return _need_run("log_artifact").log_artifact(artifact, *a, **k)
 
 
 def use_artifact(artifact: Any, *a: Any, **k: Any) -> Any:
-    return artifact
+    return _need_run("use_artifact").use_artifact(artifact, *a, **k)
 
 
 def log_model(*a: Any, **k: Any) -> None:
-    return None
+    return _need_run("log_model").log_model(*a, **k)
+
+
+def use_model(name: str) -> str:
+    return _need_run("use_model").use_model(name)
+
+
+def link_model(*a: Any, **k: Any) -> None:
+    return _need_run("link_model").link_model(*a, **k)
 
 
 def mark_preempting() -> None:
@@ -118,14 +139,41 @@ termwarn = termerror = termlog
 
 
 class Settings(dict):
-    """Accepted and ignored (`wandb.Settings(...)`)."""
+    """`wandb.Settings(...)`: `mode` and `project` are used by `init(settings=)`;
+    the rest is accepted and ignored. Values read back as attributes."""
 
     def __init__(self, **kw: Any):
         super().__init__(**kw)
 
+    def __getattr__(self, k: str) -> Any:
+        return self.get(k)
+
+
+def _alias_wandb() -> None:
+    """Make `import wandb` give this module, so integrations that import wandb
+    themselves (HF `report_to="wandb"`, Lightning `WandbLogger`) log here once a
+    script has done `import modgrad as wandb`. Only when `wandb` is not imported
+    yet; MODGRAD_WANDB_ALIAS=0 turns it off. When the real wandb package is not
+    installed, `importlib.metadata` also reports a `wandb` distribution, because
+    Lightning checks the installed version before importing it."""
+    import os
+    import sys
+
+    if os.environ.get("MODGRAD_WANDB_ALIAS", "1").lower() in ("0", "false", "no", "off") or "wandb" in sys.modules:
+        return
+    for name in ("", ".sdk", ".sdk.lib", ".sdk.lib.config_util", ".sdk.wandb_run", ".wandb_run", ".plot", ".util", ".errors"):
+        sys.modules["wandb" + name] = sys.modules[__name__ + name]
+    from . import _compat
+
+    _compat.install_metadata()
+
+
+_alias_wandb()
+
 
 __all__ = [
     "init", "log", "finish", "run", "config", "summary", "define_metric", "alert", "AlertLevel", "event", "watch", "unwatch",
-    "watch_grads", "save", "login", "Histogram", "Table", "Tensor", "Image", "Audio", "Video", "Html", "Object3D", "Artifact",
-    "Run", "Config", "Summary", "Settings", "Error", "DEFAULT_URL", "parse_parent",
+    "watch_grads", "save", "login", "require", "restore", "Histogram", "Table", "Tensor", "Image", "Audio", "Video", "Html", "Object3D",
+    "Molecule", "Plotly", "Graph", "Artifact", "log_artifact", "use_artifact", "log_model", "use_model", "link_model", "Api", "sweep",
+    "agent", "controller", "plot", "util", "errors", "Run", "Config", "Summary", "Settings", "Error", "DEFAULT_URL", "parse_parent",
 ]

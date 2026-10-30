@@ -421,8 +421,21 @@ async fn create(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> Ap
     Ok((if a.created { StatusCode::CREATED } else { StatusCode::OK }, axum::Json(v)).into_response())
 }
 
-async fn new_project(AxState(st): AxState<AppState>, h: HeaderMap) -> ApiResult {
-    let p = st.auth.new_anon_project().map_err(ApiError::Auth)?;
+pub const EX_PROJECT: &str = r#"curl -X POST "$OBS/api/v1/projects" -d '{"name": "my-experiments"}'   # -> anon-my-experiments-<16 hex>; the body is optional"#;
+
+/// `POST /api/v1/projects`, body optional: `{"name": "coldstart"}` makes
+/// `anon-coldstart-<16 hex>` (the random part keeps it unlisted).
+async fn new_project(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> ApiResult {
+    let teach = |e: String| ApiError::Teach { status: StatusCode::BAD_REQUEST, error: e, example: EX_PROJECT };
+    let label = match parse_body(&body)? {
+        Value::Null => None,
+        Value::Object(o) => match o.iter().find(|(k, _)| k.as_str() != "name") {
+            Some((k, _)) => return Err(teach(format!("{k:?} is not a field here; the only one is \"name\" (optional)"))),
+            None => str_field(&o, "name")?.filter(|n| !n.trim().is_empty()).map(|n| crate::auth::anon_label(&n).map_err(teach)).transpose()?,
+        },
+        other => return Err(teach(format!("the body is optional; if sent it is {{\"name\": \"...\"}}, got {other}"))),
+    };
+    let p = st.auth.new_anon_project_named(label.as_deref()).map_err(ApiError::Auth)?;
     let base = st.base_url(&h);
     let v = json!({
         "project": p.project,
@@ -474,12 +487,16 @@ async fn post_dispatch(AxState(st): AxState<AppState>, Path(path): Path<String>,
             let (mut records, lines, unparsed) = parse_text(text);
             let rows = records.len();
             let keep_unparsed = q.get("events").is_some_and(|v| v == "unparsed");
+            let finish = q.get("finish").is_some_and(|v| matches!(v.as_str(), "" | "1" | "true" | "yes"));
             if keep_unparsed {
                 records.extend(unparsed.iter().map(|l| Record::Event { step: AUTO_STEP, t: None, text: l.chars().take(2000).collect() }));
             }
             // always sent, so even a body with no metric lines creates the run
             send(IngestRequest::Rows { run: req_run.clone(), records }, &mut req_run).await?;
-            json!({ "lines": lines, "rows": rows, "unparsed": unparsed.len(), "unparsed_sample": unparsed.iter().take(3).collect::<Vec<_>>(), "unparsed_stored_as_events": keep_unparsed })
+            if finish {
+                send(IngestRequest::Finish { run: req_run.clone(), summary: Value::Null }, &mut req_run).await?;
+            }
+            json!({ "lines": lines, "rows": rows, "unparsed": unparsed.len(), "unparsed_sample": unparsed.iter().take(3).collect::<Vec<_>>(), "unparsed_stored_as_events": keep_unparsed, "finished": finish })
         }
         "samples" => {
             let records = parse_samples(&parse_body(&body)?)?;

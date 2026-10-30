@@ -1207,3 +1207,4 @@ pub use sink::{OpenSink, RunAt, Sink};
 pub mod textlog;
 pub mod mcp;
 pub mod net;
+pub mod onboard;

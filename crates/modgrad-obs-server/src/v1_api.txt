@@ -7,10 +7,15 @@ Bodies are JSON whatever the Content-Type, so plain `curl -d` works. NDJSON
 
 Quick start (no account)
 ------------------------
-  curl -X POST $OBS/api/v1/projects
-      -> {"project": "anon-…", "token": "obsp_…", "board": "<url>", "claim": "<url>", "expires_unix": …}
+  The one-screen version, with this server's URL filled in: GET /llms.txt
+  (also /docs/quickstart.txt; /docs for people; /skill.md, a Claude Code skill;
+  /pipe.py, a stdlib streaming pipe).
+  curl -X POST $OBS/api/v1/projects -d '{"name": "coldstart"}'
+      -> {"project": "anon-coldstart-…", "token": "obsp_…", "board": "<url>", "claim": "<url>", "expires_unix": …}
   curl -X POST $OBS/api/v1/runs/my-run/log -H "Authorization: Bearer $MODGRAD_TOKEN" -d '{"loss": 0.52}'
       -> {"run": "anon-…/my-run", "created": true, "dashboard": "<url>", "rows": 1, …}
+  curl -X POST $OBS/api/v1/runs/my-run/finish -H "Authorization: Bearer $MODGRAD_TOKEN"
+      a run shows "running" until it is finished (or use "finish": true / ?finish=1)
   Open the board URL; the graph updates live.
 
 Tokens
@@ -27,7 +32,10 @@ Tokens
 Write
 -----
   POST /api/v1/projects
-      New anonymous project. No body, no auth.
+      New anonymous project. No auth. Body optional: {"name": "coldstart"} names it
+      anon-coldstart-<16 hex> (1-24 of a-z 0-9 -; "_", "." and spaces become "-",
+      upper case is lowered); without a name it is anon-<16 hex>. The random part
+      is what keeps it unlisted.
 
   POST /api/v1/runs/<id>/log
       Log to run <id>. The run is created on first write (no create call needed).
@@ -41,7 +49,8 @@ Write
                  "_step" (W&B) is accepted too. Must be a non-negative integer.
         t        optional seconds since run start; default = server arrival time.
         values   numbers, or numeric strings ("3.4", "7.5%", "1e-3"); null, "nan",
-                 "inf" are stored as gaps; true/false = 1/0.
+                 "inf" are stored as gaps; true/false = 1/0. Units are dropped:
+                 "7.5%" is stored as 7.5.
                  Nested objects are flattened with "/": {"train": {"loss": 1}} -> "train/loss".
                  {"histogram": {"edges": [...], "counts": [...]}} and
                  {"tensor": {"shape": [...], "data": [...]}} are arrays.
@@ -56,7 +65,12 @@ Write
       "[epoch 2/10] train_loss: 0.45", tqdm postfixes, {'loss': 0.4} dicts).
       A line without a step takes the last step seen in the same body, else "next".
       ?events=unparsed also stores the lines without metrics as events.
-      Response: {"run", "dashboard", "lines", "rows", "unparsed", "unparsed_sample"}
+      ?finish=1 finishes the run after this body (the last batch of a stream).
+      Streaming: POST new lines every few seconds (each body whole lines); a
+      stepless line at the start of a body gets "next", so print the step on
+      every metric line. GET /pipe.py does this from a pipe:
+        python -u train.py 2>&1 | python3 modgrad_pipe.py my-run
+      Response: {"run", "dashboard", "lines", "rows", "unparsed", "unparsed_sample", "finished"}
 
   POST /api/v1/runs/<id>/samples
       Text samples (generations) for SFT/RL/eval. Creates the run like .../log.
@@ -73,6 +87,9 @@ Write
 
   POST /api/v1/runs/<id>/finish
       Optional body: an object merged into the run summary, e.g. {"exit_code": 0}.
+      Until a run is finished (here, "finish" in a log envelope, ?finish=1 on
+      .../text, the end of `modgrad run`, or EOF on the SSH door) the dashboard
+      and the index show it as running.
 
   POST /api/v1/runs
       Explicit create, optional: {"name"?, "project"?, "config"?, "meta"?: {"git", "hostname", …}}.

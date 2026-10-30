@@ -221,8 +221,13 @@ jobs:
               podman logs --tail 50 ${{ env.APP_CONTAINER }}
               exit 1
             fi
-            curl -fs http://127.0.0.1:${{ env.CONTAINER_PORT }}/app/ | grep -q 'id="app"' || {
+            # `/` answers curl's */* with the plain-text quickstart; ask for HTML like a browser
+            curl -fs -H 'Accept: text/html' http://127.0.0.1:${{ env.CONTAINER_PORT }}/app/ | grep -q 'id="app"' || {
               echo "modgrad-app dashboard not served at /app/"
+              exit 1
+            }
+            curl -fs http://127.0.0.1:${{ env.CONTAINER_PORT }}/app/llms.txt | grep -q 'QUICKSTART' || {
+              echo "modgrad-app quickstart not served at /app/llms.txt"
               exit 1
             }
 

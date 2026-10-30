@@ -364,6 +364,21 @@ pub enum Cred {
     Project(String),
 }
 
+/// Normalise a requested label for an anonymous project: lower case, with
+/// `_`, `.` and spaces read as `-`; then 1 to 24 of `a-z 0-9 -`, starting
+/// with a letter or digit. The `Err` says what is allowed.
+pub fn anon_label(name: &str) -> Result<String, String> {
+    let l: String = name.trim().chars().map(|c| match c {
+        '_' | '.' | ' ' => '-',
+        c => c.to_ascii_lowercase(),
+    }).collect();
+    let l = l.trim_end_matches('-').to_string();
+    let ok = (1..=24).contains(&l.len())
+        && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && l.as_bytes()[0].is_ascii_alphanumeric();
+    if ok { Ok(l) } else { Err(format!("project name {name:?} must be 1 to 24 of a-z 0-9 '-' (starting with a letter or digit); it becomes anon-<name>-<16 hex>")) }
+}
+
 /// A freshly issued anonymous project.
 #[derive(Debug, Clone)]
 pub struct AnonProject {
@@ -552,12 +567,18 @@ impl Auth {
         Ok(t)
     }
 
-    /// A fresh `anon-<16 hex>` name, if anonymous projects are allowed.
-    fn anon_name(&self) -> Result<String, AuthError> {
+    /// A fresh `anon-<16 hex>` name (`anon-<label>-<16 hex>` with a label
+    /// from [`anon_label`]), if anonymous projects are allowed. The random
+    /// part is always there: the name is what keeps the project unlisted.
+    fn anon_name(&self, label: Option<&str>) -> Result<String, AuthError> {
         if !self.cfg.anon_projects {
             return Err(AuthError::Forbidden("anonymous projects are disabled on this server".into()));
         }
-        Ok(format!("{ANON_PREFIX}{}", random_hex(8).map_err(store_err)?))
+        let hex = random_hex(8).map_err(store_err)?;
+        Ok(match label {
+            Some(l) => format!("{ANON_PREFIX}{l}-{hex}"),
+            None => format!("{ANON_PREFIX}{hex}"),
+        })
     }
 
     /// When an anonymous token issued now expires (None = never).
@@ -569,7 +590,14 @@ impl Auth {
     /// Issue an anonymous project: `anon-<16 hex>`, a project token, and a
     /// claim token (for attaching it to an account later).
     pub fn new_anon_project(&self) -> Result<AnonProject, AuthError> {
-        let project = self.anon_name()?;
+        self.new_anon_project_named(None)
+    }
+
+    /// [`Auth::new_anon_project`] with a readable label:
+    /// `anon-<label>-<16 hex>`; `label` is normalised by [`anon_label`].
+    pub fn new_anon_project_named(&self, label: Option<&str>) -> Result<AnonProject, AuthError> {
+        let label = label.map(anon_label).transpose().map_err(AuthError::Forbidden)?;
+        let project = self.anon_name(label.as_deref())?;
         let token = format!("obsp_{}", random_hex(24).map_err(store_err)?);
         let claim = format!("obsc_{}", random_hex(24).map_err(store_err)?);
         let expires_unix = self.anon_expiry();
@@ -604,7 +632,7 @@ impl Auth {
                 return Ok((p.clone(), false));
             }
         }
-        let project = self.anon_name();
+        let project = self.anon_name(None);
         let mut db = self.db.write().unwrap();
         // fill in the line of a key migrated from v1
         if let Some(line) = public_key {

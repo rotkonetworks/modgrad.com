@@ -116,13 +116,14 @@ impl IntoResponse for ApiError {
         use crate::error::StateError as S;
         use crate::v1::{EX_CREATE, EX_LOG, EX_TOKEN};
         const EX_READ: &str = r#"curl "$OBS/api/index"   # lists runs; then GET /api/runs/<id with / as %2F>/metrics/<key>"#;
+        const EX_START: &str = r#"curl "$OBS/llms.txt"   # quickstart: get a token, send metrics, finish, verify; full API: curl "$OBS/api/v1""#;
         const EX_PRIVATE: &str = r#"curl "$OBS/api/v1/runs/my-project/my-run/history" -H "Authorization: Bearer $MODGRAD_TOKEN""#;
         let (code, msg, example) = match &self {
             ApiError::Private { project, signed_out: true } => (StatusCode::UNAUTHORIZED, format!("project {project:?} is private: sign in as its owner, or send a token for it (Authorization: Bearer obsp_…)"), EX_PRIVATE),
             ApiError::Private { project, signed_out: false } => (StatusCode::FORBIDDEN, format!("project {project:?} is private and this session or token does not cover it"), EX_PRIVATE),
             ApiError::Teach { status, error, example } => (*status, error.clone(), *example),
             ApiError::Bad(m) => (StatusCode::BAD_REQUEST, m.clone(), EX_LOG),
-            ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into(), EX_READ),
+            ApiError::NotFound => (StatusCode::NOT_FOUND, "not found; new here? GET /llms.txt is the quickstart".into(), EX_START),
             ApiError::Auth(e @ (AuthError::Unauthorized | AuthError::Expired)) => (StatusCode::UNAUTHORIZED, e.to_string(), EX_TOKEN),
             ApiError::Auth(e @ AuthError::Forbidden(_)) => (StatusCode::FORBIDDEN, e.to_string(), EX_LOG),
             ApiError::Auth(e @ AuthError::Conflict(_)) => (StatusCode::CONFLICT, e.to_string(), EX_CREATE),
@@ -135,7 +136,7 @@ impl IntoResponse for ApiError {
             ApiError::Ingest(e @ IngestError::Timeout) => (StatusCode::GATEWAY_TIMEOUT, format!("{e}; retry after a short backoff"), EX_LOG),
             ApiError::Ingest(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), EX_LOG),
         };
-        let help = "GET /api/v1 for the API reference ($OBS is the server URL, $MODGRAD_TOKEN your token)";
+        let help = "start with GET /llms.txt (quickstart); GET /api/v1 is the full API reference ($OBS is the server URL, $MODGRAD_TOKEN your token)";
         let mut body = json!({ "error": msg, "example": example, "help": help, "message": format!("{msg}\nExample: {example}\nHelp: {help}") });
         if let ApiError::Private { signed_out, .. } = &self {
             body["code"] = json!(if *signed_out { "signed_out" } else { "forbidden" });
@@ -453,8 +454,14 @@ fn content_type(p: &std::path::Path) -> &'static str {
 const APP_PATHS: &[&str] = &["login", "account"];
 
 async fn static_file(AxState(st): AxState<AppState>, uri: Uri, h: HeaderMap) -> ApiResult {
-    let Some(root) = &st.static_dir else { return Err(ApiError::NotFound) };
     let rel = uri.path().trim_start_matches('/');
+    // `/` for a client that did not ask for HTML (curl, agents' fetchers):
+    // the plain-text quickstart; browsers get the app, which links to it too
+    let root_page = rel.is_empty();
+    if root_page && (st.static_dir.is_none() || crate::onboard::wants_text(&h)) {
+        return Ok(crate::onboard::quickstart(&st, &h));
+    }
+    let Some(root) = &st.static_dir else { return Err(ApiError::NotFound) };
     // `/`: the obs root's dashboard.html, or the app's own index.html (obs/web/dist)
     let rel = if !rel.is_empty() && !APP_PATHS.contains(&rel) { rel } else if root.join("dashboard.html").is_file() { "dashboard.html" } else { "index.html" };
     // a store root served as files: its runs and boards read like the API
@@ -470,7 +477,13 @@ async fn static_file(AxState(st): AxState<AppState>, uri: Uri, h: HeaderMap) -> 
     let full = root.join(path);
     let bytes = tokio::task::spawn_blocking(move || std::fs::read(&full).map(|b| (b, full))).await.map_err(|e| ApiError::Bad(e.to_string()))?;
     match bytes {
-        Ok((b, full)) => Ok(([(header::CONTENT_TYPE, content_type(&full))], Body::from(b)).into_response()),
+        Ok((b, full)) => {
+            let mut r = ([(header::CONTENT_TYPE, content_type(&full))], Body::from(b)).into_response();
+            if root_page {
+                crate::onboard::add_help_link(&mut r, &st.base_url(&h));
+            }
+            Ok(r)
+        }
         Err(_) => Err(ApiError::NotFound),
     }
 }
@@ -491,6 +504,7 @@ pub fn router(st: AppState) -> Router {
             .route("/api/runs/:run/finish", post(finish));
     }
     r.merge(crate::v1::routes())
+        .merge(crate::onboard::routes())
         .merge(crate::portal::routes(st.clone()))
         .route("/api/runs/:run/config", get(config))
         .route("/api/runs/:run/summary", get(summary))

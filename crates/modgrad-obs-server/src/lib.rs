@@ -25,6 +25,7 @@ pub mod ingest;
 pub mod live;
 pub mod mail;
 pub mod mcp_http;
+pub mod onboard;
 pub mod portal;
 pub mod read;
 #[cfg(feature = "ssh")]

@@ -7,6 +7,7 @@ import { openPopover, setPaletteOpen, railOpen, setRailOpen } from '@/stores/ui'
 import Panel, { CHIP_LABEL } from '@/components/Panel';
 import Rail from '@/components/Rail';
 import Inspector from '@/components/Inspector';
+import SummaryPanel from '@/components/SummaryPanel';
 import Anomalies, { anomaliesOpen, setAnomaliesOpen } from '@/components/Anomalies';
 
 let fileInput!: HTMLInputElement;
@@ -92,6 +93,7 @@ export default function BoardView() {
         <BoardToolbar />
         <BoardFilterLine />
         <Anomalies />
+        <For each={board.summaries || []}>{(s) => <SummaryPanel spec={s} />}</For>
         <div class="bcanvas" data-canvas="board" aria-label="board">
           <For each={board.panels}>{(p) => (
             <Show when={focusId() !== p.id} fallback={<div class="bnew">"{titleOf(p)}" is open in the focus view</div>}>

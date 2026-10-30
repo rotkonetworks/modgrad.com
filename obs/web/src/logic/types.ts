@@ -1,4 +1,5 @@
 // Shapes shared across the app: index.json / api/index run entries, the board, query results.
+import type { SummarySpec } from '@/logic/summaries';
 
 export type Scalar = string | number | boolean | null;
 export interface MetricInfo { file?: string; n: number }
@@ -43,7 +44,7 @@ export interface Panel { id: string; title: string; q: string; view: PanelView }
 /** where a run started, set in the browser (Runs view) for runs that never declared it; the
  *  query engine reads it as the run's config parent_run / parent_step / stage (query.rs "Lineage") */
 export interface Lineage { parent: string; step?: number | null; stage?: string | null }
-export interface Board { version: number; panels: Panel[]; lineage?: Record<string, Lineage> }
+export interface Board { version: number; panels: Panel[]; lineage?: Record<string, Lineage>; summaries?: SummarySpec[] }
 
 // ------------------------------------------------------------ query engine (query.rs)
 export interface Chip { kind: string; text: string; letter?: string | null; entry: number | null }

@@ -329,6 +329,12 @@ table.evals { border-collapse: collapse; font-size: 12px; }
 table.evals th, table.evals td { padding: 2px 8px; border-bottom: 1px solid var(--rule); white-space: nowrap; text-align: left; vertical-align: bottom; }
 table.evals th { background: var(--bg); font: 600 11px var(--mono); }
 table.evals th button.th { border: 0; background: none; font: 600 11px var(--mono); padding: 0; text-align: left; display: flex; flex-direction: column; }
+.sumpanel { border: 1px solid var(--rule); padding: 6px 8px; margin: 0 0 10px; }
+.sumhead { font: 12px var(--mono); margin-bottom: 4px; }
+.sumbody { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
+.sumchart { flex: 1 1 420px; min-width: 0; max-width: 720px; }
+.sumpanel .evalwrap { flex: 1 1 420px; }
+.sumpanel td .sd { color: var(--muted); font-size: 10px; }
 table.evals th .em { font-weight: 400; color: var(--muted); }
 table.evals th.ecol { min-width: 128px; }
 table.evals th button.add { font: 10px var(--mono); padding: 0 4px; line-height: 14px; display: block; margin-top: 2px; }

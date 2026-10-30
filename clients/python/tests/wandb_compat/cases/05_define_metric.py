@@ -17,8 +17,9 @@ def main():
 def check(ctx):
     r = ctx.run("compat", "defmetric")
     s = r.summary if r else {}
+    # wandb 0.31 offline (measured): summary {'val/loss': {'min': 0.3}, 'val/acc': {'max': 0.8}, 'epoch': 2}
     return [
-        ("summary='min'", s.get("val/loss") == 0.3 or s.get("val/loss.min") == 0.3, str({k: v for k, v in s.items() if k.startswith("val")})),
-        ("summary='max'", s.get("val/acc") == 0.8 or s.get("val/acc.max") == 0.8, ""),
+        ("summary='min'", s.get("val/loss") == {"min": 0.3}, str({k: v for k, v in s.items() if k.startswith("val")})),
+        ("summary='max'", s.get("val/acc") == {"max": 0.8}, ""),
         ("step_metric recorded", "epoch" in str(r.config) + str(r.extra) + str(r.event_texts()) if r else False, "nowhere in config/meta/events"),
     ]

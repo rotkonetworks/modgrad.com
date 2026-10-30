@@ -10,7 +10,8 @@
 //!   hand out signed upload URLs into the run file store (`crate::files`);
 //!   `Viewer`, `ServerFeaturesQuery` and a few lookups get minimal answers.
 //!   `wandb.Api()` reads are `crate::wandb_read`; artifact lookups and
-//!   downloads (`use_artifact`) `crate::wandb_artifacts`. Anything else is a
+//!   downloads (`use_artifact`) `crate::wandb_artifacts`; sweeps and their
+//!   agents `crate::wandb_sweep`. Anything else is a
 //!   GraphQL error naming the operation.
 //! * `POST /files/<entity>/<project>/<run>/file_stream`: history lines
 //!   (`_step` = step, `_runtime` = t, inline histograms), the summary file,
@@ -387,7 +388,7 @@ async fn bucket(st: &AppState, id: &str, proj: &str, entity: &str, resume: bool)
 /// `meta.extra` fields an UpsertBucket sets (only the non-null ones).
 fn meta_patch(v: &Value, proj: &str) -> Map<String, Value> {
     let mut m = Map::new();
-    for (var, key) in [("displayName", "display_name"), ("groupName", "group"), ("notes", "notes"), ("jobType", "job_type"), ("sweep", "sweep"), ("program", "program")] {
+    for (var, key) in [("displayName", "display_name"), ("groupName", "group"), ("notes", "notes"), ("jobType", "job_type"), ("sweep", "sweep_id"), ("program", "program")] {
         if let Some(s) = str_var(v, var) {
             m.insert(key.into(), json!(s));
         }
@@ -674,17 +675,23 @@ async fn graphql(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> R
         "CreateArtifactManifest" | "UpdateArtifactManifest" => artifact_manifest(&st, &c, &v, &base, &op).await,
         "CreateArtifactFiles" => create_artifact_files(&st, &c, &v, &base).await,
         "CommitArtifact" => commit_artifact(&st, &c, &v).await,
-        other => match crate::wandb_read::dispatch(&st, &c, other, &v, query, &base).await {
-            Some(d) => d,
-            None => match crate::wandb_artifacts::dispatch(&st, &c, other, &v, &base).await {
+        other => {
+            let d = match crate::wandb_read::dispatch(&st, &c, other, &v, query, &base).await {
+                Some(d) => Some(d),
+                None => match crate::wandb_artifacts::dispatch(&st, &c, other, &v, &base).await {
+                    Some(d) => Some(d),
+                    None => crate::wandb_sweep::dispatch(&st, &c, other, &v).await,
+                },
+            };
+            match d {
                 Some(d) => d,
                 None => {
-                let shown: String = query.chars().take(400).collect();
-                tracing::info!(op = other, query = %shown, "wandb: unsupported GraphQL operation");
+                    let shown: String = query.chars().take(400).collect();
+                    tracing::info!(op = other, query = %shown, "wandb: unsupported GraphQL operation");
                     return gql_err(StatusCode::OK, format!("modgrad-obs: the W&B operation {other:?} is not supported by this server"));
                 }
-            },
-        },
+            }
+        }
     };
     match data {
         Ok(d) => axum::Json(json!({ "data": d })).into_response(),

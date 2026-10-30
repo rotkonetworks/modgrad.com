@@ -36,6 +36,7 @@ pub mod v1;
 pub mod wandb;
 pub mod wandb_artifacts;
 pub mod wandb_read;
+pub mod wandb_sweep;
 pub mod webauthn;
 pub mod wire;
 

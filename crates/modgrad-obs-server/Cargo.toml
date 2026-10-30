@@ -34,6 +34,8 @@ png = "0.17"
 flate2 = "1"
 # W&B run filters' $regex (finite-automaton matching: linear time, no backtracking)
 regex = "1"
+# wandb.sweep() sends its config as YAML (pure Rust; aliases are not expanded)
+yaml-rust2 = { version = "0.10", default-features = false }
 # passkey CBOR
 ciborium = "=0.2.2"
 ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }

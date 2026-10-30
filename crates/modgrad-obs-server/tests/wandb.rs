@@ -38,6 +38,13 @@ fn app(tag: &str) -> App {
     App { r: router(AppState::new(ingest, read, Some(root.clone()), auth)), root, p, q }
 }
 
+impl App {
+    /// The router and p's token, for closures that outlive a borrow.
+    fn clone_r(&self) -> (Router, String) {
+        (self.r.clone(), self.p.clone())
+    }
+}
+
 fn basic(t: &str) -> String {
     format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("api:{t}")))
 }
@@ -204,9 +211,9 @@ async fn auth_is_required_and_scoped() {
     assert_eq!(r["data"]["upsertBucket"]["bucket"]["name"], "..-..-q-x");
     assert!(!a.root.join("runs/q").exists());
     // unsupported operations are GraphQL errors, not empty successes
-    let (c, r) = gql(&a, &a.p, "UpsertSweep", json!({})).await;
+    let (c, r) = gql(&a, &a.p, "DeleteRun", json!({})).await;
     assert_eq!(c, StatusCode::OK);
-    assert!(r["errors"][0]["message"].as_str().unwrap().contains("UpsertSweep"));
+    assert!(r["errors"][0]["message"].as_str().unwrap().contains("DeleteRun"));
     // bodies are bounded
     let big = vec![b' '; modgrad_obs_server::wandb::MAX_GQL + 10];
     let (c, _, _) = raw(&a.r, "POST", "/graphql", Some(basic(&a.p)), &[], big).await;
@@ -578,5 +585,89 @@ async fn artifacts_resolve_and_download() {
     for (op, vars) in [("FetchArtifactManifest", json!({ "id": a0 })), ("ArtifactByID", json!({ "id": a0 })), ("UseArtifact", json!({ "projectName": "q", "runName": "x", "artifactID": a0 }))] {
         let (c, r) = q(&a, &a.q, op, "{}", vars).await;
         assert_eq!(c, StatusCode::FORBIDDEN, "{op}: {r}");
+    }
+}
+
+// ------------------------------------------------------------- sweeps
+
+#[tokio::test]
+async fn sweeps_hand_out_the_grid_then_exit() {
+    let a = app("sweep");
+    let yaml = "method: grid\nmetric:\n  goal: minimize\n  name: loss\nparameters:\n  bs:\n    value: 16\n  lr:\n    values:\n    - 0.1\n    - 0.01\n    - 0.001\n";
+    let (c, r) = gql(&a, &a.p, "UpsertSweep", json!({ "id": null, "config": yaml, "entityName": "p", "projectName": "p" })).await;
+    assert_eq!(c, StatusCode::OK, "{r}");
+    let sweep = r["data"]["upsertSweep"]["sweep"]["name"].as_str().unwrap().to_string();
+    let sweep_gid = r["data"]["upsertSweep"]["sweep"]["id"].as_str().unwrap().to_string();
+    assert_eq!(r["data"]["upsertSweep"]["sweep"]["project"]["name"], "p");
+    // the store is a dot directory: never served
+    assert!(a.root.join(format!(".wandb-sweeps/p/{sweep}.json")).is_file());
+    assert_eq!(raw(&a.r, "GET", &format!("/.wandb-sweeps/p/{sweep}.json"), None, &[], vec![]).await.0, StatusCode::NOT_FOUND);
+    let (c, r) = gql(&a, &a.p, "CreateAgent", json!({ "host": "box", "projectName": "p", "entityName": "p", "sweep": sweep })).await;
+    assert_eq!(c, StatusCode::OK, "{r}");
+    let agent = r["data"]["createAgent"]["agent"]["id"].as_str().unwrap().to_string();
+    let beat = |run_state: Value| {
+        let (a, agent) = (&a, agent.clone());
+        async move {
+            let (c, r) = gql(a, &a.p, "Heartbeat", json!({ "id": agent, "metrics": "{}", "runState": run_state.to_string() })).await;
+            assert_eq!(c, StatusCode::OK, "{r}");
+            serde_json::from_str::<Value>(r["data"]["agentHeartbeat"]["commands"].as_str().unwrap()).unwrap()
+        }
+    };
+    let mut lrs = vec![];
+    for _ in 0..3 {
+        let cmd = beat(json!({})).await;
+        assert_eq!(cmd[0]["type"], "run", "{cmd}");
+        assert_eq!(cmd[0]["args"]["bs"]["value"], 16);
+        lrs.push(cmd[0]["args"]["lr"]["value"].as_f64().unwrap());
+        // nothing new while the agent has a run queued or running
+        let run_id = cmd[0]["run_id"].as_str().unwrap().to_string();
+        assert_eq!(beat(json!({ run_id.clone(): true })).await, json!([]));
+        // the run itself carries the sweep id
+        upsert(&a, &run_id, json!({ "sweep": sweep, "config": format!(r#"{{"lr":{{"value":{}}}}}"#, lrs.last().unwrap()) })).await;
+    }
+    assert_eq!(lrs, vec![0.1, 0.01, 0.001]);
+    assert_eq!(beat(json!({})).await, json!([{ "type": "exit" }]), "the grid is exhausted");
+    let (_, r) = q(&a, &a.p, "SweepWithRuns", "{}", json!({ "project": "p", "entity": "p", "sweep": sweep, "specs": "{}" })).await;
+    let s = &r["data"]["project"]["sweep"];
+    assert_eq!((s["state"].as_str(), s["method"].as_str(), s["config"].as_str()), (Some("FINISHED"), Some("grid"), Some(yaml)));
+    assert_eq!(s["runs"]["edges"].as_array().unwrap().len(), 3);
+    let (_, r) = q(&a, &a.p, "Runs", "{}", json!({ "project": "p", "filters": json!({ "sweep": sweep }).to_string() })).await;
+    assert_eq!(r["data"]["project"]["runCount"], 3);
+    // pause holds, cancel ends (state changes use the id the sweep queries return)
+    let (_, r) = gql(&a, &a.p, "UpsertSweep", json!({ "config": "method: random\nparameters:\n  x: {min: 0.0, max: 1.0}\n", "projectName": "p" })).await;
+    let (rid, rgid) = (r["data"]["upsertSweep"]["sweep"]["name"].as_str().unwrap().to_string(), r["data"]["upsertSweep"]["sweep"]["id"].as_str().unwrap().to_string());
+    let (_, r) = gql(&a, &a.p, "CreateAgent", json!({ "host": "box", "projectName": "p", "sweep": rid })).await;
+    let ragent = r["data"]["createAgent"]["agent"]["id"].as_str().unwrap().to_string();
+    let rbeat = |a: &App, id: &str| {
+        let (a, id) = (a.clone_r(), id.to_string());
+        async move { let (_, r) = send(&a.0, "POST", "/graphql", Some(basic(&a.1)), json!({ "operationName": "Heartbeat", "query": "mutation Heartbeat { x }", "variables": { "id": id, "runState": "{}" } })).await; serde_json::from_str::<Value>(r["data"]["agentHeartbeat"]["commands"].as_str().unwrap()).unwrap() }
+    };
+    let x = rbeat(&a, &ragent).await[0]["args"]["x"]["value"].as_f64().unwrap();
+    assert!((0.0..=1.0).contains(&x));
+    gql(&a, &a.p, "UpsertSweep", json!({ "id": rgid, "state": "PAUSED", "projectName": "p" })).await;
+    assert_eq!(rbeat(&a, &ragent).await, json!([]));
+    gql(&a, &a.p, "UpsertSweep", json!({ "id": rgid, "state": "CANCELED", "projectName": "p" })).await;
+    assert_eq!(rbeat(&a, &ragent).await, json!([{ "type": "exit" }]));
+    // another project's token: no create in p, no agent on p's sweep, no heartbeat with p's agent, no read
+    for (op, vars) in [
+        ("UpsertSweep", json!({ "config": yaml, "projectName": "p" })),
+        ("UpsertSweep", json!({ "id": sweep_gid, "state": "CANCELED", "projectName": "p" })),
+        ("CreateAgent", json!({ "host": "h", "projectName": "p", "sweep": sweep })),
+        ("Heartbeat", json!({ "id": agent, "runState": "{}" })),
+        ("SweepWithRuns", json!({ "project": "p", "sweep": sweep, "specs": "{}" })),
+    ] {
+        let (c, r) = gql(&a, &a.q, op, vars).await;
+        assert_eq!(c, StatusCode::FORBIDDEN, "{op}: {r}");
+    }
+    // q naming p's sweep id under its own project finds nothing of p's
+    let (c, _) = gql(&a, &a.q, "CreateAgent", json!({ "host": "h", "projectName": "q", "sweep": sweep })).await;
+    assert_eq!(c, StatusCode::NOT_FOUND);
+    let forged = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json!(["agent", "q", sweep, 1]).to_string());
+    let (c, _) = gql(&a, &a.q, "Heartbeat", json!({ "id": forged, "runState": "{}" })).await;
+    assert_eq!(c, StatusCode::NOT_FOUND);
+    // bad configs: refused with the reason
+    for bad in ["method: grid\nparameters:\n  x: {min: 0, max: 1}\n", "a: &x [1]\nb: *x\n", "method: [unclosed\n"] {
+        let (c, r) = gql(&a, &a.p, "UpsertSweep", json!({ "config": bad, "projectName": "p" })).await;
+        assert_eq!(c, StatusCode::BAD_REQUEST, "{bad}: {r}");
     }
 }

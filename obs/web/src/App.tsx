@@ -25,6 +25,7 @@ import FocusView from '@/views/FocusView';
 import CrossView from '@/views/CrossView';
 import ArraysView from '@/views/ArraysView';
 import RunsView from '@/views/RunsView';
+import ChaseView from '@/views/ChaseView';
 import SamplesView from '@/views/SamplesView';
 import EvalsView from '@/views/EvalsView';
 import { anomaliesOpen, setAnomaliesOpen } from '@/components/Anomalies';
@@ -125,6 +126,7 @@ export default function App() {
           <Match when={currentTab() === 'evals'}><EvalsView /></Match>
           <Match when={currentTab() === 'cross'}><CrossView /></Match>
           <Match when={currentTab() === 'arrays'}><ArraysView /></Match>
+          <Match when={currentTab() === 'chase'}><ChaseView /></Match>
           <Match when={currentTab() === 'runs'}><RunsView /></Match>
         </Switch>
       </main>

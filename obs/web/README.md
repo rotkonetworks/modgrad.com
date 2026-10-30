@@ -37,7 +37,7 @@ modgrad-server opens at `/`), the JS/CSS bundle, the drop worker and both wasm m
 ## Addresses (URL hash)
 
 `#run=<id>`, `#project=<p>`, `#new` (anonymous project), `#board=<name>` (a board file from
-the MCP `make_board` tool: shown unsaved, with "save as my board"), `#view=samples|evals|cross|arrays|runs`,
+the MCP `make_board` tool: shown unsaved, with "save as my board"), `#view=samples|evals|cross|arrays|chase|runs`,
 `#panel=<id>` (focus view; the old `#panel-<id>` still works).
 
 ## Layout
@@ -73,3 +73,14 @@ stored in the board as `lineage`) place it after its ancestors with the query st
 stitched panels shade stages and show each run's own step on hover. The Runs view's "whole
 lineage" button opens one. The same example writes project `lc` (pretrain -> anneal -> two SFT
 branches -> RL) for trying it.
+
+## Chase replay
+
+`#view=chase`: a two-hop pointer lookup replayed per question (bench C27's `C27_DUMP` files). Pick
+run, kind and question; a tick x line grid of pointer attention with the hop-1, hop-2 and fed lines
+tagged and the visited (masked) lines hatched, a tick scrubber and play, the selected tick as bars,
+hop 2 @1 per kind and tick computed from the dump next to the result file's values, a failures list
+(questions whose top at a chosen tick is not hop 2), and a second kind side by side. Import:
+`MODGRAD_URL=<server> python3 benchmarks/obs_feed.py chase <dump.jsonl> [<run id>] [--result <result file>]`
+(modgrad repo); it posts `chase/<kind>/scores` [questions x ticks x lines] and `chase/<kind>/hops`
+[questions x 3] as tensor arrays and `chase.ks` (the tick of each row) as config.

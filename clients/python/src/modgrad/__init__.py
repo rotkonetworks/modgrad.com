@@ -146,7 +146,9 @@ class Settings(dict):
         super().__init__(**kw)
 
     def __getattr__(self, k: str) -> Any:
-        return self.get(k)
+        if k.startswith("_") or k not in self:
+            raise AttributeError(k)
+        return self[k]
 
 
 def _alias_wandb() -> None:

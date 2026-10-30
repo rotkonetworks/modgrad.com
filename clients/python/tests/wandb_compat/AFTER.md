@@ -110,7 +110,7 @@
     13_lightning [local] PASS        hparams in config
     14_api_read [online] PASS        Api read side works
     14_api_read [local] PASS        Api read side works
-    15_env_vars [online] PASS        project + run id -- ['compat/artifact-consumer-a230', 'compat/artifact-producer-cce1', 'compat/basic-7113', 'compat/cfg-1fed', 'compat/ctx-err-10d7', 'compat/ctx-ok-4ec1', 'compat/defmetric-6dd7', 'compat/hf-trainer-a3b1', 'compat/hist-5d01', 'compat/image-2c61', 'compat/lightning-e37e', 'compat/plot-d06b', 'compat/resume-me', 'compat/table-3299', 'compat/watch-9290', 'compat-api/api-src-2139', 'compat-env/envid123']
+    15_env_vars [online] PASS        project + run id -- ['compat/artifact-consumer-13a2', 'compat/artifact-producer-adba', 'compat/basic-c290', 'compat/cfg-4e81', 'compat/ctx-err-d36e', 'compat/ctx-ok-37ac', 'compat/defmetric-f55d', 'compat/hf-trainer-a3b1', 'compat/hist-016e', 'compat/image-e759', 'compat/lightning-9a68', 'compat/plot-28d0', 'compat/resume-me', 'compat/table-0c28', 'compat/watch-a56b', 'compat-api/api-src-e352', 'compat-env/envid123']
     15_env_vars [online] PASS        name/group/tags/notes/job_type -- {'argv': ['/steam/rotko/modgrad-obs/clients/python/tests/wandb_compat/run.py', '--child', '/steam/rotko/modgrad-obs/clients/python/tests/wandb_compat/
     15_env_vars [online] PASS        entity
     15_env_vars [local] PASS        project + run id -- ['compat/artifact-consumer', 'compat/artifact-producer', 'compat/basic', 'compat/cfg', 'compat/ctx-err', 'compat/ctx-ok', 'compat/defmetric', 'compat/hf-trainer', 'compat/hist', 'compat/image', 'compat/lightning', 'compat/plot', 'compat/resume-me', 'compat/table', 'compat/watch', 'compat-api/api-src', 'compat-env/envid123']

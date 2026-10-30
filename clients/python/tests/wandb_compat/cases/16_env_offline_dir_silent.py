@@ -15,5 +15,7 @@ def main():
 
 def check(ctx):
     under = ctx.runs(where=ctx.case_dir / "wandb-dir")
-    return [("run under WANDB_DIR", any("offline-dir" in r.path for r in under), "found: " + str([str(r.dir.relative_to(ctx.case_dir)) for r in ctx.runs(where=ctx.case_dir)])),
+    # the real SDK (wandb-online mode) writes its own offline format there: wandb/offline-run-*/run-*.wandb
+    sdk = list((ctx.case_dir / "wandb-dir").rglob("offline-run-*/run-*.wandb")) if ctx.mode == "wandb-online" else []
+    return [("run under WANDB_DIR", any("offline-dir" in r.path for r in under) or bool(sdk), "found: " + str([str(r.dir.relative_to(ctx.case_dir)) for r in ctx.runs(where=ctx.case_dir)])),
             ("WANDB_SILENT: no stderr", ctx.stderr.strip() == "", ctx.stderr.strip()[:80])]

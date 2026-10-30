@@ -24,6 +24,14 @@ Modes:
     wandb    the real `wandb` SDK (WANDB_MODE=offline) runs main(), with
              sys.modules["modgrad"] = wandb. Only says whether the script itself is
              valid wandb code; nothing is checked and nothing leaves the machine.
+    wandb-online
+             the real, unmodified `wandb` SDK (WANDB_MODE=online) against a
+             modgrad-server started here WITHOUT --dev: WANDB_BASE_URL=<that server>,
+             WANDB_API_KEY=<an obsp_ token for the case's project>. Checked on the
+             server's --root like online mode (runs are found by W&B display name
+             too: the SDK picks random run ids). A case also fails "traffic stayed
+             local" if any wandb log under its directory mentions wandb.ai.
+             Not part of the default --modes (it needs `wandb` installed).
 """
 
 from __future__ import annotations
@@ -32,6 +40,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -130,8 +139,8 @@ class Ctx:
         return rs
 
     def run(self, project: Optional[str] = None, contains: str = "", where: Optional[Path] = None) -> Optional[StoredRun]:
-        """The newest run whose path contains `contains`."""
-        rs = [r for r in self.runs(project, where) if contains in r.path]
+        """The newest run whose path (or W&B display name) contains `contains`."""
+        rs = [r for r in self.runs(project, where) if contains in r.path or contains in str(r.extra.get("display_name") or "")]
         rs.sort(key=lambda r: r.meta.get("start_unix") or 0)
         return rs[-1] if rs else None
 
@@ -145,21 +154,30 @@ def free_port() -> int:
         s.bind(("127.0.0.1", 0))
         p = s.getsockname()[1]
         s.close()
-        if p not in (8790, 8791):
+        if p not in (8790, 8791, 8795):
             return p
 
 
 class Server:
-    def __init__(self, root: Path):
+    """`dev`: tokenless writes (online mode). Otherwise a project token is
+    minted for each of `projects` before the server starts (`self.tokens`)."""
+
+    def __init__(self, root: Path, dev: bool = True, projects: Tuple[str, ...] = ()):
         bin_ = Path(os.environ.get("OBS_SERVER_BIN") or REPO / "target" / "release" / "modgrad-server")
         if not bin_.exists():
             bin_ = REPO / "target" / "debug" / "modgrad-server"
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.root = root
+        self.tokens: Dict[str, str] = {}
+        for p in projects:
+            out = subprocess.run([str(bin_), "token", "add", p, "--root", str(root), "--json"], capture_output=True, text=True, check=True).stdout
+            self.tokens[p] = json.loads(out)["token"]
         self.log = open(root.parent / "server.log", "ab")
-        self.proc = subprocess.Popen(["nice", "-n", "19", str(bin_), "--root", str(root), "--listen", f"127.0.0.1:{self.port}", "--dev", "--no-static"],
-                                     stdout=self.log, stderr=subprocess.STDOUT)
+        # the W&B door logs the operations it does not serve
+        env = dict(os.environ, RUST_LOG=os.environ.get("RUST_LOG", "modgrad_obs_server::wandb=info"))
+        self.proc = subprocess.Popen(["nice", "-n", "19", str(bin_), "--root", str(root), "--listen", f"127.0.0.1:{self.port}", "--no-static"] + (["--dev"] if dev else []),
+                                     stdout=self.log, stderr=subprocess.STDOUT, env=env)
         end = time.time() + 15
         while time.time() < end:
             try:
@@ -200,7 +218,21 @@ def child(case_file: str, sdk: str) -> None:
     load_case(Path(case_file)).main()
 
 
-def base_env(case_dir: Path, mode: str, root: Path, server: Optional[str]) -> Dict[str, str]:
+def case_project(mod: Any, path: Path) -> str:
+    """The W&B project a case logs to: its ENV's WANDB_PROJECT, else the
+    first `project="..."` in its source, else "compat"."""
+    p = getattr(mod, "ENV", {}).get("WANDB_PROJECT")
+    if p:
+        return p
+    m = re.search(r'project="([^"]+)"', path.read_text())
+    return m.group(1) if m else "compat"
+
+
+def case_projects() -> Tuple[str, ...]:
+    return tuple(sorted({case_project(load_case(p), p) for p in CASES.glob("[0-9][0-9]_*.py")}))
+
+
+def base_env(case_dir: Path, mode: str, root: Path, server: Optional[str], token: Optional[str] = None) -> Dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("WANDB_", "MODGRAD_", "OBS_"))}
     env["PYTHONPATH"] = os.pathsep.join([str(SRC), str(CASES)])
     env.update({
@@ -220,10 +252,16 @@ def base_env(case_dir: Path, mode: str, root: Path, server: Optional[str]) -> Di
         env["WANDB_MODE"] = "offline"
         env["WANDB_DIR"] = str(case_dir)
         env["WANDB_SILENT"] = "true"
+    elif mode == "wandb-online":
+        # the unmodified SDK, online, against our server only; its state stays in the case dir
+        env.update({"WANDB_MODE": "online", "WANDB_BASE_URL": server or "http://127.0.0.1:9", "WANDB_API_KEY": token or "",
+                    "WANDB_DIR": str(case_dir), "WANDB_CONFIG_DIR": str(case_dir / "wandb-config"), "WANDB_CACHE_DIR": str(case_dir / "wandb-cache"),
+                    "WANDB_DATA_DIR": str(case_dir / "wandb-data"), "WANDB_ARTIFACT_DIR": str(case_dir / "wandb-artifacts"),
+                    "NETRC": str(case_dir / "netrc"), "WANDB_SILENT": "true"})
     return env
 
 
-def run_case(path: Path, mode: str, work: Path, root: Path, server: Optional[str]) -> Tuple[str, str, List[Tuple[str, str, str]]]:
+def run_case(path: Path, mode: str, work: Path, root: Path, server: Optional[str], tokens: Optional[Dict[str, str]] = None) -> Tuple[str, str, List[Tuple[str, str, str]]]:
     mod = load_case(path)
     for need in getattr(mod, "NEEDS", ()):
         if importlib.util.find_spec(need) is None:
@@ -234,7 +272,7 @@ def run_case(path: Path, mode: str, work: Path, root: Path, server: Optional[str
         return "SKIP", mod.REAL_WANDB, []
     case_dir = work / mode / path.stem
     case_dir.mkdir(parents=True, exist_ok=True)
-    env = base_env(case_dir, mode, root, server)
+    env = base_env(case_dir, mode, root, server, (tokens or {}).get(case_project(mod, path)))
     for k, v in getattr(mod, "ENV", {}).items():
         if v is None:
             env.pop(k, None)
@@ -242,7 +280,7 @@ def run_case(path: Path, mode: str, work: Path, root: Path, server: Optional[str
             env[k] = str(v).replace("{case}", str(case_dir))
     if mode == "wandb":  # cases that set WANDB_MODE=online etc. must still stay offline
         env["WANDB_MODE"] = "disabled" if getattr(mod, "ENV", {}).get("WANDB_MODE") == "disabled" else "offline"
-    cmd = ["nice", "-n", "19", sys.executable, str(Path(__file__).resolve()), "--child", str(path), "--sdk", "wandb" if mode == "wandb" else "modgrad"]
+    cmd = ["nice", "-n", "19", sys.executable, str(Path(__file__).resolve()), "--child", str(path), "--sdk", "wandb" if mode in ("wandb", "wandb-online") else "modgrad"]
     t0 = time.time()
     try:
         proc = subprocess.run(cmd, cwd=case_dir, env=env, capture_output=True, text=True, timeout=600)
@@ -261,6 +299,9 @@ def run_case(path: Path, mode: str, work: Path, root: Path, server: Optional[str
         feats = [(f, "PASS" if ok else "SILENT-DROP", note) for f, ok, note in mod.check(ctx)]
     except Exception as e:  # noqa: BLE001 - a broken check is a harness bug, show it
         return "FAIL", "check() raised: " + "".join(traceback.format_exception_only(type(e), e)).strip()[:160], []
+    if mode == "wandb-online":
+        leaks = [str(p.relative_to(case_dir)) for p in case_dir.rglob("*.log") if "wandb.ai" in p.read_text("utf-8", "replace")]
+        feats.append(("traffic stayed local", "FAIL" if leaks else "PASS", "wandb.ai in " + ", ".join(leaks[:3]) if leaks else ""))
     worst = max((s for _, s, _ in feats), key=RANK.get, default="PASS")
     note = "; ".join(f"{f}: {n}" if n else f for f, s, n in feats if s != "PASS")
     return worst, note, feats
@@ -295,8 +336,10 @@ def main() -> int:
             root.mkdir(parents=True, exist_ok=True)
             if mode == "online":
                 server = Server(root)
+            elif mode == "wandb-online":
+                server = Server(root, dev=False, projects=case_projects())
             for p in cases:
-                st, note, feats = run_case(p, mode, work, root, server.url if (server and mode == "online") else None)
+                st, note, feats = run_case(p, mode, work, root, server.url if server else None, server.tokens if server else None)
                 results[p.stem][mode] = (st, note, feats)
                 print(f"{mode:7s} {p.stem:28s} {st:11s} {note[:110]}", file=sys.stderr, flush=True)
             if server is not None:
@@ -311,9 +354,9 @@ def main() -> int:
     counts = {m: {} for m in modes}
     for name, by in results.items():
         notes = []
-        for m in ("online", "local"):
+        for m in ("online", "local", "wandb-online"):
             if m in by and by[m][1] and by[m][0] not in ("PASS", "SKIP") and by[m][1] not in notes:
-                notes.append(by[m][1])
+                notes.append((m + ": " if m == "wandb-online" else "") + by[m][1])
         if "wandb" in by and by["wandb"][0] == "FAIL":
             notes.append("real wandb: " + by["wandb"][1])
         cells = []
@@ -328,7 +371,7 @@ def main() -> int:
     if a.verbose:
         out.append("")
         for name, by in results.items():
-            for m in ("online", "local"):
+            for m in ("online", "local", "wandb-online"):
                 for f, s, n in by.get(m, ("", "", []))[2]:
                     out.append(f"    {name} [{m}] {s:11s} {f}" + (f" -- {n}" if n else ""))
     text = "\n".join(out)

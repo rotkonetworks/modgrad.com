@@ -87,7 +87,7 @@ def require(*a: Any, **k: Any) -> None:
 
 
 def restore(name: str, run_path: Optional[str] = None, replace: bool = False, root: Optional[str] = None) -> Any:
-    raise Error("restore() is not supported: the server does not store files yet")
+    raise Error("restore() is not supported yet; saved files are on the server at GET /api/v1/runs/<run>/files/<name>")
 
 
 def login(*a: Any, **k: Any) -> bool:

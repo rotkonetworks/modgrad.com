@@ -1,4 +1,4 @@
-"""Artifacts and `save`: files kept beside the runs, not on the server (yet).
+"""Artifacts and `save`: files kept beside the runs, and on the server for online runs.
 
 The artifact store is a directory:
 
@@ -8,9 +8,11 @@ The artifact store is a directory:
 
 `<store>` is `MODGRAD_ARTIFACTS`, else `<data>/artifacts` for local runs (next
 to `<data>/runs`), else `artifacts/` next to the spool root for online runs
-(by default `~/.cache/modgrad-obs/artifacts`). An online run's artifacts are
-therefore only on the machine that logged them: the server has no file store
-yet. Logging and using an artifact also records a run event
+(by default `~/.cache/modgrad-obs/artifacts`). An online run also uploads
+them into its file store on the server (`PUT /api/v1/runs/<run>/files/...`):
+`artifacts/<name>/v<N>/<file>` plus `manifest.json`, and `save`d files under
+their names, where a local run keeps them in `<run dir>/files/`. Downloads
+(`use_artifact`) still read the local store. Logging and using an artifact also records a run event
 (`artifact log <project>/<name>:v<N> ...`, `artifact use ...`), so the run's
 timeline shows the lineage wherever the files are.
 
@@ -345,6 +347,40 @@ def _store(a: Artifact, root: Path, project: str, aliases: Sequence[str], logged
     a.version, a.digest, a.project, a.aliases, a._dir, a._manifest = loaded.version, loaded.digest, project, loaded.aliases, loaded._dir, loaded._manifest
 
 
+MAX_UPLOAD = 64 << 20  # the server's per-file cap
+
+
+def upload(run: Any, pairs: Sequence[Tuple[str, str]]) -> int:
+    """Upload (local path, name in the run's files) pairs to an online run's
+    file store; waits for the run to exist first. Never raises; returns how
+    many were stored."""
+    from . import _net
+
+    s = getattr(run, "_sender", None)
+    if s is None or not pairs:
+        return 0
+    s.flush(15.0)  # the sender creates the run on its first send
+    rid = s.spool.meta.get("run")
+    if not rid or s.fatal:
+        warn_once("upload-norun", "files not uploaded: the run does not exist on the server yet (" + str(s.fatal or "unreachable") + ")")
+        return 0
+    n = 0
+    for p, name in pairs:
+        try:
+            if os.path.getsize(p) > MAX_UPLOAD:
+                warn_once("upload-size:" + name, f"{name}: larger than {MAX_UPLOAD >> 20} MiB, kept on this machine only")
+                continue
+            r = _net.put_file(s.server, rid, name, p, s.token)
+        except OSError as e:
+            warn_once("upload:" + name, f"cannot upload {name} ({e})")
+            continue
+        if r.ok:
+            n += 1
+        else:
+            warn_once("upload:" + name, f"server refused {name}: HTTP {r.status} {r.error_text()}")
+    return n
+
+
 def log_artifact(run: Any, artifact_or_path: Any, name: Optional[str], type: Optional[str], aliases: Optional[Sequence[str]]) -> Any:
     if isinstance(artifact_or_path, Artifact):
         a = artifact_or_path
@@ -360,8 +396,10 @@ def log_artifact(run: Any, artifact_or_path: Any, name: Optional[str], type: Opt
     except OSError as e:
         warn_once("artifact-store", f"cannot store artifact {a.name} in {root} ({e})")
         return a
-    if run._local is None:
-        warn_once("artifact-online", f"artifacts are kept on this machine ({root}); the server does not store files yet")
+    if run._local is None and a._dir is not None:
+        d = Path(a._dir)
+        pairs = [(str(d / "files" / n), f"artifacts/{a.name}/{a.version}/{n}") for n in sorted(a._manifest.get("files") or {})]
+        upload(run, pairs + [(str(d / "manifest.json"), f"artifacts/{a.name}/{a.version}/manifest.json")])
     run.event(f"artifact log {a.qualified_name} type={a.type} files={len(a._manifest['files'])} bytes={a.size} digest={a.digest[:12]}"
               + (f" aliases={','.join(a.aliases)}" if a.aliases else ""))
     return a
@@ -417,15 +455,20 @@ def save_files(run: Any, glob_str: Optional[str], base_path: Optional[str], poli
             if (str(glob_str), base_path) not in saved:
                 saved.append((str(glob_str), base_path))
     else:
-        warn_once("save-online", "save(): the server does not store files yet; the file names are recorded as an event")
+        upload(run, [(p, n) for p, n in files])
+        if policy in ("live", "end"):
+            saved = run.__dict__.setdefault("_saved", [])
+            if (str(glob_str), base_path) not in saved:
+                saved.append((str(glob_str), base_path))
     if files:
         run.event("files " + json.dumps([{"name": n, "size": os.path.getsize(p)} for p, n in files]))
     return [n for _, n in files]
 
 
 def save_at_finish(run: Any) -> None:
-    """Copy files saved with policy "live" or "end" again (local runs)."""
+    """Copy (upload, online) files saved with policy "live" or "end" again."""
     if run._local is None:
+        upload(run, [pn for glob_str, base_path in run.__dict__.get("_saved", []) for pn in _matches(glob_str, base_path)])
         return
     dest = Path(run._local.dir) / "files"
     for glob_str, base_path in run.__dict__.get("_saved", []):

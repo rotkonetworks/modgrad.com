@@ -9,7 +9,9 @@
 //!   `CreateArtifactManifest`, `CreateArtifactFiles`, `CommitArtifact`), which
 //!   hand out signed upload URLs into the run file store (`crate::files`);
 //!   `Viewer`, `ServerFeaturesQuery` and a few lookups get minimal answers.
-//!   Anything else is a GraphQL error naming the operation.
+//!   `wandb.Api()` reads are `crate::wandb_read`; artifact lookups and
+//!   downloads (`use_artifact`) `crate::wandb_artifacts`. Anything else is a
+//!   GraphQL error naming the operation.
 //! * `POST /files/<entity>/<project>/<run>/file_stream`: history lines
 //!   (`_step` = step, `_runtime` = t, inline histograms), the summary file,
 //!   and `complete`/`exitcode` (finish).
@@ -46,9 +48,9 @@ pub const MAX_STREAM: usize = 32 << 20;
 /// History lines a resume sees.
 const RESUME_TAIL: usize = 10;
 
-type R<T> = Result<T, Response>;
+pub(crate) type R<T> = Result<T, Response>;
 
-fn gql_err(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn gql_err(status: StatusCode, msg: impl Into<String>) -> Response {
     let msg = msg.into();
     let mut r = (status, axum::Json(json!({ "errors": [{ "message": msg }], "data": null }))).into_response();
     if status == StatusCode::UNAUTHORIZED {
@@ -66,9 +68,9 @@ fn api_err(e: ApiError) -> Response {
 }
 
 /// The caller: its credential and the token it sent.
-struct Caller {
-    cred: Cred,
-    token: String,
+pub(crate) struct Caller {
+    pub(crate) cred: Cred,
+    pub(crate) token: String,
 }
 
 /// `Authorization: Basic base64(api:<token>)` (what the SDK sends) or `Bearer <token>`.
@@ -101,7 +103,7 @@ fn caller(st: &AppState, h: &HeaderMap) -> R<Caller> {
     }
 }
 
-fn token_project(c: &Cred) -> String {
+pub(crate) fn token_project(c: &Cred) -> String {
     match c {
         Cred::Project(p) => p.clone(),
         Cred::Run(r) => crate::account::project_of(r).to_string(),
@@ -110,7 +112,7 @@ fn token_project(c: &Cred) -> String {
 }
 
 /// One run-id segment from a W&B name: `[A-Za-z0-9_.-]`, others become `-`.
-fn seg(s: &str) -> String {
+pub(crate) fn seg(s: &str) -> String {
     let o: String = s.trim().chars().take(128).map(|c| if c.is_ascii_alphanumeric() || "_.-".contains(c) { c } else { '-' }).collect();
     match o.as_str() {
         "" | "." | ".." => "-".into(),
@@ -120,7 +122,7 @@ fn seg(s: &str) -> String {
 
 /// (project, run id) for a W&B (project, run name); refuses what `c` may
 /// not write. A missing project (or W&B's `uncategorized`) is the token's.
-fn run_id(st: &AppState, c: &Caller, project: Option<&str>, name: &str) -> R<(String, String)> {
+pub(crate) fn run_id(st: &AppState, c: &Caller, project: Option<&str>, name: &str) -> R<(String, String)> {
     let proj = match project.map(str::trim).filter(|p| !p.is_empty() && *p != "uncategorized") {
         Some(p) => seg(p),
         None => token_project(&c.cred),
@@ -157,7 +159,7 @@ fn body_of(h: &HeaderMap, b: &Bytes, limit: usize) -> R<Vec<u8>> {
 }
 
 /// JSON that may carry bare `NaN` / `Infinity` / `-Infinity` (made `null`).
-fn lenient(s: &str) -> Option<Value> {
+pub(crate) fn lenient(s: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str(s) {
         return Some(v);
     }
@@ -189,11 +191,11 @@ fn lenient(s: &str) -> Option<Value> {
     serde_json::from_str(&o).ok()
 }
 
-fn str_var<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+pub(crate) fn str_var<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
 
-fn b64id(kind: &str, s: &str) -> String {
+pub(crate) fn b64id(kind: &str, s: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(format!("{kind}:{s}"))
 }
 
@@ -212,7 +214,7 @@ pub fn unwrap_config(v: &Value) -> Map<String, Value> {
     o
 }
 
-fn wrap_config(c: &Value) -> String {
+pub(crate) fn wrap_config(c: &Value) -> String {
     let m: Map<String, Value> = c.as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), json!({ "value": v }))).collect()).unwrap_or_default();
     Value::Object(m).to_string()
 }
@@ -304,15 +306,15 @@ pub fn history_records(line: &str) -> Vec<Record> {
     out
 }
 
-async fn send(st: &AppState, c: &Caller, req: IngestRequest) -> R<crate::AuthedResponse> {
+pub(crate) async fn send(st: &AppState, c: &Caller, req: IngestRequest) -> R<crate::AuthedResponse> {
     st.authed().oneshot(AuthedRequest { token: Some(c.token.clone()), cred: Some(c.cred.clone()), req }).await.map_err(|e| api_err(ApiError::from_box(e)))
 }
 
-async fn read(st: &AppState, req: ReadRequest) -> Option<ReadResponse> {
+pub(crate) async fn read(st: &AppState, req: ReadRequest) -> Option<ReadResponse> {
     st.read.clone().oneshot(req).await.ok()
 }
 
-fn exists(st: &AppState, id: &str) -> bool {
+pub(crate) fn exists(st: &AppState, id: &str) -> bool {
     st.read.snapshot().runs.contains_key(id)
 }
 
@@ -344,7 +346,7 @@ async fn stored(st: &AppState, id: &str) -> (Value, Value) {
     }
 }
 
-fn project_json(proj: &str, entity: &str) -> Value {
+pub(crate) fn project_json(proj: &str, entity: &str) -> Value {
     json!({ "id": b64id("Project", proj), "name": proj, "entity": { "id": b64id("Entity", entity), "name": entity } })
 }
 
@@ -562,7 +564,16 @@ async fn create_artifact(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
         return Err(gql_err(StatusCode::NOT_FOUND, format!("modgrad-obs: no run {id:?}")));
     }
     let coll = str_var(&i, "artifactCollectionName").unwrap_or("artifact");
-    let aid = artifact_id(&id, coll, str_var(&i, "artifactTypeName").unwrap_or("unspecified"), str_var(&i, "digest").unwrap_or("nodigest"), i.get("historyStep").and_then(Value::as_u64));
+    let (ty, digest) = (str_var(&i, "artifactTypeName").unwrap_or("unspecified"), str_var(&i, "digest").unwrap_or("nodigest"));
+    let aid = artifact_id(&id, coll, ty, digest, i.get("historyStep").and_then(Value::as_u64));
+    // the version's record, beside its files (crate::wandb_artifacts)
+    let rel = Art { run: id.clone(), coll: coll.into(), ty: ty.into(), digest: digest.into(), step: String::new() }.dir();
+    let dir = st.read.snapshot().runs.get(&id).map(|c| c.dir.clone()).ok_or_else(|| gql_err(StatusCode::NOT_FOUND, "modgrad-obs: no such run"))?;
+    let (id2, i2) = (id.clone(), i.clone());
+    tokio::task::spawn_blocking(move || crate::wandb_artifacts::record_pending(&dir, &rel, &id2, &i2))
+        .await
+        .map_err(|e| gql_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| gql_err(StatusCode::INTERNAL_SERVER_ERROR, format!("modgrad-obs: cannot record the artifact: {e}")))?;
     Ok(json!({ "createArtifact": { "artifact": { "id": aid, "state": "PENDING", "artifactSequence": { "id": b64id("Sequence", &format!("{id}/{coll}")), "latestArtifact": null } } } }))
 }
 
@@ -598,7 +609,14 @@ async fn create_artifact_files(st: &AppState, c: &Caller, v: &Value, base: &str)
 async fn commit_artifact(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
     let aid = str_var(v, "artifactID");
     let a = art_of(st, c, aid)?;
-    let text = format!("artifact log {}/{} type={} digest={} files={}", crate::account::project_of(&a.run), a.coll, a.ty, a.digest.chars().take(12).collect::<String>(), a.dir());
+    let proj = crate::account::project_of(&a.run).to_string();
+    let dir = st.read.snapshot().runs.get(&a.run).map(|c| c.dir.clone()).ok_or_else(|| gql_err(StatusCode::NOT_FOUND, "modgrad-obs: no such run"))?;
+    let (snap, c2, rel, p2) = (st.read.snapshot(), Caller { cred: c.cred.clone(), token: String::new() }, a.dir(), proj.clone());
+    let version = tokio::task::spawn_blocking(move || crate::wandb_artifacts::commit(&snap, &c2, &p2, &dir, &rel))
+        .await
+        .map_err(|e| gql_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| gql_err(StatusCode::BAD_REQUEST, format!("modgrad-obs: {e}")))?;
+    let text = format!("artifact log {proj}/{}:v{version} type={} digest={} files={}", a.coll, a.ty, a.digest.chars().take(12).collect::<String>(), a.dir());
     send(st, c, IngestRequest::Rows { run: a.run.clone(), records: vec![Record::Event { step: a.step.parse().unwrap_or(AUTO_STEP), t: None, text }] }).await?;
     Ok(json!({ "commitArtifact": { "artifact": { "id": aid, "digest": a.digest } } }))
 }
@@ -640,6 +658,8 @@ async fn graphql(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> R
     let v = q.get("variables").cloned().filter(Value::is_object).unwrap_or(json!({}));
     let base = st.base_url(&h);
     let me = token_project(&c.cred);
+    let query = q.get("query").and_then(Value::as_str).unwrap_or("");
+    tracing::debug!(op = %op, vars = %v, "wandb: GraphQL");
     let data: R<Value> = match op.as_str() {
         "Viewer" => Ok(json!({ "viewer": { "id": b64id("User", &me), "entity": me, "username": me, "email": null, "flags": "{}", "teams": { "edges": [] } } })),
         "GetDefaultEntity" => Ok(json!({ "viewer": { "id": b64id("User", &me), "entity": me } })),
@@ -654,10 +674,17 @@ async fn graphql(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> R
         "CreateArtifactManifest" | "UpdateArtifactManifest" => artifact_manifest(&st, &c, &v, &base, &op).await,
         "CreateArtifactFiles" => create_artifact_files(&st, &c, &v, &base).await,
         "CommitArtifact" => commit_artifact(&st, &c, &v).await,
-        other => {
-            tracing::info!(op = other, "wandb: unsupported GraphQL operation");
-            return gql_err(StatusCode::OK, format!("modgrad-obs: the W&B operation {other:?} is not supported by this server"));
-        }
+        other => match crate::wandb_read::dispatch(&st, &c, other, &v, query, &base).await {
+            Some(d) => d,
+            None => match crate::wandb_artifacts::dispatch(&st, &c, other, &v, &base).await {
+                Some(d) => d,
+                None => {
+                let shown: String = query.chars().take(400).collect();
+                tracing::info!(op = other, query = %shown, "wandb: unsupported GraphQL operation");
+                    return gql_err(StatusCode::OK, format!("modgrad-obs: the W&B operation {other:?} is not supported by this server"));
+                }
+            },
+        },
     };
     match data {
         Ok(d) => axum::Json(json!({ "data": d })).into_response(),

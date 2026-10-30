@@ -36,6 +36,8 @@ const MAX_PATH: usize = 512;
 const MAX_DEPTH: usize = 16;
 /// How long a signed upload URL stays valid (seconds).
 pub const SIGNED_TTL: f64 = 6.0 * 3600.0;
+/// How long a signed download URL stays valid (seconds).
+pub const DOWNLOAD_TTL: f64 = 3600.0;
 /// Image pixels a PNG upload may decode to (as the Python client's tensor cap).
 const MAX_IMAGE_ELEMS: usize = 262_144;
 /// A table event's text cap (as the Python client).
@@ -104,8 +106,20 @@ fn key() -> &'static ring::hmac::Key {
     })
 }
 
-fn sig_msg(run: &str, path: &str, exp: u64) -> Vec<u8> {
-    format!("modgrad-upload\n{run}\n{path}\n{exp}").into_bytes()
+/// What a signed URL lets its holder do: a signature for one never works
+/// for the other (the purpose is part of the signed message).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Purpose {
+    Upload,
+    Download,
+}
+
+fn sig_msg(purpose: Purpose, run: &str, path: &str, exp: u64) -> Vec<u8> {
+    let p = match purpose {
+        Purpose::Upload => "modgrad-upload",
+        Purpose::Download => "modgrad-download",
+    };
+    format!("{p}\n{run}\n{path}\n{exp}").into_bytes()
 }
 
 fn hex(b: &[u8]) -> String {
@@ -128,13 +142,25 @@ pub fn encode_path(p: &str) -> String {
 /// A URL that lets its holder PUT exactly `path` of `run` until it expires
 /// (HMAC-SHA256 under a per-process key; a restart invalidates it).
 pub fn signed_url(base: &str, run: &str, path: &str) -> String {
-    let exp = (modgrad_obs::now_unix() + SIGNED_TTL) as u64;
-    let tag = ring::hmac::sign(key(), &sig_msg(run, path, exp));
+    sign(base, Purpose::Upload, run, path, SIGNED_TTL)
+}
+
+/// A URL that lets its holder GET exactly `path` of `run` for
+/// [`DOWNLOAD_TTL`] seconds, with no other credential (what the W&B door
+/// hands out as `directUrl`: the SDK fetches those without its API key).
+pub fn signed_download_url(base: &str, run: &str, path: &str) -> String {
+    sign(base, Purpose::Download, run, path, DOWNLOAD_TTL)
+}
+
+fn sign(base: &str, purpose: Purpose, run: &str, path: &str, ttl: f64) -> String {
+    let exp = (modgrad_obs::now_unix() + ttl) as u64;
+    let tag = ring::hmac::sign(key(), &sig_msg(purpose, run, path, exp));
     format!("{base}/api/v1/runs/{}/files/{}?exp={exp}&sig={}", encode_path(run), encode_path(path), hex(tag.as_ref()))
 }
 
-fn verify_sig(run: &str, path: &str, q: &HashMap<String, String>) -> Result<(), ApiError> {
-    let denied = || ApiError::Auth(crate::AuthError::Forbidden("this upload URL is not valid for this path, or it expired".into()));
+fn verify_sig(purpose: Purpose, run: &str, path: &str, q: &HashMap<String, String>) -> Result<(), ApiError> {
+    let what = if purpose == Purpose::Upload { "upload" } else { "download" };
+    let denied = || ApiError::Auth(crate::AuthError::Forbidden(format!("this {what} URL is not valid for this path, or it expired")));
     let exp: u64 = q.get("exp").and_then(|e| e.parse().ok()).ok_or_else(denied)?;
     if (exp as f64) < modgrad_obs::now_unix() {
         return Err(denied());
@@ -144,7 +170,7 @@ fn verify_sig(run: &str, path: &str, q: &HashMap<String, String>) -> Result<(), 
     if sig.len() != 64 || bytes.len() != 32 {
         return Err(denied());
     }
-    ring::hmac::verify(key(), &sig_msg(run, path, exp), &bytes).map_err(|_| denied())
+    ring::hmac::verify(key(), &sig_msg(purpose, run, path, exp), &bytes).map_err(|_| denied())
 }
 
 fn dir_size(d: &Path) -> u64 {
@@ -211,7 +237,7 @@ pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h:
     };
     let path = clean_path(path).map_err(|e| teach(StatusCode::BAD_REQUEST, e))?;
     match &cred {
-        None => verify_sig(run, &path, q)?,
+        None => verify_sig(Purpose::Upload, run, &path, q)?,
         Some(c) => st.auth.check(run, c).map_err(ApiError::Auth)?,
     }
     let dir = st.read.snapshot().runs.get(run).map(|c| c.dir.clone()).ok_or(ApiError::NotFound)?;
@@ -227,11 +253,17 @@ pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h:
     Ok((StatusCode::OK, axum::Json(json!({ "run": run, "path": path, "bytes": n }))).into_response())
 }
 
-/// `GET /api/v1/runs/<run>/files/<path>`: the file as a download.
-pub async fn get_file(st: &AppState, full: &str, h: &HeaderMap) -> Result<Response, ApiError> {
+/// `GET /api/v1/runs/<run>/files/<path>`: the file as a download. Guarded
+/// like every run read, or by a download URL this server signed for
+/// exactly this path ([`signed_download_url`]).
+pub async fn get_file(st: &AppState, full: &str, q: &HashMap<String, String>, h: &HeaderMap) -> Result<Response, ApiError> {
     let Some((run, path)) = split_files(st, full) else { return Err(ApiError::NotFound) };
-    st.guard(h, run)?;
     let path = clean_path(path).map_err(|_| ApiError::NotFound)?;
+    if q.contains_key("sig") {
+        verify_sig(Purpose::Download, run, &path, q)?;
+    } else {
+        st.guard(h, run)?;
+    }
     let dir = st.read.snapshot().runs.get(run).map(|c| c.dir.join("files")).ok_or(ApiError::NotFound)?;
     let full = dir.join(&path);
     let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {

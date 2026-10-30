@@ -2,9 +2,13 @@ TITLE = "wandb.require, wandb.Settings(...), wandb.login(key=), wandb.errors.*, 
 
 
 def main():
+    import os
+
     import modgrad as wandb
 
-    wandb.login(key="x" * 40, relogin=False)
+    # the key a user passes is their real one (here: the run's token, where the
+    # harness sets one); a made-up key is only accepted where nothing checks it
+    wandb.login(key=os.environ.get("WANDB_API_KEY") or "x" * 40, relogin=False)
     wandb.require("core")
     rid = "misc1234"
     from modgrad.sdk.lib import RunDisabled  # noqa: F401  (Lightning)

@@ -335,7 +335,7 @@ async fn artifact_chain() {
     assert_eq!(std::fs::read(d.join("model.pt")).unwrap(), b"\0\0weights");
     assert!(d.join("wandb_manifest.json").is_file());
     let ev = lines(a.root.join("runs/p/r/events.jsonl"));
-    assert!(ev.iter().any(|e| e["step"] == 7 && e["text"].as_str().unwrap().starts_with("artifact log p/my-model type=model")), "{ev:?}");
+    assert!(ev.iter().any(|e| e["step"] == 7 && e["text"].as_str().unwrap().starts_with("artifact log p/my-model:v0 type=model")), "{ev:?}");
     // another project's token cannot use the id, a forged id for p's run, or bad names
     let (c, _) = gql(&a, &a.q, "CreateArtifactFiles", json!({ "input": { "artifactFiles": [{ "artifactID": aid, "name": "evil.pt" }] } })).await;
     assert_eq!(c, StatusCode::FORBIDDEN);
@@ -346,4 +346,237 @@ async fn artifact_chain() {
     assert_eq!(c, StatusCode::BAD_REQUEST);
     let (c, _) = gql(&a, &a.p, "CommitArtifact", json!({ "artifactID": "not-base64!" })).await;
     assert_eq!(c, StatusCode::BAD_REQUEST);
+}
+
+// ------------------------------------------------------------- wandb.Api() reads
+
+/// A finished run `p/<name>` with `n` history rows (`loss` = 1/(i+1)) and config lr.
+async fn logged_run(a: &App, name: &str, lr: f64, n: usize) {
+    upsert(a, name, json!({ "displayName": name, "tags": if lr < 0.05 { json!(["small"]) } else { json!([]) }, "config": format!(r#"{{"lr":{{"value":{lr}}}}}"#) })).await;
+    let hist: Vec<String> = (0..n).map(|i| json!({ "_step": i, "_runtime": i as f64 * 0.1, "loss": 1.0 / (i as f64 + 1.0), "acc": i }).to_string()).collect();
+    let summary = json!({ "loss": 1.0 / n as f64, "_step": n - 1 }).to_string();
+    let (c, r) = send(&a.r, "POST", &format!("/files/e/p/{name}/file_stream"), Some(basic(&a.p)),
+        json!({ "files": { "wandb-history.jsonl": { "offset": 0, "content": hist }, "wandb-summary.json": { "offset": 0, "content": [summary] } }, "complete": true, "exitcode": 0 })).await;
+    assert_eq!(c, StatusCode::OK, "{r}");
+}
+
+async fn q(a: &App, token: &str, op: &str, query: &str, vars: Value) -> (StatusCode, Value) {
+    send(&a.r, "POST", "/graphql", Some(basic(token)), json!({ "query": format!("query {op} {query}"), "variables": vars })).await
+}
+
+#[tokio::test]
+async fn api_runs_filters_order_and_pages() {
+    let a = app("api-runs");
+    for (n, lr) in [("r1", 0.1), ("r2", 0.01), ("r3", 0.001)] {
+        logged_run(&a, n, lr, 4).await;
+    }
+    let runs = |vars: Value| {
+        let a = &a;
+        async move {
+            let (c, r) = q(a, &a.p, "Runs", "{ project { runs { edges { node { historyKeys } } } } }", vars).await;
+            assert_eq!(c, StatusCode::OK, "{r}");
+            r["data"]["project"].clone()
+        }
+    };
+    let names = |p: &Value| p["runs"]["edges"].as_array().unwrap().iter().map(|e| e["node"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let p = runs(json!({ "project": "p", "entity": "p", "filters": "{}", "order": "+created_at", "perPage": 50 })).await;
+    assert_eq!((p["runCount"].as_u64(), names(&p)), (Some(3), vec!["r1".to_string(), "r2".into(), "r3".into()]));
+    let n = &p["runs"]["edges"][0]["node"];
+    assert_eq!((n["state"].as_str(), n["displayName"].as_str()), (Some("finished"), Some("r1")));
+    assert_eq!(serde_json::from_str::<Value>(n["config"].as_str().unwrap()).unwrap(), json!({ "lr": { "value": 0.1 } }));
+    assert_eq!(serde_json::from_str::<Value>(n["summaryMetrics"].as_str().unwrap()).unwrap()["loss"], 0.25);
+    assert_eq!(n["historyKeys"]["lastStep"], 3);
+    assert!(n["projectId"].is_u64() && p["internalId"].is_string(), "the SDK does int(projectId); internalId is a string id");
+    // filters (W&B / MongoDB style) and order
+    let p = runs(json!({ "project": "p", "filters": r#"{"config.lr": {"$lt": 0.05}}"#, "order": "-config.lr.value" })).await;
+    assert_eq!((p["runCount"].as_u64(), names(&p)), (Some(2), vec!["r2".to_string(), "r3".into()]));
+    let p = runs(json!({ "project": "p", "filters": r#"{"$or": [{"tags": "small"}, {"display_name": {"$regex": "^R1$", "$options": "i"}}]}"#, "order": "+summary_metrics.loss" })).await;
+    assert_eq!(p["runCount"], 3);
+    // pages: a cursor walks the list, hasNextPage ends it
+    let (mut cur, mut seen) = (Value::Null, vec![]);
+    loop {
+        let p = runs(json!({ "project": "p", "perPage": 2, "cursor": cur })).await;
+        seen.extend(names(&p));
+        if !p["runs"]["pageInfo"]["hasNextPage"].as_bool().unwrap() {
+            break;
+        }
+        cur = p["runs"]["pageInfo"]["endCursor"].clone();
+    }
+    assert_eq!(seen, vec!["r1", "r2", "r3"]);
+    // a page size past the cap is clamped, not honoured or refused
+    let p = runs(json!({ "project": "p", "perPage": 1_000_000_000u64 })).await;
+    assert_eq!(names(&p).len(), 3);
+    // filters that are not supported, too deep, or bad patterns are refused up front
+    let mut deep = json!({ "name": "r1" });
+    for _ in 0..20 {
+        deep = json!({ "$and": [deep] });
+    }
+    for bad in [json!({ "$where": "1" }).to_string(), deep.to_string(), json!({ "name": { "$regex": "(" } }).to_string(), json!({ "name": { "$regex": "a".repeat(1000) } }).to_string(), "not json".into()] {
+        let (c, r) = q(&a, &a.p, "Runs", "{}", json!({ "project": "p", "filters": bad })).await;
+        assert_eq!(c, StatusCode::BAD_REQUEST, "{r}");
+    }
+}
+
+#[tokio::test]
+async fn api_run_history_and_files() {
+    let a = app("api-hist");
+    logged_run(&a, "h", 0.1, 10).await;
+    let v = json!({ "project": "p", "entity": "x", "name": "h" });
+    let (c, r) = q(&a, &a.p, "Run", "{ project { run { config } } }", v.clone()).await;
+    assert_eq!((c, r["data"]["project"]["run"]["name"].as_str()), (StatusCode::OK, Some("h")));
+    // history(): every row (as JSON strings), and sampled to `samples`
+    let (_, r) = q(&a, &a.p, "RunFullHistory", "{ project { run { history(samples: $samples) } } }", json!({ "project": "p", "name": "h", "samples": 500 })).await;
+    let rows: Vec<Value> = r["data"]["project"]["run"]["history"].as_array().unwrap().iter().map(|s| serde_json::from_str(s.as_str().unwrap()).unwrap()).collect();
+    assert_eq!(rows.len(), 10);
+    assert_eq!((rows[3]["_step"].as_u64(), rows[3]["loss"].as_f64()), (Some(3), Some(0.25)));
+    let (_, r) = q(&a, &a.p, "RunFullHistory", "{ project { run { history(samples: $samples) } } }", json!({ "project": "p", "name": "h", "samples": 3 })).await;
+    assert_eq!(r["data"]["project"]["run"]["history"].as_array().unwrap().len(), 3);
+    // history(keys=): one list per spec, only those keys
+    let (_, r) = q(&a, &a.p, "RunSampledHistory", "{}", json!({ "project": "p", "name": "h", "specs": [json!({ "keys": ["_step", "loss"], "samples": 500 }).to_string()] })).await;
+    let s = &r["data"]["project"]["run"]["sampledHistory"][0];
+    assert_eq!((s.as_array().unwrap().len(), s[0].as_object().unwrap().len()), (10, 2));
+    // wandb-core's scan_history pages: inclusive spec range; HistoryPage's maxStep is exclusive
+    let (_, r) = q(&a, &a.p, "SampledHistoryPage", "{}", json!({ "project": "p", "run": "h", "spec": json!({ "keys": ["_step", "acc"], "minStep": 2, "maxStep": 4, "samples": 3 }).to_string() })).await;
+    let steps: Vec<u64> = r["data"]["project"]["run"]["sampledHistory"][0].as_array().unwrap().iter().map(|x| x["_step"].as_u64().unwrap()).collect();
+    assert_eq!(steps, vec![2, 3, 4]);
+    let (_, r) = q(&a, &a.p, "HistoryPage", "{}", json!({ "project": "p", "run": "h", "minStep": 2, "maxStep": 4, "pageSize": 1000 })).await;
+    assert_eq!(r["data"]["project"]["run"]["history"].as_array().unwrap().len(), 2);
+    let (_, r) = q(&a, &a.p, "RunParquetHistory", "{}", json!({ "project": "p", "runName": "h", "liveKeys": ["_step"] })).await;
+    let ph = &r["data"]["project"]["run"]["parquetHistory"];
+    assert_eq!((ph["parquetUrls"].as_array().map(Vec::len), ph["liveData"].as_array().map(Vec::len)), (Some(0), Some(10)));
+    let (_, r) = q(&a, &a.p, "RunHistoryKeys", "{}", v.clone()).await;
+    assert_eq!(r["data"]["project"]["run"]["historyKeys"]["lastStep"], 9);
+    // a run that does not exist: null, as W&B (the SDK says "Could not find run")
+    let (c, r) = q(&a, &a.p, "Run", "{}", json!({ "project": "p", "name": "nope" })).await;
+    assert_eq!((c, r["data"]["project"]["run"].is_null()), (StatusCode::OK, true));
+    // run.files(): signed download URLs, usable without credentials, for that path only
+    let (_, r) = gql(&a, &a.p, "CreateRunFiles", json!({ "project": "p", "run": "h", "files": ["ckpt/best.pt"] })).await;
+    let up = r["data"]["createRunFiles"]["files"][0]["uploadUrl"].as_str().unwrap().replace("http://127.0.0.1:9999", "");
+    assert_eq!(raw(&a.r, "PUT", &up, None, &[], b"weights".to_vec()).await.0, StatusCode::OK);
+    let (_, r) = q(&a, &a.p, "RunFiles", "{}", json!({ "project": "p", "name": "h", "fileNames": ["ckpt/best.pt"] })).await;
+    let f = &r["data"]["project"]["run"]["files"]["edges"][0]["node"];
+    assert_eq!((f["name"].as_str(), f["sizeBytes"].as_u64()), (Some("ckpt/best.pt"), Some(7)));
+    let dl = f["directUrl"].as_str().unwrap().replace("http://127.0.0.1:9999", "");
+    let (c, h, b) = raw(&a.r, "GET", &dl, None, &[], vec![]).await;
+    assert_eq!((c, b.as_slice(), h["content-type"].to_str().unwrap()), (StatusCode::OK, b"weights".as_slice(), "application/octet-stream"));
+    // a download signature is not an upload signature, is bound to its path, and cannot be edited
+    assert_eq!(raw(&a.r, "PUT", &dl, None, &[], b"evil".to_vec()).await.0, StatusCode::FORBIDDEN, "a download URL does not write");
+    assert_eq!(raw(&a.r, "GET", &up, None, &[], vec![]).await.0, StatusCode::FORBIDDEN, "an upload URL does not read");
+    assert_eq!(raw(&a.r, "GET", &dl.replace("ckpt/best.pt", "ckpt/other.pt"), None, &[], vec![]).await.0, StatusCode::FORBIDDEN);
+    let exp: u64 = dl.split("exp=").nth(1).unwrap().split('&').next().unwrap().parse().unwrap();
+    assert_eq!(raw(&a.r, "GET", &dl.replace(&format!("exp={exp}"), &format!("exp={}", exp + 999_999)), None, &[], vec![]).await.0, StatusCode::FORBIDDEN, "a longer expiry is a different signature");
+    assert_eq!(raw(&a.r, "GET", &format!("{}&sig=00", dl.split("&sig=").next().unwrap()), None, &[], vec![]).await.0, StatusCode::FORBIDDEN);
+    let (_, r) = q(&a, &a.p, "RunFiles", "{}", json!({ "project": "p", "name": "h", "pattern": "%.pt" })).await;
+    assert_eq!(r["data"]["project"]["run"]["files"]["edges"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn api_reads_are_scoped_to_the_token() {
+    let a = app("api-scope");
+    logged_run(&a, "secret", 0.1, 3).await;
+    // q's token reads q only: every read naming p is refused (not answered empty)
+    for (op, vars) in [
+        ("Runs", json!({ "project": "p", "filters": "{}" })),
+        ("Run", json!({ "project": "p", "name": "secret" })),
+        ("RunFullHistory", json!({ "project": "p", "name": "secret", "samples": 10 })),
+        ("RunSampledHistory", json!({ "project": "p", "name": "secret", "specs": ["{\"keys\":[\"loss\"]}"] })),
+        ("RunParquetHistory", json!({ "project": "p", "runName": "secret", "liveKeys": [] })),
+        ("HistoryPage", json!({ "project": "p", "run": "secret", "minStep": 0, "maxStep": 9, "pageSize": 9 })),
+        ("RunHistoryKeys", json!({ "project": "p", "name": "secret" })),
+        ("RunFiles", json!({ "project": "p", "name": "secret" })),
+        ("ArtifactMembershipByName", json!({ "project": "p", "entity": "p", "name": "m:latest" })),
+        ("GetArtifactMembershipFileUrls", json!({ "project": "p", "entity": "p", "collection": "m", "alias": "v0" })),
+    ] {
+        let (c, r) = q(&a, &a.q, op, "{}", vars).await;
+        assert_eq!(c, StatusCode::FORBIDDEN, "{op}: {r}");
+        assert!(r.to_string().find("secret").is_none() && r["data"].is_null(), "{op} leaks: {r}");
+    }
+    // q's own (empty) project lists nothing of p's
+    let (c, r) = q(&a, &a.q, "Runs", "{}", json!({ "project": "q", "filters": "{}" })).await;
+    assert_eq!((c, r["data"]["project"]["runCount"].as_u64()), (StatusCode::OK, Some(0)));
+    // no key, a bad key
+    for auth in [None, Some(basic("obsp_not-a-token"))] {
+        let (c, _) = send(&a.r, "POST", "/graphql", auth, json!({ "query": "query Runs {}", "variables": { "project": "p" } })).await;
+        assert_eq!(c, StatusCode::UNAUTHORIZED);
+    }
+}
+
+/// CreateArtifact .. CommitArtifact for `p/<run>`: files `name -> bytes`.
+async fn log_artifact(a: &App, run: &str, coll: &str, digest: &str, aliases: &[&str], files: &[(&str, &[u8])]) -> String {
+    let al: Vec<Value> = aliases.iter().map(|x| json!({ "alias": x, "artifactCollectionName": coll })).collect();
+    let (c, r) = gql(a, &a.p, "CreateArtifact", json!({ "input": { "artifactCollectionName": coll, "artifactTypeName": "model", "digest": digest,
+        "entityName": "p", "projectName": "p", "runName": run, "aliases": al, "metadata": "{\"epoch\":3}" } })).await;
+    assert_eq!(c, StatusCode::OK, "{r}");
+    let aid = r["data"]["createArtifact"]["artifact"]["id"].as_str().unwrap().to_string();
+    let contents: serde_json::Map<String, Value> = files.iter().map(|(n, b)| (n.to_string(), json!({ "digest": "d", "size": b.len() }))).collect();
+    let (_, r) = gql(a, &a.p, "CreateArtifactManifest", json!({ "artifactID": aid, "name": "wandb_manifest.json", "includeUpload": true })).await;
+    let murl = r["data"]["createArtifactManifest"]["artifactManifest"]["file"]["uploadUrl"].as_str().unwrap().replace("http://127.0.0.1:9999", "");
+    let af: Vec<Value> = files.iter().map(|(n, _)| json!({ "artifactID": aid, "name": n })).collect();
+    let (_, r) = gql(a, &a.p, "CreateArtifactFiles", json!({ "input": { "artifactFiles": af } })).await;
+    for (i, (_, b)) in files.iter().enumerate() {
+        let u = r["data"]["createArtifactFiles"]["files"]["edges"][i]["node"]["uploadUrl"].as_str().unwrap().replace("http://127.0.0.1:9999", "");
+        assert_eq!(raw(&a.r, "PUT", &u, None, &[], b.to_vec()).await.0, StatusCode::OK);
+    }
+    let man = json!({ "version": 1, "storagePolicy": "wandb-storage-policy-v1", "contents": contents });
+    assert_eq!(raw(&a.r, "PUT", &murl, None, &[], man.to_string().into_bytes()).await.0, StatusCode::OK);
+    let (c, r) = gql(a, &a.p, "CommitArtifact", json!({ "artifactID": aid })).await;
+    assert_eq!(c, StatusCode::OK, "{r}");
+    aid
+}
+
+#[tokio::test]
+async fn artifacts_resolve_and_download() {
+    let a = app("art-dl");
+    upsert(&a, "prod1", json!({})).await;
+    upsert(&a, "prod2", json!({})).await;
+    upsert(&a, "cons", json!({})).await;
+    let a0 = log_artifact(&a, "prod1", "m", "aaaaaaaaaaaaaaaaaaaa", &["latest", "best"], &[("model.pt", b"v0 weights"), ("sub/x.txt", b"x")]).await;
+    let a1 = log_artifact(&a, "prod2", "m", "bbbbbbbbbbbbbbbbbbbb", &["best"], &[("model.pt", b"v1 weights")]).await;
+    let member = |name: &str| {
+        let (a, name) = (&a, name.to_string());
+        async move {
+            let (c, r) = q(a, &a.p, "ArtifactMembershipByName", "{}", json!({ "entity": "p", "project": "p", "name": name })).await;
+            assert_eq!(c, StatusCode::OK, "{r}");
+            r["data"]["project"]["artifactCollectionMembership"].clone()
+        }
+    };
+    let aliases = |m: &Value| m["aliases"].as_array().unwrap().iter().map(|x| x["alias"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let m = member("m:latest").await;
+    assert_eq!((m["versionIndex"].as_u64(), m["artifact"]["id"].as_str()), (Some(1), Some(a1.as_str())));
+    assert_eq!((m["artifact"]["state"].as_str(), m["artifact"]["fileCount"].as_u64(), m["artifact"]["size"].as_u64()), (Some("COMMITTED"), Some(1), Some(10)));
+    assert_eq!(aliases(&m), vec!["best", "latest", "v1"]);
+    let m = member("m:v0").await;
+    assert_eq!((m["artifact"]["id"].as_str(), aliases(&m)), (Some(a0.as_str()), vec!["v0".to_string()]), "best moved to v1, latest is v1's");
+    assert_eq!(member("m:best").await["versionIndex"], 1);
+    assert!(member("m:v7").await.is_null() && member("other:latest").await.is_null());
+    // the manifest and the files: signed download URLs, no credentials needed
+    let (_, r) = q(&a, &a.p, "FetchArtifactManifest", "{}", json!({ "id": a0 })).await;
+    let mu = r["data"]["artifact"]["currentManifest"]["file"]["directUrl"].as_str().unwrap().replace("http://127.0.0.1:9999", "");
+    let (c, _, b) = raw(&a.r, "GET", &mu, None, &[], vec![]).await;
+    assert_eq!(c, StatusCode::OK);
+    assert!(serde_json::from_slice::<Value>(&b).unwrap()["contents"]["sub/x.txt"].is_object());
+    let (_, r) = q(&a, &a.p, "GetArtifactMembershipFileUrls", "{}", json!({ "entity": "p", "project": "p", "collection": "m", "alias": "v0", "perPage": 1 })).await;
+    let files = &r["data"]["project"]["artifactCollection"]["artifactMembership"]["files"];
+    assert_eq!((files["edges"].as_array().unwrap().len(), files["pageInfo"]["hasNextPage"].as_bool()), (1, Some(true)));
+    let (_, r) = q(&a, &a.p, "GetArtifactMembershipFileUrls", "{}", json!({ "entity": "p", "project": "p", "collection": "m", "alias": "v0", "cursor": files["pageInfo"]["endCursor"] })).await;
+    let n = &r["data"]["project"]["artifactCollection"]["artifactMembership"]["files"]["edges"][0]["node"];
+    assert_eq!(n["name"], "sub/x.txt");
+    let (c, _, b) = raw(&a.r, "GET", &n["directUrl"].as_str().unwrap().replace("http://127.0.0.1:9999", ""), None, &[], vec![]).await;
+    assert_eq!((c, b.as_slice()), (StatusCode::OK, b"x".as_slice()));
+    // UseArtifact: an event on the consumer
+    let (c, r) = gql(&a, &a.p, "UseArtifact", json!({ "entityName": "p", "projectName": "p", "runName": "cons", "artifactID": a1 })).await;
+    assert_eq!((c, r["data"]["useArtifact"]["artifact"]["id"].as_str()), (StatusCode::OK, Some(a1.as_str())));
+    assert!(lines(a.root.join("runs/p/cons/events.jsonl")).iter().any(|e| e["text"].as_str().unwrap().starts_with("artifact use p/m:v1 type=model from=p/prod2")));
+    // the server's record is not a file of the run: not listed, not readable, not writable
+    assert!(a.root.join("runs/p/prod1/files/artifacts/m/aaaaaaaaaaaaaaaa/.artifact.json").is_file());
+    let (_, r) = q(&a, &a.p, "RunFiles", "{}", json!({ "project": "p", "name": "prod1" })).await;
+    assert!(!r.to_string().contains(".artifact.json"));
+    assert_eq!(raw(&a.r, "PUT", "/api/v1/runs/p/prod1/files/artifacts/m/aaaaaaaaaaaaaaaa/.artifact.json", Some(format!("Bearer {}", a.p)), &[], b"{}".to_vec()).await.0, StatusCode::BAD_REQUEST);
+    let (c, _) = gql(&a, &a.p, "CreateArtifactFiles", json!({ "input": { "artifactFiles": [{ "artifactID": a0, "name": ".artifact.json" }] } })).await;
+    assert_eq!(c, StatusCode::BAD_REQUEST);
+    // another project's token: no manifest, no use, no lookup
+    for (op, vars) in [("FetchArtifactManifest", json!({ "id": a0 })), ("ArtifactByID", json!({ "id": a0 })), ("UseArtifact", json!({ "projectName": "q", "runName": "x", "artifactID": a0 }))] {
+        let (c, r) = q(&a, &a.q, op, "{}", vars).await;
+        assert_eq!(c, StatusCode::FORBIDDEN, "{op}: {r}");
+    }
 }

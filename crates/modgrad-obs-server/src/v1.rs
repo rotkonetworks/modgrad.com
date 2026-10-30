@@ -606,7 +606,7 @@ async fn stream_all(AxState(st): AxState<AppState>, Query(q): Query<HashMap<Stri
 async fn get_dispatch(st: AxState<AppState>, Path(path): Path<String>, q: Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
     use crate::http as hh;
     if crate::files::split_files(&st.0, &path).is_some() {
-        return crate::files::get_file(&st.0, &path, &h).await;
+        return crate::files::get_file(&st.0, &path, &q.0, &h).await;
     }
     let Some((run, action)) = split_action(&path, &["stream", "history", "config", "summary", "events", "samples"]) else {
         return Err(ApiError::Teach { status: StatusCode::NOT_FOUND, error: format!("no GET endpoint /api/v1/runs/{path}; the run reads are .../history, .../config, .../summary, .../events, .../samples and .../stream"), example: r#"curl "$OBS/api/v1/runs/my-project/my-run/history?keys=loss&from=0""# });

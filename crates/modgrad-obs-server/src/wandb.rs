@@ -1,0 +1,669 @@
+//! The W&B door: the unmodified `wandb` SDK pointed at this server
+//! (`WANDB_BASE_URL=<server>`, `WANDB_API_KEY=<obsp_ project token>`) logs
+//! into ordinary modgrad-obs runs. Only what the SDK calls is served (the
+//! measured protocol is `clients/python/tests/wandb_compat/wandb_base_url_stub.py`):
+//!
+//! * `POST /graphql`: `UpsertBucket` (create/update a run: config, display
+//!   name, tags, group, notes, job type), `RunResumeStatus` (resume),
+//!   `CreateRunFiles` and the artifact chain (`CreateArtifact`,
+//!   `CreateArtifactManifest`, `CreateArtifactFiles`, `CommitArtifact`), which
+//!   hand out signed upload URLs into the run file store (`crate::files`);
+//!   `Viewer`, `ServerFeaturesQuery` and a few lookups get minimal answers.
+//!   Anything else is a GraphQL error naming the operation.
+//! * `POST /files/<entity>/<project>/<run>/file_stream`: history lines
+//!   (`_step` = step, `_runtime` = t, inline histograms), the summary file,
+//!   and `complete`/`exitcode` (finish).
+//!
+//! Mapping: the run is `<wandb project>/<wandb run id>`; the token decides
+//! what may be written exactly as on the v1 API (a project token writes its
+//! own project only, so `WANDB_PROJECT` must be the token's project, or be
+//! left out). The entity is recorded but grants nothing. Every request
+//! needs the token (HTTP Basic `api:<token>`, as the SDK sends it, or
+//! Bearer); bodies are bounded.
+
+use crate::auth::{AuthedRequest, Cred};
+use crate::files::{clean_path, signed_url};
+use crate::http::{ApiError, AppState};
+use crate::ingest::IngestRequest;
+use crate::read::{ReadRequest, ReadResponse};
+use crate::state::{AUTO_STEP, Record};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, State as AxState};
+use axum::handler::Handler;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use base64::Engine;
+use modgrad_obs::{Histogram, Item};
+use serde_json::{Map, Value, json};
+use tower::ServiceExt;
+
+/// Largest GraphQL body (bytes, after gzip).
+pub const MAX_GQL: usize = 4 << 20;
+/// Largest file_stream body (bytes, after gzip).
+pub const MAX_STREAM: usize = 32 << 20;
+/// History lines a resume sees.
+const RESUME_TAIL: usize = 10;
+
+type R<T> = Result<T, Response>;
+
+fn gql_err(status: StatusCode, msg: impl Into<String>) -> Response {
+    let msg = msg.into();
+    let mut r = (status, axum::Json(json!({ "errors": [{ "message": msg }], "data": null }))).into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"modgrad-obs\""));
+    }
+    r
+}
+
+fn api_err(e: ApiError) -> Response {
+    let status = e.into_response().status();
+    gql_err(status, match status {
+        StatusCode::UNAUTHORIZED => "modgrad-obs: the API key is not a valid token for this server (WANDB_API_KEY=obsp_...)".to_string(),
+        _ => format!("modgrad-obs: request refused ({status})"),
+    })
+}
+
+/// The caller: its credential and the token it sent.
+struct Caller {
+    cred: Cred,
+    token: String,
+}
+
+/// `Authorization: Basic base64(api:<token>)` (what the SDK sends) or `Bearer <token>`.
+fn token_of(h: &HeaderMap) -> Option<String> {
+    let v = h.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, rest) = v.split_once(' ')?;
+    let t = if scheme.eq_ignore_ascii_case("basic") {
+        let raw = base64::engine::general_purpose::STANDARD.decode(rest.trim()).ok()?;
+        let s = String::from_utf8(raw).ok()?;
+        match s.split_once(':') {
+            Some((_, pw)) => pw.to_string(),
+            None => s,
+        }
+    } else if scheme.eq_ignore_ascii_case("bearer") {
+        rest.trim().to_string()
+    } else {
+        return None;
+    };
+    (!t.is_empty()).then_some(t)
+}
+
+fn caller(st: &AppState, h: &HeaderMap) -> R<Caller> {
+    let Some(token) = token_of(h) else {
+        return Err(gql_err(StatusCode::UNAUTHORIZED, "modgrad-obs: send the project token as the API key (WANDB_API_KEY=obsp_...)"));
+    };
+    match st.auth.cred(Some(&token)) {
+        Ok(Cred::None) => Err(gql_err(StatusCode::UNAUTHORIZED, "modgrad-obs: no credential")),
+        Ok(cred) => Ok(Caller { cred, token }),
+        Err(e) => Err(api_err(ApiError::Auth(e))),
+    }
+}
+
+fn token_project(c: &Cred) -> String {
+    match c {
+        Cred::Project(p) => p.clone(),
+        Cred::Run(r) => crate::account::project_of(r).to_string(),
+        Cred::None => "uncategorized".into(),
+    }
+}
+
+/// One run-id segment from a W&B name: `[A-Za-z0-9_.-]`, others become `-`.
+fn seg(s: &str) -> String {
+    let o: String = s.trim().chars().take(128).map(|c| if c.is_ascii_alphanumeric() || "_.-".contains(c) { c } else { '-' }).collect();
+    match o.as_str() {
+        "" | "." | ".." => "-".into(),
+        _ => o,
+    }
+}
+
+/// (project, run id) for a W&B (project, run name); refuses what `c` may
+/// not write. A missing project (or W&B's `uncategorized`) is the token's.
+fn run_id(st: &AppState, c: &Caller, project: Option<&str>, name: &str) -> R<(String, String)> {
+    let proj = match project.map(str::trim).filter(|p| !p.is_empty() && *p != "uncategorized") {
+        Some(p) => seg(p),
+        None => token_project(&c.cred),
+    };
+    let id = format!("{proj}/{}", seg(name));
+    if !crate::state::valid_run_name(&id) {
+        return Err(gql_err(StatusCode::BAD_REQUEST, format!("modgrad-obs: {id:?} is not a valid run id")));
+    }
+    st.auth.check(&id, &c.cred).map_err(|e| match e {
+        crate::AuthError::Forbidden(_) => gql_err(
+            StatusCode::FORBIDDEN,
+            format!("modgrad-obs: this token is for project {:?}; set WANDB_PROJECT={:?} (or leave it out), or use a token for {proj:?}", token_project(&c.cred), token_project(&c.cred)),
+        ),
+        e => api_err(ApiError::Auth(e)),
+    })?;
+    Ok((proj, id))
+}
+
+/// The body, gunzipped when `Content-Encoding: gzip`, at most `limit` bytes.
+fn body_of(h: &HeaderMap, b: &Bytes, limit: usize) -> R<Vec<u8>> {
+    let gz = h.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("gzip"));
+    let out = if gz {
+        use std::io::Read;
+        let mut o = Vec::new();
+        flate2::read::GzDecoder::new(&b[..]).take(limit as u64 + 1).read_to_end(&mut o).map_err(|e| gql_err(StatusCode::BAD_REQUEST, format!("bad gzip body: {e}")))?;
+        o
+    } else {
+        b.to_vec()
+    };
+    if out.len() > limit {
+        return Err(gql_err(StatusCode::PAYLOAD_TOO_LARGE, format!("body over {} MiB", limit >> 20)));
+    }
+    Ok(out)
+}
+
+/// JSON that may carry bare `NaN` / `Infinity` / `-Infinity` (made `null`).
+fn lenient(s: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str(s) {
+        return Some(v);
+    }
+    let (mut o, mut in_str, mut esc) = (String::with_capacity(s.len()), false, false);
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if in_str {
+            o.push(c);
+            esc = !esc && c == '\\';
+            in_str = esc || c != '"';
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+        }
+        let tok = ["-Infinity", "Infinity", "NaN"].into_iter().find(|t| rest.starts_with(t));
+        match tok {
+            Some(t) => {
+                o.push_str("null");
+                rest = &rest[t.len()..];
+            }
+            None => {
+                o.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    serde_json::from_str(&o).ok()
+}
+
+fn str_var<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(Value::as_str)
+}
+
+fn b64id(kind: &str, s: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(format!("{kind}:{s}"))
+}
+
+/// W&B config `{"k": {"value": v, "desc": ..}, "_wandb": ..}` -> `{"k": v}`.
+pub fn unwrap_config(v: &Value) -> Map<String, Value> {
+    let mut o = Map::new();
+    if let Value::Object(m) = v {
+        for (k, x) in m.iter().filter(|(k, _)| k.as_str() != "_wandb") {
+            let val = match x {
+                Value::Object(w) if w.contains_key("value") => w["value"].clone(),
+                other => other.clone(),
+            };
+            o.insert(k.clone(), val);
+        }
+    }
+    o
+}
+
+fn wrap_config(c: &Value) -> String {
+    let m: Map<String, Value> = c.as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), json!({ "value": v }))).collect()).unwrap_or_default();
+    Value::Object(m).to_string()
+}
+
+/// A W&B summary without its internals (`_step`, `_runtime`, `_wandb`, ...)
+/// and without media references (`{"_type": ...}`).
+pub fn clean_summary(v: &Value) -> Map<String, Value> {
+    let mut o = Map::new();
+    if let Value::Object(m) = v {
+        for (k, x) in m {
+            if k.starts_with('_') || x.get("_type").is_some() {
+                continue;
+            }
+            o.insert(k.clone(), x.clone());
+        }
+    }
+    o
+}
+
+/// `{"_type": "histogram", "values", "bins" | "packedBins"}` -> a histogram
+/// (checked here: one bad record would refuse the whole append).
+fn histogram(o: &Map<String, Value>) -> Option<Histogram> {
+    let counts: Vec<f32> = o.get("values")?.as_array()?.iter().map(|x| x.as_f64().map(|f| f as f32)).collect::<Option<_>>()?;
+    let edges: Vec<f64> = match (o.get("bins"), o.get("packedBins")) {
+        (Some(b), _) => b.as_array()?.iter().map(Value::as_f64).collect::<Option<_>>()?,
+        (None, Some(p)) => {
+            let (min, size, n) = (p.get("min")?.as_f64()?, p.get("size")?.as_f64()?, p.get("count")?.as_u64()? as usize);
+            (0..=n.min(1 << 16)).map(|i| min + i as f64 * size).collect()
+        }
+        _ => return None,
+    };
+    (!counts.is_empty() && edges.len() == counts.len() + 1 && edges.iter().all(|e| e.is_finite()) && counts.iter().all(|c| c.is_finite())).then_some(Histogram { edges, counts })
+}
+
+fn flatten(prefix: &str, v: &Value, depth: usize, items: &mut Vec<(String, Item)>) {
+    match v {
+        Value::Number(n) => {
+            if let Some(x) = n.as_f64() {
+                items.push((prefix.to_string(), Item::Scalar(x)));
+            }
+        }
+        Value::Bool(b) => items.push((prefix.to_string(), Item::Scalar(if *b { 1.0 } else { 0.0 }))),
+        // None / NaN / inf: a gap, as on the v1 API
+        Value::Null => items.push((prefix.to_string(), Item::Scalar(f64::NAN))),
+        Value::String(s) if matches!(s.as_str(), "NaN" | "nan" | "Infinity" | "-Infinity" | "inf" | "-inf") => items.push((prefix.to_string(), Item::Scalar(f64::NAN))),
+        Value::Object(o) if o.get("_type").and_then(Value::as_str) == Some("histogram") => {
+            if let Some(h) = histogram(o) {
+                items.push((prefix.to_string(), Item::Histogram(h)));
+            }
+        }
+        // media references: the data arrives as an upload (crate::files)
+        Value::Object(o) if o.contains_key("_type") => {}
+        Value::Object(o) if depth < 4 => {
+            for (k, x) in o {
+                flatten(&format!("{prefix}/{k}"), x, depth + 1, items);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One `wandb-history.jsonl` line -> a `Log` record (None: nothing numeric).
+pub fn history_record(line: &str) -> Option<Record> {
+    let v = lenient(line)?;
+    let o = v.as_object()?;
+    let step = match o.get("_step").and_then(Value::as_f64) {
+        Some(s) if s >= 0.0 && s.fract() == 0.0 && s < 9e15 => s as u64,
+        _ => AUTO_STEP,
+    };
+    let t = o.get("_runtime").and_then(Value::as_f64).filter(|t| t.is_finite());
+    let mut items = Vec::new();
+    for (k, x) in o.iter().filter(|(k, _)| !matches!(k.as_str(), "_step" | "_runtime" | "_timestamp" | "_wandb")) {
+        flatten(k, x, 0, &mut items);
+    }
+    (!items.is_empty()).then_some(Record::Log { step, t, items })
+}
+
+async fn send(st: &AppState, c: &Caller, req: IngestRequest) -> R<crate::AuthedResponse> {
+    st.authed().oneshot(AuthedRequest { token: Some(c.token.clone()), cred: Some(c.cred.clone()), req }).await.map_err(|e| api_err(ApiError::from_box(e)))
+}
+
+async fn read(st: &AppState, req: ReadRequest) -> Option<ReadResponse> {
+    st.read.clone().oneshot(req).await.ok()
+}
+
+fn exists(st: &AppState, id: &str) -> bool {
+    st.read.snapshot().runs.contains_key(id)
+}
+
+/// History rows of a run as W&B lines (`_step`, `_runtime`, finite values).
+async fn history_rows(st: &AppState, id: &str) -> Vec<Value> {
+    let Some(ReadResponse::History(b)) = read(st, ReadRequest::History { run: id.to_string(), keys: vec![], range: 0..u64::MAX, stride: 1 }).await else { return vec![] };
+    (0..b.steps.len())
+        .map(|i| {
+            let mut m = Map::new();
+            m.insert("_step".into(), json!(b.steps[i]));
+            if b.t[i].is_finite() {
+                m.insert("_runtime".into(), json!(b.t[i]));
+            }
+            for (k, col) in &b.columns {
+                if col[i].is_finite() {
+                    m.insert(k.clone(), json!(col[i]));
+                }
+            }
+            Value::Object(m)
+        })
+        .collect()
+}
+
+/// What the run's `config.json` says: (config, meta.extra).
+async fn stored(st: &AppState, id: &str) -> (Value, Value) {
+    match read(st, ReadRequest::Config(id.to_string())).await {
+        Some(ReadResponse::Config(v)) => (v.get("config").cloned().unwrap_or(json!({})), v.pointer("/meta/extra").cloned().unwrap_or(json!({}))),
+        _ => (json!({}), json!({})),
+    }
+}
+
+fn project_json(proj: &str, entity: &str) -> Value {
+    json!({ "id": b64id("Project", proj), "name": proj, "entity": { "id": b64id("Entity", entity), "name": entity } })
+}
+
+async fn bucket(st: &AppState, id: &str, proj: &str, entity: &str, resume: bool) -> Value {
+    let (config, extra) = stored(st, id).await;
+    let name = id.rsplit('/').next().unwrap_or(id);
+    let rows = history_rows(st, id).await;
+    let mut b = json!({
+        "id": b64id("Run", id), "name": name, "displayName": extra.get("display_name").cloned().unwrap_or(json!(name)),
+        "description": extra.get("notes").cloned().unwrap_or(Value::Null), "config": wrap_config(&config), "sweepName": null,
+        "project": project_json(proj, entity), "historyLineCount": rows.len(),
+    });
+    if resume {
+        let summary = match read(st, ReadRequest::Summary(id.to_string())).await {
+            Some(ReadResponse::Summary(Some(s))) => s.get("summary").cloned().unwrap_or(json!({})),
+            _ => json!({}),
+        };
+        let mut tail: Vec<String> = rows[rows.len().saturating_sub(RESUME_TAIL)..].iter().map(Value::to_string).collect();
+        // a step holding only arrays (a histogram, an image) is a logged step
+        // too: the SDK resumes after the last `_step` it sees
+        let last_row = rows.last().and_then(|r| r["_step"].as_u64());
+        let dir = st.read.snapshot().runs.get(id).map(|c| c.dir.clone());
+        if let Some(last) = dir.and_then(|d| crate::state::last_logged_step(&d)).filter(|l| last_row.is_none_or(|r| *l > r)) {
+            tail.push(json!({ "_step": last }).to_string());
+        }
+        b["summaryMetrics"] = json!(summary.to_string());
+        b["logLineCount"] = json!(0);
+        b["eventsLineCount"] = json!(0);
+        b["historyTail"] = json!(json!(tail).to_string());
+        b["eventsTail"] = json!("[]");
+        b["tags"] = extra.get("tags").cloned().unwrap_or(json!([]));
+        b["notes"] = extra.get("notes").cloned().unwrap_or(Value::Null);
+        b["wandbConfig"] = json!(json!({ "t": null }).to_string());
+    }
+    b
+}
+
+/// `meta.extra` fields an UpsertBucket sets (only the non-null ones).
+fn meta_patch(v: &Value, proj: &str) -> Map<String, Value> {
+    let mut m = Map::new();
+    for (var, key) in [("displayName", "display_name"), ("groupName", "group"), ("notes", "notes"), ("jobType", "job_type"), ("sweep", "sweep"), ("program", "program")] {
+        if let Some(s) = str_var(v, var) {
+            m.insert(key.into(), json!(s));
+        }
+    }
+    if !m.contains_key("notes") {
+        if let Some(d) = str_var(v, "description") {
+            m.insert("notes".into(), json!(d));
+        }
+    }
+    if let Some(t) = v.get("tags").and_then(Value::as_array) {
+        m.insert("tags".into(), json!(t.iter().filter_map(Value::as_str).collect::<Vec<_>>()));
+    }
+    // the entity echoed back is the project; only a real one is worth keeping
+    if let Some(e) = str_var(v, "entity").filter(|e| !e.is_empty() && *e != proj) {
+        m.insert("entity".into(), json!(e));
+    }
+    m
+}
+
+fn entity_of(v: &Value, key: &str, proj: &str) -> String {
+    str_var(v, key).filter(|e| !e.is_empty()).map(seg).unwrap_or_else(|| proj.to_string())
+}
+
+async fn upsert_bucket(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
+    let name = match str_var(v, "name").filter(|n| !n.is_empty()) {
+        Some(n) => n.to_string(),
+        None => crate::v1::auto_name(modgrad_obs::now_unix(), &crate::v1::suffix()),
+    };
+    let (proj, id) = run_id(st, c, str_var(v, "project"), &name)?;
+    let config = str_var(v, "config").and_then(lenient).map(|c| unwrap_config(&c));
+    let mut patch = meta_patch(v, &proj);
+    if !exists(st, &id) {
+        patch.insert("source".into(), json!("wandb"));
+        if let Some(h) = str_var(v, "host") {
+            patch.insert("hostname".into(), json!(h));
+        }
+        if let Some(g) = str_var(v, "commit") {
+            patch.insert("git".into(), json!(g));
+        }
+        let config = Value::Object(config.unwrap_or_default());
+        send(st, c, IngestRequest::CreateRun { name: id.clone(), project: Some(proj.clone()), config, meta: Some(Value::Object(patch)) }).await?;
+    } else {
+        if let Some(cfg) = config.filter(|c| !c.is_empty()) {
+            send(st, c, IngestRequest::Config { run: id.clone(), config: Value::Object(cfg) }).await?;
+        }
+        if !patch.is_empty() {
+            send(st, c, IngestRequest::Meta { run: id.clone(), extra: Value::Object(patch) }).await?;
+        }
+    }
+    if let Some(s) = str_var(v, "summaryMetrics").and_then(lenient).map(|s| clean_summary(&s)).filter(|s| !s.is_empty()) {
+        send(st, c, IngestRequest::Summary { run: id.clone(), summary: Value::Object(s) }).await?;
+    }
+    let entity = entity_of(v, "entity", &proj);
+    Ok(json!({ "upsertBucket": { "bucket": bucket(st, &id, &proj, &entity, false).await, "inserted": true } }))
+}
+
+async fn resume_status(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
+    let name = str_var(v, "name").ok_or_else(|| gql_err(StatusCode::BAD_REQUEST, "RunResumeStatus needs name"))?;
+    let (proj, id) = run_id(st, c, str_var(v, "project"), name)?;
+    let entity = entity_of(v, "entity", &proj);
+    let mut model = project_json(&proj, &entity);
+    model["bucket"] = if exists(st, &id) { bucket(st, &id, &proj, &entity, true).await } else { Value::Null };
+    Ok(json!({ "model": model }))
+}
+
+async fn create_run_files(st: &AppState, c: &Caller, v: &Value, base: &str) -> R<Value> {
+    let name = str_var(v, "run").ok_or_else(|| gql_err(StatusCode::BAD_REQUEST, "CreateRunFiles needs run"))?;
+    let (_, id) = run_id(st, c, str_var(v, "project"), name)?;
+    if !exists(st, &id) {
+        return Err(gql_err(StatusCode::NOT_FOUND, format!("modgrad-obs: no run {id:?}")));
+    }
+    let files: Vec<Value> = v
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).filter_map(|f| clean_path(f).ok()).map(|f| json!({ "name": f, "uploadUrl": signed_url(base, &id, &f) })).collect())
+        .unwrap_or_default();
+    Ok(json!({ "createRunFiles": { "runID": b64id("Run", &id), "uploadHeaders": [], "files": files } }))
+}
+
+// ------------------------------------------------------------- artifacts
+
+/// An artifact's opaque id carries what later calls need: (run, collection,
+/// type, digest). Decoding it is never trusted alone: the run is checked
+/// against the caller's token on every call.
+fn artifact_id(run: &str, coll: &str, ty: &str, digest: &str, step: Option<u64>) -> String {
+    let step = step.map_or(String::new(), |s| s.to_string());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json!([run, coll, ty, digest, step]).to_string())
+}
+
+struct Art {
+    run: String,
+    coll: String,
+    ty: String,
+    digest: String,
+    /// The history step it was logged at (`""` = unknown).
+    step: String,
+}
+
+impl Art {
+    fn dir(&self) -> String {
+        format!("artifacts/{}/{}", seg(&self.coll), seg(&self.digest.chars().take(16).collect::<String>()))
+    }
+}
+
+fn art_of(st: &AppState, c: &Caller, id: Option<&str>) -> R<Art> {
+    let bad = || gql_err(StatusCode::BAD_REQUEST, "modgrad-obs: unknown artifact id");
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id.ok_or_else(bad)?).map_err(|_| bad())?;
+    let v: Vec<String> = serde_json::from_slice(&raw).map_err(|_| bad())?;
+    let [run, coll, ty, digest, step]: [String; 5] = v.try_into().map_err(|_| bad())?;
+    st.auth.check(&run, &c.cred).map_err(|_| gql_err(StatusCode::FORBIDDEN, "modgrad-obs: this token may not write that artifact's run"))?;
+    if !exists(st, &run) {
+        return Err(bad());
+    }
+    Ok(Art { run, coll, ty, digest, step })
+}
+
+async fn create_artifact(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
+    let i = v.get("input").cloned().unwrap_or(Value::Null);
+    let run = str_var(&i, "runName").ok_or_else(|| gql_err(StatusCode::BAD_REQUEST, "modgrad-obs: artifacts are stored with a run; log it from inside a run"))?;
+    let (_, id) = run_id(st, c, str_var(&i, "projectName"), run)?;
+    if !exists(st, &id) {
+        return Err(gql_err(StatusCode::NOT_FOUND, format!("modgrad-obs: no run {id:?}")));
+    }
+    let coll = str_var(&i, "artifactCollectionName").unwrap_or("artifact");
+    let aid = artifact_id(&id, coll, str_var(&i, "artifactTypeName").unwrap_or("unspecified"), str_var(&i, "digest").unwrap_or("nodigest"), i.get("historyStep").and_then(Value::as_u64));
+    Ok(json!({ "createArtifact": { "artifact": { "id": aid, "state": "PENDING", "artifactSequence": { "id": b64id("Sequence", &format!("{id}/{coll}")), "latestArtifact": null } } } }))
+}
+
+async fn artifact_manifest(st: &AppState, c: &Caller, v: &Value, base: &str, op: &str) -> R<Value> {
+    let a = art_of(st, c, str_var(v, "artifactID"))?;
+    let name = clean_path(str_var(v, "name").unwrap_or("wandb_manifest.json")).map_err(|e| gql_err(StatusCode::BAD_REQUEST, e))?;
+    let path = format!("{}/{name}", a.dir());
+    let mut file = json!({ "id": b64id("File", &path) });
+    if v.get("includeUpload").and_then(Value::as_bool).unwrap_or(true) {
+        file["uploadUrl"] = json!(signed_url(base, &a.run, &path));
+        file["uploadHeaders"] = json!([]);
+    }
+    let key = if op == "UpdateArtifactManifest" { "updateArtifactManifest" } else { "createArtifactManifest" };
+    Ok(json!({ key: { "artifactManifest": { "id": b64id("Manifest", &path), "file": file } } }))
+}
+
+async fn create_artifact_files(st: &AppState, c: &Caller, v: &Value, base: &str) -> R<Value> {
+    let files = v.pointer("/input/artifactFiles").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut edges = Vec::new();
+    for f in &files {
+        let a = art_of(st, c, str_var(f, "artifactID"))?;
+        let name = clean_path(str_var(f, "name").unwrap_or("")).map_err(|e| gql_err(StatusCode::BAD_REQUEST, e))?;
+        let path = format!("{}/{name}", a.dir());
+        edges.push(json!({ "node": {
+            "id": b64id("File", &path), "name": name, "displayName": name, "storagePath": path,
+            "uploadUrl": signed_url(base, &a.run, &path), "uploadHeaders": [], "uploadMultipartUrls": null,
+            "artifact": { "id": str_var(f, "artifactID") },
+        } }));
+    }
+    Ok(json!({ "createArtifactFiles": { "files": { "edges": edges } } }))
+}
+
+async fn commit_artifact(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
+    let aid = str_var(v, "artifactID");
+    let a = art_of(st, c, aid)?;
+    let text = format!("artifact log {}/{} type={} digest={} files={}", crate::account::project_of(&a.run), a.coll, a.ty, a.digest.chars().take(12).collect::<String>(), a.dir());
+    send(st, c, IngestRequest::Rows { run: a.run.clone(), records: vec![Record::Event { step: a.step.parse().unwrap_or(AUTO_STEP), t: None, text }] }).await?;
+    Ok(json!({ "commitArtifact": { "artifact": { "id": aid, "digest": a.digest } } }))
+}
+
+// ------------------------------------------------------------- handlers
+
+/// The operation's name: `operationName`, else the first `query X` / `mutation X`.
+fn op_name(q: &Value) -> String {
+    if let Some(n) = q.get("operationName").and_then(Value::as_str).filter(|n| !n.is_empty()) {
+        return n.to_string();
+    }
+    let text = q.get("query").and_then(Value::as_str).unwrap_or("");
+    for kw in ["query", "mutation"] {
+        let mut from = 0;
+        while let Some(i) = text[from..].find(kw).map(|i| i + from) {
+            let before_ok = i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric();
+            let rest = &text[i + kw.len()..];
+            let name: String = rest.trim_start().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            if before_ok && rest.starts_with(char::is_whitespace) && !name.is_empty() {
+                return name;
+            }
+            from = i + kw.len();
+        }
+    }
+    String::new()
+}
+
+async fn graphql(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> Response {
+    let c = match caller(&st, &h) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let b = match body_of(&h, &body, MAX_GQL) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let Ok(q) = serde_json::from_slice::<Value>(&b) else { return gql_err(StatusCode::BAD_REQUEST, "the body is not a GraphQL JSON request") };
+    let op = op_name(&q);
+    let v = q.get("variables").cloned().filter(Value::is_object).unwrap_or(json!({}));
+    let base = st.base_url(&h);
+    let me = token_project(&c.cred);
+    let data: R<Value> = match op.as_str() {
+        "Viewer" => Ok(json!({ "viewer": { "id": b64id("User", &me), "entity": me, "username": me, "email": null, "flags": "{}", "teams": { "edges": [] } } })),
+        "GetDefaultEntity" => Ok(json!({ "viewer": { "id": b64id("User", &me), "entity": me } })),
+        "ServerFeaturesQuery" => Ok(json!({ "serverInfo": { "features": [] } })),
+        "OrganizationCoreWeaveOrganizationID" => Ok(json!({ "entity": { "organization": null } })),
+        "ArtifactType" => Ok(json!({ "project": { "artifact": null } })),
+        "UpsertBucket" => upsert_bucket(&st, &c, &v).await,
+        "RunResumeStatus" => resume_status(&st, &c, &v).await,
+        "CreateRunFiles" => create_run_files(&st, &c, &v, &base).await,
+        "CreateArtifact" => create_artifact(&st, &c, &v).await,
+        "CreateArtifactManifest" | "UpdateArtifactManifest" => artifact_manifest(&st, &c, &v, &base, &op).await,
+        "CreateArtifactFiles" => create_artifact_files(&st, &c, &v, &base).await,
+        "CommitArtifact" => commit_artifact(&st, &c, &v).await,
+        other => {
+            tracing::info!(op = other, "wandb: unsupported GraphQL operation");
+            return gql_err(StatusCode::OK, format!("modgrad-obs: the W&B operation {other:?} is not supported by this server"));
+        }
+    };
+    match data {
+        Ok(d) => axum::Json(json!({ "data": d })).into_response(),
+        Err(r) => r,
+    }
+}
+
+async fn file_stream(AxState(st): AxState<AppState>, Path((_entity, project, run)): Path<(String, String, String)>, h: HeaderMap, body: Bytes) -> Response {
+    let res: R<Response> = async {
+        let c = caller(&st, &h)?;
+        let b = body_of(&h, &body, MAX_STREAM)?;
+        let q: Value = serde_json::from_slice(&b).map_err(|_| gql_err(StatusCode::BAD_REQUEST, "file_stream: the body is not JSON"))?;
+        let (_, id) = run_id(&st, &c, Some(&project), &run)?;
+        let lines = |f: &str| -> Vec<String> { q.pointer(&format!("/files/{f}/content")).and_then(Value::as_array).map(|a| a.iter().filter_map(|l| l.as_str().map(String::from)).collect()).unwrap_or_default() };
+        let records: Vec<Record> = lines("wandb-history.jsonl").iter().filter_map(|l| history_record(l)).collect();
+        if !records.is_empty() {
+            send(&st, &c, IngestRequest::Rows { run: id.clone(), records }).await?;
+        }
+        if let Some(s) = lines("wandb-summary.json").last().and_then(|l| lenient(l)).map(|s| clean_summary(&s)).filter(|s| !s.is_empty()) {
+            send(&st, &c, IngestRequest::Summary { run: id.clone(), summary: Value::Object(s) }).await?;
+        }
+        if q.get("complete").and_then(Value::as_bool) == Some(true) {
+            let summary = match q.get("exitcode").and_then(Value::as_i64) {
+                Some(code) => json!({ "exit_code": code }),
+                None => Value::Null,
+            };
+            send(&st, &c, IngestRequest::Finish { run: id.clone(), summary }).await?;
+        }
+        Ok(axum::Json(json!({ "exitcode": null, "limits": {} })).into_response())
+    }
+    .await;
+    res.unwrap_or_else(|r| r)
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/graphql", post(graphql.layer(DefaultBodyLimit::max(MAX_GQL))))
+        .route("/files/:entity/:project/:run/file_stream", post(file_stream.layer(DefaultBodyLimit::max(MAX_STREAM))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_and_summary() {
+        let c = unwrap_config(&json!({"lr": {"value": 0.1, "desc": null}, "_wandb": {"value": {"t": 1}}, "raw": 3}));
+        assert_eq!(Value::Object(c), json!({"lr": 0.1, "raw": 3}));
+        let s = clean_summary(&json!({"_step": 5, "_wandb": {"runtime": 0}, "loss": 0.2, "img": {"_type": "image-file"}, "val": {"min": 0.3}}));
+        assert_eq!(Value::Object(s), json!({"loss": 0.2, "val": {"min": 0.3}}));
+    }
+
+    #[test]
+    fn history_lines() {
+        let r = history_record(r#"{"_step":5,"_runtime":0.12,"_timestamp":1.7e9,"h":{"_type":"histogram","values":[1,2],"bins":[0,1,2]},"img":{"_type":"image-file","path":"x"},"a":{"b":1},"n":NaN,"s":"text"}"#).unwrap();
+        let Record::Log { step, t, items } = r else { panic!() };
+        assert_eq!((step, t), (5, Some(0.12)));
+        let keys: Vec<&str> = items.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["a/b", "h", "n"]);
+        assert!(matches!(&items[1].1, Item::Histogram(h) if h.edges == vec![0.0, 1.0, 2.0]));
+        assert!(history_record(r#"{"_step":6,"tbl":{"_type":"table-file"}}"#).is_none(), "media-only rows are not rows");
+        assert!(history_record(r#"{"_step":1,"h":{"_type":"histogram","values":[1],"bins":[0,1,2]}}"#).is_none(), "a malformed histogram is dropped, not sent");
+        let p = history_record(r#"{"_step":0,"h":{"_type":"histogram","values":[1,2],"packedBins":{"min":0,"size":0.5,"count":2}}}"#).unwrap();
+        assert!(matches!(p, Record::Log { ref items, .. } if matches!(&items[0].1, Item::Histogram(h) if h.edges == vec![0.0, 0.5, 1.0])));
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(op_name(&json!({"query": "query ArtifactType($entity: String) { x }"})), "ArtifactType");
+        assert_eq!(op_name(&json!({"query": "#graphql\n  query Runs($p: String!) {}"})), "Runs");
+        assert_eq!(op_name(&json!({"operationName": "Viewer", "query": "query Other {}"})), "Viewer");
+        assert_eq!(seg("my proj/../x"), "my-proj-..-x");
+        assert_eq!(seg(".."), "-");
+        assert_eq!(lenient(r#"{"a":NaN,"b":"NaN","c":-Infinity}"#), Some(json!({"a": null, "b": "NaN", "c": null})));
+    }
+}

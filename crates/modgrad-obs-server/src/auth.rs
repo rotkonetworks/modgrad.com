@@ -807,7 +807,8 @@ fn set_run(req: &mut IngestRequest, id: String) {
         | IngestRequest::Rows { run, .. }
         | IngestRequest::Finish { run, .. }
         | IngestRequest::Summary { run, .. }
-        | IngestRequest::Config { run, .. } => *run = id,
+        | IngestRequest::Config { run, .. }
+        | IngestRequest::Meta { run, .. } => *run = id,
         IngestRequest::DeleteProject { .. } => {}
     }
 }

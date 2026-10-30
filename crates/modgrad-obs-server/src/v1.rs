@@ -11,6 +11,7 @@ use crate::http::{ApiError, AppState, parse_item};
 use crate::ingest::IngestRequest;
 use crate::state::{AUTO_STEP, Record};
 use axum::Router;
+use axum::handler::Handler;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State as AxState};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -604,6 +605,9 @@ async fn stream_all(AxState(st): AxState<AppState>, Query(q): Query<HashMap<Stri
 
 async fn get_dispatch(st: AxState<AppState>, Path(path): Path<String>, q: Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
     use crate::http as hh;
+    if crate::files::split_files(&st.0, &path).is_some() {
+        return crate::files::get_file(&st.0, &path, &h).await;
+    }
     let Some((run, action)) = split_action(&path, &["stream", "history", "config", "summary", "events", "samples"]) else {
         return Err(ApiError::Teach { status: StatusCode::NOT_FOUND, error: format!("no GET endpoint /api/v1/runs/{path}; the run reads are .../history, .../config, .../summary, .../events, .../samples and .../stream"), example: r#"curl "$OBS/api/v1/runs/my-project/my-run/history?keys=loss&from=0""# });
     };
@@ -623,6 +627,11 @@ async fn get_dispatch(st: AxState<AppState>, Path(path): Path<String>, q: Query<
         }
         _ => hh::events(st, run, h).await,
     }
+}
+
+/// `PUT /api/v1/runs/<run>/files/<path>`: the run file store (`crate::files`).
+async fn put_dispatch(AxState(st): AxState<AppState>, Path(path): Path<String>, Query(q): Query<HashMap<String, String>>, h: HeaderMap, body: Bytes) -> ApiResult {
+    crate::files::put_file(&st, &path, &q, &h, body).await
 }
 
 /// `GET /api/v1/runs/<id>/samples?from=&to=&key=&limit=`.
@@ -696,7 +705,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/claim/:claim", get(claim))
         .route("/api/v1/runs", post(create))
         .route("/api/v1/stream", get(stream_all))
-        .route("/api/v1/runs/*path", post(post_dispatch).get(get_dispatch))
+        .route("/api/v1/runs/*path", post(post_dispatch).get(get_dispatch).put(put_dispatch.layer(axum::extract::DefaultBodyLimit::max(crate::files::MAX_FILE + 1))))
         .route("/api/v1/boards/*name", put(put_board).get(get_board))
 }
 

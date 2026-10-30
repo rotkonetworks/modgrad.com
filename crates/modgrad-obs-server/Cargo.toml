@@ -28,6 +28,10 @@ base64 = "0.22"
 sha2 = "0.10"
 # ed25519 for zafu sign-in, passkey signatures (src/webauthn.rs); already in the tree via rustls/quinn/russh
 ring = "0.17.14"
+# decode W&B image uploads (media/images/*.png) into image tensors
+png = "0.17"
+# W&B file_stream bodies may be gzip-encoded
+flate2 = "1"
 # passkey CBOR
 ciborium = "=0.2.2"
 ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }

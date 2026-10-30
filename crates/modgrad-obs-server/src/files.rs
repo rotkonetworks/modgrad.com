@@ -1,0 +1,337 @@
+//! The run file store: `PUT/GET /api/v1/runs/<run>/files/<path>` keeps
+//! files under `<root>/runs/<run>/files/<path>` (where a local run's
+//! `wandb.save` and artifacts go, so both layouts match).
+//!
+//! A write needs a token that may write the run (as `log`), or an upload URL
+//! this server signed ([`signed_url`]; what the W&B door hands the wandb
+//! SDK, whose PUTs carry no credentials). A read is guarded like every run
+//! read. Paths are relative and plain: every component a normal name, none
+//! starting with `.`, no `..`, no absolute paths. Bodies are capped per file
+//! ([`MAX_FILE`]) and per run ([`MAX_RUN_FILES`]).
+//!
+//! Files are served as downloads (`application/octet-stream`, attachment,
+//! nosniff, sandboxed), never as pages: an uploaded `.html` must not run
+//! on this origin.
+
+use crate::auth::Cred;
+use crate::http::{ApiError, AppState};
+use crate::ingest::IngestRequest;
+use crate::state::Record;
+use axum::body::Bytes;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use modgrad_obs::{Item, Tensor};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
+use tower::ServiceExt;
+
+/// Largest single file (bytes).
+pub const MAX_FILE: usize = 64 << 20;
+/// Largest total under one run's `files/` (bytes).
+pub const MAX_RUN_FILES: u64 = 1 << 30;
+/// Longest stored path (bytes) and deepest nesting.
+const MAX_PATH: usize = 512;
+const MAX_DEPTH: usize = 16;
+/// How long a signed upload URL stays valid (seconds).
+pub const SIGNED_TTL: f64 = 6.0 * 3600.0;
+/// Image pixels a PNG upload may decode to (as the Python client's tensor cap).
+const MAX_IMAGE_ELEMS: usize = 262_144;
+/// A table event's text cap (as the Python client).
+const MAX_TABLE_TEXT: usize = 64 << 10;
+
+const EX_FILES: &str = r#"curl -X PUT "$OBS/api/v1/runs/my-project/my-run/files/ckpt/best.pt" -H "Authorization: Bearer $MODGRAD_TOKEN" --data-binary @best.pt"#;
+
+fn teach(status: StatusCode, error: impl Into<String>) -> ApiError {
+    ApiError::Teach { status, error: error.into(), example: EX_FILES }
+}
+
+/// A stored file path: relative, `/`-separated, every component a plain
+/// name (no `.`/`..`, no leading `.`, no `\`, no control characters).
+pub fn clean_path(p: &str) -> Result<String, String> {
+    if p.is_empty() || p.len() > MAX_PATH {
+        return Err(format!("a file path must be 1..{MAX_PATH} bytes"));
+    }
+    if p.starts_with('/') {
+        return Err(format!("{p:?}: absolute paths are refused; send a path relative to the run's files"));
+    }
+    let parts: Vec<&str> = p.split('/').collect();
+    if parts.len() > MAX_DEPTH {
+        return Err(format!("{p:?}: deeper than {MAX_DEPTH} directories"));
+    }
+    for c in &parts {
+        if c.is_empty() || *c == "." || *c == ".." || c.starts_with('.') {
+            return Err(format!("{p:?}: every path component must be a plain name (no empty, '.', '..' or dot-file components)"));
+        }
+        if c.chars().any(|ch| ch.is_control() || ch == '\\' || ch == ':') {
+            return Err(format!("{p:?}: control characters, '\\' and ':' are refused"));
+        }
+    }
+    // belt and braces: the std parser must agree that it is all plain names
+    if !Path::new(p).components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(format!("{p:?}: not a plain relative path"));
+    }
+    Ok(p.to_string())
+}
+
+/// Split `<run>/files/<path>` where `<run>` is an existing run (run ids
+/// contain `/`, and nested runs are refused, so at most one split fits).
+pub fn split_files<'a>(st: &AppState, full: &'a str) -> Option<(&'a str, &'a str)> {
+    let snap = st.read.snapshot();
+    let mut from = 0;
+    while let Some(i) = full[from..].find("/files/").map(|i| i + from) {
+        let (run, rest) = (&full[..i], &full[i + "/files/".len()..]);
+        if snap.runs.contains_key(run) {
+            return Some((run, rest));
+        }
+        from = i + 1;
+    }
+    None
+}
+
+/// Does static path `rel` (under the store root) point into a run's
+/// `files/`? Those are only served by [`get_file`].
+pub fn under_run_files(st: &AppState, rel: &str) -> bool {
+    rel.strip_prefix("runs/").is_some_and(|r| split_files(st, r).is_some())
+}
+
+fn key() -> &'static ring::hmac::Key {
+    static K: OnceLock<ring::hmac::Key> = OnceLock::new();
+    K.get_or_init(|| {
+        let b = crate::auth::random_bytes(32).expect("/dev/urandom");
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &b)
+    })
+}
+
+fn sig_msg(run: &str, path: &str, exp: u64) -> Vec<u8> {
+    format!("modgrad-upload\n{run}\n{path}\n{exp}").into_bytes()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Percent-encode one path for a URL (unreserved characters and `/` kept).
+pub fn encode_path(p: &str) -> String {
+    let mut o = String::with_capacity(p.len());
+    for b in p.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{b:02X}"));
+        }
+    }
+    o
+}
+
+/// A URL that lets its holder PUT exactly `path` of `run` until it expires
+/// (HMAC-SHA256 under a per-process key; a restart invalidates it).
+pub fn signed_url(base: &str, run: &str, path: &str) -> String {
+    let exp = (modgrad_obs::now_unix() + SIGNED_TTL) as u64;
+    let tag = ring::hmac::sign(key(), &sig_msg(run, path, exp));
+    format!("{base}/api/v1/runs/{}/files/{}?exp={exp}&sig={}", encode_path(run), encode_path(path), hex(tag.as_ref()))
+}
+
+fn verify_sig(run: &str, path: &str, q: &HashMap<String, String>) -> Result<(), ApiError> {
+    let denied = || ApiError::Auth(crate::AuthError::Forbidden("this upload URL is not valid for this path, or it expired".into()));
+    let exp: u64 = q.get("exp").and_then(|e| e.parse().ok()).ok_or_else(denied)?;
+    if (exp as f64) < modgrad_obs::now_unix() {
+        return Err(denied());
+    }
+    let sig = q.get("sig").ok_or_else(denied)?;
+    let bytes: Vec<u8> = (0..sig.len() / 2).filter_map(|i| sig.get(2 * i..2 * i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
+    if sig.len() != 64 || bytes.len() != 32 {
+        return Err(denied());
+    }
+    ring::hmac::verify(key(), &sig_msg(run, path, exp), &bytes).map_err(|_| denied())
+}
+
+fn dir_size(d: &Path) -> u64 {
+    let mut n = 0;
+    let mut stack = vec![d.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&p) else { continue };
+        for e in rd.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(t) if t.is_file() => n += e.metadata().map(|m| m.len()).unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    n
+}
+
+/// Write `bytes` to `<run dir>/files/<path>` (temp file + rename), refusing
+/// anything that would leave the run's files directory.
+fn store(run_dir: &Path, path: &str, bytes: &[u8]) -> Result<PathBuf, ApiError> {
+    let base = run_dir.join("files");
+    std::fs::create_dir_all(&base).map_err(|e| ApiError::Bad(format!("cannot create the run's files directory: {e}")))?;
+    let full = base.join(path);
+    let parent = full.parent().unwrap_or(&base).to_path_buf();
+    std::fs::create_dir_all(&parent).map_err(|e| teach(StatusCode::CONFLICT, format!("cannot create {path:?}: {e}")))?;
+    // no component may be a symlink out of the store
+    let (cb, cp) = (base.canonicalize(), parent.canonicalize());
+    match (cb, cp) {
+        (Ok(b), Ok(p)) if p.starts_with(&b) => {}
+        _ => return Err(teach(StatusCode::BAD_REQUEST, format!("{path:?} leaves the run's files"))),
+    }
+    if std::fs::symlink_metadata(&full).is_ok_and(|m| !m.is_file()) {
+        return Err(teach(StatusCode::CONFLICT, format!("{path:?} exists and is not a file")));
+    }
+    let old = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+    if dir_size(&base).saturating_sub(old) + bytes.len() as u64 > MAX_RUN_FILES {
+        return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("the run's files would exceed {} MiB", MAX_RUN_FILES >> 20)));
+    }
+    let name = full.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = parent.join(format!(".{name}.tmp{}", std::process::id()));
+    std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &full)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        ApiError::Bad(format!("cannot store {path:?}: {e}"))
+    })?;
+    Ok(full)
+}
+
+/// `PUT /api/v1/runs/<run>/files/<path>` (the run must exist).
+pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h: &HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+    if body.len() > MAX_FILE {
+        return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("a file is at most {} MiB", MAX_FILE >> 20)));
+    }
+    let signed = q.contains_key("sig");
+    // a token resolves `<run>` like the other run endpoints; a signed URL names the full id
+    let cred = if signed { None } else { Some(st.auth.cred(crate::v1::bearer(h).as_deref()).map_err(ApiError::Auth)?) };
+    // a project token may leave its project out of the run id, as with log
+    let prefixed = match &cred {
+        Some(Cred::Project(p)) if split_files(st, full).is_none() => format!("{p}/{full}"),
+        _ => full.to_string(),
+    };
+    let Some((run, path)) = split_files(st, &prefixed) else {
+        return Err(teach(StatusCode::NOT_FOUND, format!("no run for {full:?}: PUT /api/v1/runs/<existing run>/files/<path>")));
+    };
+    let path = clean_path(path).map_err(|e| teach(StatusCode::BAD_REQUEST, e))?;
+    match &cred {
+        None => verify_sig(run, &path, q)?,
+        Some(c) => st.auth.check(run, c).map_err(ApiError::Auth)?,
+    }
+    let dir = st.read.snapshot().runs.get(run).map(|c| c.dir.clone()).ok_or(ApiError::NotFound)?;
+    let (run, n) = (run.to_string(), body.len());
+    let p2 = path.clone();
+    let d2 = dir.clone();
+    let b2 = body.clone();
+    tokio::task::spawn_blocking(move || store(&d2, &p2, &b2)).await.map_err(|e| ApiError::Bad(e.to_string()))??;
+    // W&B media become data as well as files
+    if let Some(rec) = media_record(&path, &body) {
+        st.ingest.clone().oneshot(IngestRequest::Rows { run: run.clone(), records: vec![rec] }).await.map_err(|e| ApiError::Ingest(crate::IngestError::classify(e)))?;
+    }
+    Ok((StatusCode::OK, axum::Json(json!({ "run": run, "path": path, "bytes": n }))).into_response())
+}
+
+/// `GET /api/v1/runs/<run>/files/<path>`: the file as a download.
+pub async fn get_file(st: &AppState, full: &str, h: &HeaderMap) -> Result<Response, ApiError> {
+    let Some((run, path)) = split_files(st, full) else { return Err(ApiError::NotFound) };
+    st.guard(h, run)?;
+    let path = clean_path(path).map_err(|_| ApiError::NotFound)?;
+    let dir = st.read.snapshot().runs.get(run).map(|c| c.dir.join("files")).ok_or(ApiError::NotFound)?;
+    let full = dir.join(&path);
+    let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        // refuse symlinks and anything outside the store
+        let m = std::fs::symlink_metadata(&full)?;
+        if !m.is_file() || !full.canonicalize()?.starts_with(dir.canonicalize()?) {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        std::fs::read(&full)
+    })
+    .await
+    .map_err(|e| ApiError::Bad(e.to_string()))?
+    .map_err(|_| ApiError::NotFound)?;
+    let name: String = path.rsplit('/').next().unwrap_or("file").chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).collect();
+    let mut r = (StatusCode::OK, bytes).into_response();
+    let hd = r.headers_mut();
+    hd.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    hd.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    hd.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", if name.is_empty() { "file" } else { &name })) {
+        hd.insert(header::CONTENT_DISPOSITION, v);
+    }
+    Ok(r)
+}
+
+/// `<key>_<step>_<hash><suffix>` -> (key, step), as wandb names media files.
+fn media_key_step(rel: &str, suffix: &str) -> Option<(String, u64)> {
+    let stem = rel.strip_suffix(suffix)?;
+    let mut it = stem.rsplitn(3, '_');
+    let (_hash, step, key) = (it.next()?, it.next()?, it.next()?);
+    Some((key.to_string(), step.parse().ok()?)).filter(|(k, _)| !k.is_empty())
+}
+
+/// A wandb media upload as a record: `media/table/<key>_<step>_<h>.table.json`
+/// becomes a `table <key> <json>` event (the Python client's table form),
+/// `media/images/<key>_<step>_<h>.png` an image tensor under `<key>`.
+pub fn media_record(path: &str, body: &[u8]) -> Option<Record> {
+    if let Some((key, step)) = path.strip_prefix("media/table/").and_then(|r| media_key_step(r, ".table.json")) {
+        let v: Value = serde_json::from_slice(body).ok()?;
+        let mut t = json!({ "columns": v.get("columns").cloned().unwrap_or(json!([])), "data": v.get("data").cloned().unwrap_or(json!([])) });
+        let mut text = format!("table {key} {t}");
+        if text.len() > MAX_TABLE_TEXT {
+            // drop rows until it fits, and say how many went
+            let rows = t["data"].as_array().cloned().unwrap_or_default();
+            let mut keep = rows.len();
+            while keep > 0 && text.len() > MAX_TABLE_TEXT {
+                keep /= 2;
+                t["data"] = json!(rows[..keep]);
+                t["dropped_rows"] = json!(rows.len() - keep);
+                text = format!("table {key} {t}");
+            }
+            if text.len() > MAX_TABLE_TEXT {
+                return None;
+            }
+        }
+        return Some(Record::Event { step, t: None, text });
+    }
+    if let Some((key, step)) = path.strip_prefix("media/images/").and_then(|r| media_key_step(r, ".png")) {
+        let tensor = decode_png(body)?;
+        return Some(Record::Log { step, t: None, items: vec![(key, Item::Tensor(tensor))] });
+    }
+    None
+}
+
+/// PNG -> pixels `[H, W, C]` (or `[H, W]`), 8-bit, at most [`MAX_IMAGE_ELEMS`].
+fn decode_png(b: &[u8]) -> Option<Tensor> {
+    let mut dec = png::Decoder::new_with_limits(std::io::Cursor::new(b), png::Limits { bytes: 16 << 20 });
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut r = dec.read_info().ok()?;
+    let (w, h) = (r.info().width as usize, r.info().height as usize);
+    let mut buf = vec![0u8; r.output_buffer_size()];
+    let f = r.next_frame(&mut buf).ok()?;
+    let c = f.color_type.samples();
+    if w * h * c > MAX_IMAGE_ELEMS || f.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let data: Vec<f32> = buf[..w * h * c].iter().map(|&x| x as f32).collect();
+    Some(Tensor { shape: if c == 1 { vec![h, w] } else { vec![h, w, c] }, data })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths() {
+        assert_eq!(clean_path("ckpt/best.pt").unwrap(), "ckpt/best.pt");
+        for bad in ["", "/etc/passwd", "../x", "a/../../x", "a/./b", "a//b", ".env", "a/.git/config", "a\\b", "c:x", "a/\u{0}b", "x/"] {
+            assert!(clean_path(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert!(clean_path(&"a/".repeat(20)).is_err());
+        assert_eq!(encode_path("media/a b/x%.png"), "media/a%20b/x%25.png");
+    }
+
+    #[test]
+    fn media_names() {
+        assert_eq!(media_key_step("eval/samples_6_f374adaa48585f6f5534.table.json", ".table.json"), Some(("eval/samples".into(), 6)));
+        assert_eq!(media_key_step("img_12_d63.png", ".png"), Some(("img".into(), 12)));
+        assert_eq!(media_key_step("x.png", ".png"), None);
+        let r = media_record("media/table/tbl_3_abc.table.json", br#"{"columns":["a"],"data":[[1]],"_type":"table"}"#).unwrap();
+        assert!(matches!(r, Record::Event { step: 3, ref text, .. } if text == r#"table tbl {"columns":["a"],"data":[[1]]}"#));
+    }
+}

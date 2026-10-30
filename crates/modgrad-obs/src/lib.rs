@@ -550,6 +550,32 @@ impl Run {
         std::fs::rename(tmp, path)
     }
 
+    /// Merge the keys of `patch` (a JSON object) into `config.json`'s
+    /// `meta.extra` (display name, tags, notes, ...), atomically; a `null`
+    /// value removes the key. W&B `run.name = ...` / `run.tags = ...`.
+    pub fn update_meta_extra(&mut self, patch: &Value) -> io::Result<()> {
+        let Value::Object(p) = patch else { return Ok(()) };
+        let path = self.dir.join("config.json");
+        let mut cfg: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        if !cfg["meta"].is_object() {
+            cfg["meta"] = json!({});
+        }
+        if !cfg["meta"]["extra"].is_object() {
+            cfg["meta"]["extra"] = json!({});
+        }
+        let e = cfg["meta"]["extra"].as_object_mut().unwrap();
+        for (k, v) in p {
+            if v.is_null() {
+                e.remove(k);
+            } else {
+                e.insert(k.clone(), v.clone());
+            }
+        }
+        let tmp = self.dir.join("config.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg)?)?;
+        std::fs::rename(tmp, path)
+    }
+
     /// W&B-style `run.log({...}, step=…)`: scalars become one history line
     /// in `metrics.jsonl`; each histogram/tensor becomes one line in
     /// `arrays.jsonl`. Items: anything `Into<Item>` (`f64`, `f32`,

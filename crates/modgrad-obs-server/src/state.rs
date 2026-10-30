@@ -43,6 +43,8 @@ pub enum StateRequest {
     Summary { run: String, summary: Value },
     /// Merge keys into `config.json`'s `config`.
     Config { run: String, config: Value },
+    /// Merge keys into `config.json`'s `meta.extra` (`null` removes one).
+    Meta { run: String, extra: Value },
     /// Close and delete every run `<project>/…` (files included).
     DeleteProject { project: String },
 }
@@ -129,6 +131,12 @@ impl State {
                     return Err(StateError::InvalidRunName(name));
                 }
                 let dir = self.root.join("runs").join(&name);
+                // no run inside another run's directory (its files/ store
+                // lives there) and none around one: discovery stops at the
+                // outer config.json, so the inner run would be lost on restart
+                if !self.runs.contains_key(&name) && self.runs.keys().any(|k| nested(k, &name) || nested(&name, k)) {
+                    return Err(StateError::InvalidRunName(format!("{name} (nested in or around an existing run)")));
+                }
                 let run = if dir.join("config.json").is_file() {
                     // idempotent: a client reconnecting resumes the run
                     Run::open_existing(&dir)?
@@ -211,6 +219,11 @@ impl State {
                 self.publish();
                 Ok(StateResponse::Updated { run })
             }
+            StateRequest::Meta { run, extra } => {
+                self.runs.get_mut(&run).ok_or_else(|| StateError::UnknownRun(run.clone()))?.update_meta_extra(&extra)?;
+                self.publish();
+                Ok(StateResponse::Updated { run })
+            }
             StateRequest::DeleteProject { project } => {
                 if project.contains('/') || !valid_run_name(&project) {
                     return Err(StateError::InvalidRunName(project));
@@ -231,9 +244,14 @@ impl State {
     }
 }
 
+/// `inner` is `outer` or below it as a path (`p/r` and `p/r/files`).
+fn nested(outer: &str, inner: &str) -> bool {
+    inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Last logged step: the larger of the last complete lines of
 /// `metrics.jsonl` and `arrays.jsonl` (a step may hold only arrays).
-fn last_logged_step(dir: &Path) -> Option<u64> {
+pub(crate) fn last_logged_step(dir: &Path) -> Option<u64> {
     ["metrics.jsonl", "arrays.jsonl"].into_iter().filter_map(|f| tail_step(&dir.join(f))).max()
 }
 
@@ -281,6 +299,7 @@ fn req_kind(r: &StateRequest) -> &'static str {
         StateRequest::Finish { .. } => "finish",
         StateRequest::Summary { .. } => "summary",
         StateRequest::Config { .. } => "config",
+        StateRequest::Meta { .. } => "meta",
         StateRequest::DeleteProject { .. } => "delete_project",
     }
 }

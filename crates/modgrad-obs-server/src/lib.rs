@@ -18,6 +18,7 @@
 pub mod account;
 pub mod auth;
 pub mod error;
+pub mod files;
 #[cfg(feature = "h3")]
 pub mod h3;
 pub mod http;
@@ -32,6 +33,7 @@ pub mod read;
 pub mod ssh;
 pub mod state;
 pub mod v1;
+pub mod wandb;
 pub mod webauthn;
 pub mod wire;
 

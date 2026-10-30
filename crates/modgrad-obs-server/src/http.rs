@@ -506,6 +506,10 @@ async fn static_file(AxState(st): AxState<AppState>, uri: Uri, h: HeaderMap) -> 
     if let Some(rest) = rel.strip_prefix("runs/").or_else(|| rel.strip_prefix("boards/")) {
         st.guard(&h, rest).map_err(|_| ApiError::NotFound)?;
     }
+    // uploaded run files are downloads (crate::files), never pages on this origin
+    if crate::files::under_run_files(&st, rel) {
+        return Err(ApiError::NotFound);
+    }
     // no traversal: every component must be a plain name
     let path = std::path::Path::new(rel);
     // and no dotfiles (the token store lives at <root>/.obs-auth.json)
@@ -543,6 +547,7 @@ pub fn router(st: AppState) -> Router {
     }
     r.merge(crate::v1::routes())
         .merge(crate::onboard::routes())
+        .merge(crate::wandb::routes())
         .merge(crate::portal::routes(st.clone()))
         .route("/api/runs/:run/config", get(config))
         .route("/api/runs/:run/summary", get(summary))

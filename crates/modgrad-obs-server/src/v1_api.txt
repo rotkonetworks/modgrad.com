@@ -130,6 +130,24 @@ Boards
 
   GET /api/index with a project token (Authorization header) lists that project's runs.
 
+Files (checkpoints, saved files, artifacts)
+-----
+  PUT /api/v1/runs/<id>/files/<path>              store a file of an existing run (body = the bytes),
+      kept at runs/<id>/files/<path>. Same token rules as log. <path> is relative, plain
+      names only (no "..", no leading "/", no dot-files); at most 64 MiB per file, 1 GiB per run.
+      -> {"run", "path", "bytes"}
+  GET /api/v1/runs/<id>/files/<path>              the file, as a download (application/octet-stream)
+
+W&B (the unmodified wandb SDK)
+-----
+  WANDB_BASE_URL=<server> WANDB_API_KEY=<obsp_ project token> python train.py
+  logs to run <project>/<wandb run id>; WANDB_PROJECT must be the token's project (or
+  left out). Served: POST /graphql (UpsertBucket, RunResumeStatus, CreateRunFiles, the
+  artifact upload chain) and POST /files/<entity>/<project>/<run>/file_stream (history,
+  summary, finish). Uploads (media, wandb.save, artifact files) land in the run's files;
+  wandb.Table and wandb.Image uploads also become a table event / an image tensor.
+  Not served: wandb.Api() reads, sweeps, downloading artifacts (use_artifact).
+
 SSH (servers started with --ssh <addr>)
 ---------------------------------------
   Zero install: your SSH key is your account (one anonymous project per key,

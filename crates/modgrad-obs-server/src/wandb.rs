@@ -247,7 +247,10 @@ fn histogram(o: &Map<String, Value>) -> Option<Histogram> {
     (!counts.is_empty() && edges.len() == counts.len() + 1 && edges.iter().all(|e| e.is_finite()) && counts.iter().all(|c| c.is_finite())).then_some(Histogram { edges, counts })
 }
 
-fn flatten(prefix: &str, v: &Value, depth: usize, items: &mut Vec<(String, Item)>) {
+/// Text an event keeps of one string value (as the Python client's `key: value`).
+const MAX_TEXT: usize = 2000;
+
+fn flatten(prefix: &str, v: &Value, depth: usize, items: &mut Vec<(String, Item)>, texts: &mut Vec<String>) {
     match v {
         Value::Number(n) => {
             if let Some(x) = n.as_f64() {
@@ -258,36 +261,47 @@ fn flatten(prefix: &str, v: &Value, depth: usize, items: &mut Vec<(String, Item)
         // None / NaN / inf: a gap, as on the v1 API
         Value::Null => items.push((prefix.to_string(), Item::Scalar(f64::NAN))),
         Value::String(s) if matches!(s.as_str(), "NaN" | "nan" | "Infinity" | "-Infinity" | "inf" | "-inf") => items.push((prefix.to_string(), Item::Scalar(f64::NAN))),
+        Value::String(s) => texts.push(format!("{prefix}: {s}").chars().take(MAX_TEXT).collect()),
         Value::Object(o) if o.get("_type").and_then(Value::as_str) == Some("histogram") => {
             if let Some(h) = histogram(o) {
                 items.push((prefix.to_string(), Item::Histogram(h)));
             }
         }
-        // media references: the data arrives as an upload (crate::files)
-        Value::Object(o) if o.contains_key("_type") => {}
+        // media references: the data arrives as an upload (crate::files); the
+        // reference is kept as an event so a key whose file is shared (W&B
+        // uploads identical tables once) still shows where its data is
+        Value::Object(o) if o.contains_key("_type") => {
+            let keep: Map<String, Value> = o.iter().filter(|(k, _)| matches!(k.as_str(), "_type" | "path" | "caption" | "filenames" | "captions" | "nrows" | "ncols" | "count")).map(|(k, v)| (k.clone(), v.clone())).collect();
+            texts.push(format!("media {prefix} {}", Value::Object(keep)).chars().take(MAX_TEXT).collect());
+        }
         Value::Object(o) if depth < 4 => {
             for (k, x) in o {
-                flatten(&format!("{prefix}/{k}"), x, depth + 1, items);
+                flatten(&format!("{prefix}/{k}"), x, depth + 1, items, texts);
             }
         }
         _ => {}
     }
 }
 
-/// One `wandb-history.jsonl` line -> a `Log` record (None: nothing numeric).
-pub fn history_record(line: &str) -> Option<Record> {
-    let v = lenient(line)?;
-    let o = v.as_object()?;
+/// One `wandb-history.jsonl` line -> a `Log` record of its numbers (if
+/// any) and an event per string value.
+pub fn history_records(line: &str) -> Vec<Record> {
+    let Some(Value::Object(o)) = lenient(line) else { return vec![] };
     let step = match o.get("_step").and_then(Value::as_f64) {
         Some(s) if s >= 0.0 && s.fract() == 0.0 && s < 9e15 => s as u64,
         _ => AUTO_STEP,
     };
     let t = o.get("_runtime").and_then(Value::as_f64).filter(|t| t.is_finite());
-    let mut items = Vec::new();
+    let (mut items, mut texts) = (Vec::new(), Vec::new());
     for (k, x) in o.iter().filter(|(k, _)| !matches!(k.as_str(), "_step" | "_runtime" | "_timestamp" | "_wandb")) {
-        flatten(k, x, 0, &mut items);
+        flatten(k, x, 0, &mut items, &mut texts);
     }
-    (!items.is_empty()).then_some(Record::Log { step, t, items })
+    let mut out = Vec::new();
+    if !items.is_empty() {
+        out.push(Record::Log { step, t, items });
+    }
+    out.extend(texts.into_iter().map(|text| Record::Event { step, t, text }));
+    out
 }
 
 async fn send(st: &AppState, c: &Caller, req: IngestRequest) -> R<crate::AuthedResponse> {
@@ -391,6 +405,43 @@ fn meta_patch(v: &Value, proj: &str) -> Map<String, Value> {
     m
 }
 
+/// W&B's `define_metric` definitions (config `_wandb.m`, proto field
+/// numbers: 1 name, 2 glob, 4 step metric, 5 its 1-based index in the list,
+/// 7 summaries) in readable form.
+pub fn metric_defs(raw_config: &Value) -> Option<Value> {
+    let m = raw_config.pointer("/_wandb/value/m")?.as_array()?;
+    let name = |d: &Value| d.get("1").or_else(|| d.get("2")).and_then(Value::as_str).map(String::from);
+    let out: Vec<Value> = m
+        .iter()
+        .map(|d| {
+            let mut o = Map::new();
+            match (d.get("1").and_then(Value::as_str), d.get("2").and_then(Value::as_str)) {
+                (Some(n), _) => o.insert("name".into(), json!(n)),
+                (None, Some(g)) => o.insert("glob".into(), json!(g)),
+                _ => None,
+            };
+            let step = d.get("4").and_then(Value::as_str).map(String::from).or_else(|| d.get("5").and_then(Value::as_u64).and_then(|i| m.get((i as usize).checked_sub(1)?)).and_then(name));
+            if let Some(sm) = step {
+                o.insert("step_metric".into(), json!(sm));
+            }
+            let summ: Vec<Value> = d.get("7").and_then(Value::as_array).map(|a| a.iter().map(|x| match x.as_u64() {
+                Some(1) => json!("min"),
+                Some(2) => json!("max"),
+                Some(3) => json!("mean"),
+                Some(4) => json!("best"),
+                Some(5) => json!("last"),
+                Some(6) => json!("none"),
+                _ => x.clone(),
+            }).collect()).unwrap_or_default();
+            if !summ.is_empty() {
+                o.insert("summary".into(), json!(summ));
+            }
+            Value::Object(o)
+        })
+        .collect();
+    (!out.is_empty()).then_some(Value::Array(out))
+}
+
 fn entity_of(v: &Value, key: &str, proj: &str) -> String {
     str_var(v, key).filter(|e| !e.is_empty()).map(seg).unwrap_or_else(|| proj.to_string())
 }
@@ -401,8 +452,12 @@ async fn upsert_bucket(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
         None => crate::v1::auto_name(modgrad_obs::now_unix(), &crate::v1::suffix()),
     };
     let (proj, id) = run_id(st, c, str_var(v, "project"), &name)?;
-    let config = str_var(v, "config").and_then(lenient).map(|c| unwrap_config(&c));
+    let raw = str_var(v, "config").and_then(lenient);
+    let config = raw.as_ref().map(unwrap_config);
     let mut patch = meta_patch(v, &proj);
+    if let Some(defs) = raw.as_ref().and_then(metric_defs) {
+        patch.insert("define_metric".into(), defs);
+    }
     if !exists(st, &id) {
         patch.insert("source".into(), json!("wandb"));
         if let Some(h) = str_var(v, "host") {
@@ -435,6 +490,17 @@ async fn resume_status(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
     let mut model = project_json(&proj, &entity);
     model["bucket"] = if exists(st, &id) { bucket(st, &id, &proj, &entity, true).await } else { Value::Null };
     Ok(json!({ "model": model }))
+}
+
+/// `wandb.alert(...)`: an `alert[<severity>] <title>: <text>` event (the
+/// Python client's form); nothing is sent anywhere.
+async fn alert(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
+    let name = str_var(v, "runName").ok_or_else(|| gql_err(StatusCode::BAD_REQUEST, "NotifyScriptableRunAlert needs runName"))?;
+    let (_, id) = run_id(st, c, str_var(v, "projectName"), name)?;
+    let (title, text) = (str_var(v, "title").unwrap_or(""), str_var(v, "text").unwrap_or(""));
+    let ev: String = format!("alert[{}] {title}{}", str_var(v, "severity").unwrap_or("INFO"), if text.is_empty() { String::new() } else { format!(": {text}") }).chars().take(MAX_TEXT).collect();
+    send(st, c, IngestRequest::Rows { run: id, records: vec![Record::Event { step: AUTO_STEP, t: None, text: ev }] }).await?;
+    Ok(json!({ "notifyScriptableRunAlert": { "success": true } }))
 }
 
 async fn create_run_files(st: &AppState, c: &Caller, v: &Value, base: &str) -> R<Value> {
@@ -582,6 +648,7 @@ async fn graphql(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> R
         "ArtifactType" => Ok(json!({ "project": { "artifact": null } })),
         "UpsertBucket" => upsert_bucket(&st, &c, &v).await,
         "RunResumeStatus" => resume_status(&st, &c, &v).await,
+        "NotifyScriptableRunAlert" => alert(&st, &c, &v).await,
         "CreateRunFiles" => create_run_files(&st, &c, &v, &base).await,
         "CreateArtifact" => create_artifact(&st, &c, &v).await,
         "CreateArtifactManifest" | "UpdateArtifactManifest" => artifact_manifest(&st, &c, &v, &base, &op).await,
@@ -605,7 +672,7 @@ async fn file_stream(AxState(st): AxState<AppState>, Path((_entity, project, run
         let q: Value = serde_json::from_slice(&b).map_err(|_| gql_err(StatusCode::BAD_REQUEST, "file_stream: the body is not JSON"))?;
         let (_, id) = run_id(&st, &c, Some(&project), &run)?;
         let lines = |f: &str| -> Vec<String> { q.pointer(&format!("/files/{f}/content")).and_then(Value::as_array).map(|a| a.iter().filter_map(|l| l.as_str().map(String::from)).collect()).unwrap_or_default() };
-        let records: Vec<Record> = lines("wandb-history.jsonl").iter().filter_map(|l| history_record(l)).collect();
+        let records: Vec<Record> = lines("wandb-history.jsonl").iter().flat_map(|l| history_records(l)).collect();
         if !records.is_empty() {
             send(&st, &c, IngestRequest::Rows { run: id.clone(), records }).await?;
         }
@@ -645,16 +712,25 @@ mod tests {
 
     #[test]
     fn history_lines() {
-        let r = history_record(r#"{"_step":5,"_runtime":0.12,"_timestamp":1.7e9,"h":{"_type":"histogram","values":[1,2],"bins":[0,1,2]},"img":{"_type":"image-file","path":"x"},"a":{"b":1},"n":NaN,"s":"text"}"#).unwrap();
-        let Record::Log { step, t, items } = r else { panic!() };
+        let r = history_records(r#"{"_step":5,"_runtime":0.12,"_timestamp":1.7e9,"h":{"_type":"histogram","values":[1,2],"bins":[0,1,2]},"img":{"_type":"image-file","path":"x"},"a":{"b":1},"n":NaN,"s":"text"}"#);
+        assert!(matches!(&r[1], Record::Event { step: 5, text, .. } if text == r#"media img {"_type":"image-file","path":"x"}"#), "media references become events");
+        assert!(matches!(&r[2], Record::Event { step: 5, text, .. } if text == "s: text"), "strings become events");
+        let Record::Log { step, t, items } = r[0].clone() else { panic!() };
         assert_eq!((step, t), (5, Some(0.12)));
         let keys: Vec<&str> = items.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, vec!["a/b", "h", "n"]);
         assert!(matches!(&items[1].1, Item::Histogram(h) if h.edges == vec![0.0, 1.0, 2.0]));
-        assert!(history_record(r#"{"_step":6,"tbl":{"_type":"table-file"}}"#).is_none(), "media-only rows are not rows");
-        assert!(history_record(r#"{"_step":1,"h":{"_type":"histogram","values":[1],"bins":[0,1,2]}}"#).is_none(), "a malformed histogram is dropped, not sent");
-        let p = history_record(r#"{"_step":0,"h":{"_type":"histogram","values":[1,2],"packedBins":{"min":0,"size":0.5,"count":2}}}"#).unwrap();
+        assert!(matches!(history_records(r#"{"_step":6,"tbl":{"_type":"table-file"}}"#).as_slice(), [Record::Event { .. }]), "media-only rows are not metric rows");
+        assert!(history_records(r#"{"_step":1,"h":{"_type":"histogram","values":[1],"bins":[0,1,2]}}"#).is_empty(), "a malformed histogram is dropped, not sent");
+        let p = history_records(r#"{"_step":0,"h":{"_type":"histogram","values":[1,2],"packedBins":{"min":0,"size":0.5,"count":2}}}"#).remove(0);
         assert!(matches!(p, Record::Log { ref items, .. } if matches!(&items[0].1, Item::Histogram(h) if h.edges == vec![0.0, 0.5, 1.0])));
+    }
+
+    #[test]
+    fn define_metric() {
+        let raw = json!({"_wandb": {"value": {"m": [{"1": "epoch", "6": [3], "7": []}, {"1": "val/loss", "7": [1]}, {"2": "val/*", "5": 1, "6": [1]}]}}});
+        assert_eq!(metric_defs(&raw), Some(json!([{"name": "epoch"}, {"name": "val/loss", "summary": ["min"]}, {"glob": "val/*", "step_metric": "epoch"}])));
+        assert_eq!(metric_defs(&json!({"lr": {"value": 1}})), None);
     }
 
     #[test]

@@ -138,7 +138,12 @@ impl Budget {
         bytes.clamp(1 << 20, (self.total / 4).max(1 << 20))
     }
     pub fn acquire(&self, bytes: u64, wait: std::time::Duration) -> Result<Permit<'_>, ReadError> {
-        let need = self.charge(bytes).min(self.total);
+        self.acquire_exact(self.charge(bytes), wait)
+    }
+    /// As [`Budget::acquire`] but charging `need` unclamped (at most the whole budget):
+    /// for a read whose memory grows with the file.
+    pub fn acquire_exact(&self, need: u64, wait: std::time::Duration) -> Result<Permit<'_>, ReadError> {
+        let need = need.min(self.total);
         let deadline = std::time::Instant::now() + wait;
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
         while *free < need {
@@ -169,6 +174,12 @@ fn hold(bytes: u64) -> Result<Permit<'static>, ReadError> {
     LOADS.acquire(bytes, LOAD_WAIT)
 }
 
+/// Holds the file's full size: the arrays of one key are decoded into memory in proportion
+/// to the file, so four of them must not run at once (review r12).
+fn hold_all(bytes: u64) -> Result<Permit<'static>, ReadError> {
+    LOADS.acquire_exact(bytes, LOAD_WAIT)
+}
+
 fn size_of(c: &RunCommit, file: &str) -> u64 {
     std::fs::metadata(c.dir.join(file)).map_or(0, |m| m.len())
 }
@@ -179,8 +190,8 @@ fn commit<'a>(snap: &'a Snapshot, run: &str) -> Result<&'a RunCommit, ReadError>
 
 /// A run's index entry, cached until its files change: its committed
 /// lengths, finished flag, config/summary/samples sizes and times. Building
-/// one parses the whole run, so a listing must not rebuild unchanged runs on
-/// every request (review r3b).
+/// one streams the whole run (review r12: counting, no load), so a listing must
+/// not rebuild unchanged runs on every request (review r3b).
 fn index_entry(name: &str, c: &RunCommit) -> Result<Value, ReadError> {
     type Key = ([u64; 3], bool, [Option<(u64, std::time::SystemTime)>; 3]);
     type Cache = std::collections::HashMap<std::path::PathBuf, (Key, std::sync::Arc<Value>, usize)>;
@@ -259,7 +270,7 @@ fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
         ReadRequest::History { run, keys, range, stride } => Ok(ReadResponse::History(history(commit(snap, &run)?, keys, range, stride)?)),
         ReadRequest::Arrays { run, key, steps, index_range } => {
             let c = commit(snap, &run)?;
-            let _held = hold(c.committed[1])?;
+            let _held = hold_all(c.committed[1])?;
             let mut blocks = Vec::new();
             // one key, and only the asked-for steps decoded; each record is cut to its element range as it arrives
             modgrad_obs::stream::scan_arrays(&c.dir.join("arrays.jsonl"), Some(c.committed[1]), &ArraySel::Key { key: key.clone(), steps }, |r| {

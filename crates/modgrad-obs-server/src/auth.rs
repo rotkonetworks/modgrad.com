@@ -294,6 +294,10 @@ pub struct Session {
 pub(crate) struct EmailTok {
     pub address: String,
     pub expires: f64,
+    /// The account whose session asked for the link, if any: only that
+    /// session may consume it while signed in (and so link the address).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

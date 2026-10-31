@@ -362,12 +362,33 @@ impl Auth {
     // ------------------------------------------------------- one-time secrets
 
     /// An email sign-in token for `address` (already normalised).
-    pub fn email_token(&self, address: &str) -> Result<String, AccountError> {
+    pub fn email_token(&self, address: &str, requested_by: Option<&str>) -> Result<String, AccountError> {
         let t = random_b64url(32).map_err(store)?;
         let mut db = self.db.write().unwrap();
-        db.email_tokens.insert(hash(&t), EmailTok { address: address.into(), expires: Self::now() + self.portal.email_ttl });
+        db.email_tokens.insert(hash(&t), EmailTok { address: address.into(), expires: Self::now() + self.portal.email_ttl, requested_by: requested_by.map(String::from) });
         self.persist(&mut db).map_err(store)?;
         Ok(t)
+    }
+
+    /// Who asked for an email token (None: a signed-out request), without
+    /// using it up; unknown or expired tokens are `BadToken`.
+    pub fn email_token_requester(&self, token: &str) -> Result<Option<String>, AccountError> {
+        let db = self.db.read().unwrap();
+        let t = db.email_tokens.get(&hash(token)).ok_or(AccountError::BadToken)?;
+        if t.expires <= Self::now() {
+            return Err(AccountError::BadToken);
+        }
+        Ok(t.requested_by.clone())
+    }
+
+    /// The key fingerprint of an `ssh login` token, without using it up.
+    pub fn ssh_token_fingerprint(&self, token: &str) -> Result<String, AccountError> {
+        let db = self.db.read().unwrap();
+        let t = db.ssh_tokens.get(&hash(token)).ok_or(AccountError::BadToken)?;
+        if t.expires <= Self::now() {
+            return Err(AccountError::BadToken);
+        }
+        Ok(t.fingerprint.clone())
     }
 
     /// The address of an email token, once.
@@ -777,7 +798,7 @@ mod tests {
     #[test]
     fn one_time_secrets() {
         let a = Auth::memory(AuthConfig::default());
-        let t = a.email_token("me@x.org").unwrap();
+        let t = a.email_token("me@x.org", None).unwrap();
         assert_eq!(a.consume_email(&t).unwrap(), "me@x.org");
         assert_eq!(a.consume_email(&t), Err(AccountError::BadToken), "single use");
         let s = a.ssh_login_token("SHA256:k", "ssh-ed25519 AAAA k").unwrap();
@@ -787,7 +808,7 @@ mod tests {
         assert_eq!(a.take_challenge(b"chal"), Some(Challenge::Zafu));
         assert_eq!(a.take_challenge(b"chal"), None);
         let x = Auth::memory(AuthConfig::default()).with_portal(PortalConfig { email_ttl: 1e-9, challenge_ttl: 1e-9, max_challenges: 1, ..Default::default() });
-        let t = x.email_token("me@x.org").unwrap();
+        let t = x.email_token("me@x.org", None).unwrap();
         x.put_challenge(b"c1", Challenge::Zafu).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert_eq!(x.consume_email(&t), Err(AccountError::BadToken), "expired");

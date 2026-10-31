@@ -184,6 +184,13 @@ async fn main() {
         eprintln!("modgrad-server: hosted MCP endpoint at /mcp (tool analysis runs on this server)");
     }
     let public_url = flag("--public-url").map(|u| u.trim_end_matches('/').to_string());
+    // sign-in links carry a one-time token: with mail really sent, their host must not come from
+    // the request (a forged Host header would send a victim a link to the attacker's site)
+    let mail_spec = flag("--mail").unwrap_or_else(|| "log".into());
+    if mail_spec != "log" && public_url.is_none() {
+        eprintln!("modgrad-server: --mail {mail_spec} sends sign-in links; pass --public-url <https://your.host> so their host is not taken from the request");
+        std::process::exit(2);
+    }
     if let Some(u) = &public_url {
         state = state.with_public_url(u.clone());
     }

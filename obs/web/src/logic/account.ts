@@ -21,7 +21,7 @@ export interface ZafuChallenge { challenge_hex: string; statement: string; expir
 
 // ------------------------------------------------------------------ errors
 export class ApiError extends Error {
-  constructor(public status: number, public code: string, message: string) { super(message); }
+  constructor(public status: number, public code: string, message: string, public detail: Record<string, unknown> = {}) { super(message); }
 }
 const FRIENDLY: Record<string, string> = {
   signed_out: 'You are signed out. Sign in again.',
@@ -85,7 +85,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
   const b = (r.body && typeof r.body === 'object' ? r.body : {}) as { error?: string; code?: string };
   const code = b.code || (r.status === 401 ? 'signed_out' : r.status === 429 ? 'rate_limited' : '');
   if (r.status === 401) for (const f of signedOutHooks) f();
-  throw new ApiError(r.status, code, friendly(r.status, code, b.error || '', r.retryAfter));
+  throw new ApiError(r.status, code, friendly(r.status, code, b.error || '', r.retryAfter), b as Record<string, unknown>);
 }
 
 // ------------------------------------------------------------------ base64url <-> bytes
@@ -121,7 +121,7 @@ export const api = {
   logout: () => call<void>('POST', 'auth/logout'),
   emailRequest: (email: string) => call<void>('POST', 'auth/email', { email }),
   emailConsume: (token: string) => call<SignedIn>('POST', 'auth/email/consume', { token }),
-  sshConsume: (token: string) => call<SignedIn>('POST', 'auth/ssh/consume', { token }),
+  sshConsume: (token: string, confirm_link = false) => call<SignedIn>('POST', 'auth/ssh/consume', confirm_link ? { token, confirm_link } : { token }),
   zafuChallenge: () => call<ZafuChallenge>('POST', 'auth/zafu/challenge'),
   zafuVerify: (b: { challenge_hex: string; signature: string; public_key: string }) => call<SignedIn>('POST', 'auth/zafu/verify', b),
   passkeyRegisterOptions: () => call<unknown>('POST', 'auth/passkey/register/options'),

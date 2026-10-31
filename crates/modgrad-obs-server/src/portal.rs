@@ -421,7 +421,9 @@ async fn email(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAd
     let p = st.auth.portal;
     let allowed = st.portal.limits.lock().unwrap().allow(&address, &ip, p.email_per_address, p.email_per_ip, modgrad_obs::now_unix());
     if allowed {
-        let token = st.auth.email_token(&address)?;
+        // a link asked for while signed in may later link the address to this account; one asked
+        // for signed out only ever signs in (see email_consume)
+        let token = st.auth.email_token(&address, session(&st, &h).map(|(a, _)| a).as_deref())?;
         let mail = sign_in_mail(&address, &format!("{}/login#email={token}", st.base_url(&h)), (p.email_ttl / 60.0).round() as u64);
         let mailer = st.portal.mailer.clone();
         // off the request: delivery time says nothing, and a slow relay holds nothing up
@@ -446,14 +448,33 @@ fn gone(e: AccountError) -> PortalError {
 
 async fn email_consume(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PResult {
     let v = body(&b)?;
-    let address = st.auth.consume_email(field(&v, "token")?).map_err(gone)?;
-    finish(&st, &h, session(&st, &h), CredKind::Email { address })
+    let token = field(&v, "token")?;
+    let current = session(&st, &h);
+    // linking needs the same account that asked for the link: someone else's link opened in a
+    // signed-in browser must not add their address to this account (account takeover); it is
+    // refused without being used up, so its owner can still sign out and use it
+    if let Some((cur, _)) = &current
+        && st.auth.email_token_requester(token).map_err(gone)?.as_deref() != Some(cur.as_str())
+    {
+        return Err(perr(StatusCode::CONFLICT, "link_other_session", "this sign-in link was not requested from this signed-in session, so it cannot add its address to this account; sign out first to use it to sign in"));
+    }
+    let address = st.auth.consume_email(token).map_err(gone)?;
+    finish(&st, &h, current, CredKind::Email { address })
 }
 
 async fn ssh_consume(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PResult {
     let v = body(&b)?;
-    let (fingerprint, line) = st.auth.consume_ssh_login(field(&v, "token")?).map_err(gone)?;
-    finish(&st, &h, session(&st, &h), CredKind::Ssh { fingerprint, public_key: Some(line), label: None, verified: true })
+    let token = field(&v, "token")?;
+    let current = session(&st, &h);
+    // an `ssh login` link has no web session to bind to: opened while signed in it would add the
+    // key to this account, so that needs an explicit confirmation of the key shown first (a link
+    // someone else sent must not quietly add their key); not used up until confirmed
+    if current.is_some() && v.get("confirm_link").and_then(Value::as_bool) != Some(true) {
+        let fp = st.auth.ssh_token_fingerprint(token).map_err(gone)?;
+        return Ok((StatusCode::CONFLICT, axum::Json(json!({ "code": "confirm_link", "fingerprint": fp, "error": format!("add the SSH key {fp} to this account? Only if you just ran `ssh … login` yourself; repeat with \"confirm_link\": true") }))).into_response());
+    }
+    let (fingerprint, line) = st.auth.consume_ssh_login(token).map_err(gone)?;
+    finish(&st, &h, current, CredKind::Ssh { fingerprint, public_key: Some(line), label: None, verified: true })
 }
 
 /// The bytes a zafu wallet signs.

@@ -37,7 +37,16 @@ const [me, setMe] = createSignal<Me | null>(null);
 const [meError, setMeError] = createSignal('');
 const [consuming, setConsuming] = createSignal<'email' | 'ssh' | null>(null);
 const [consumeError, setConsumeError] = createSignal('');
-export { methods, available, me, meError, consuming, consumeError };
+/** an `ssh login` link opened while signed in: the key it would add, waiting for a yes */
+const [sshConfirm, setSshConfirm] = createSignal<{ token: string; fingerprint: string } | null>(null);
+export { methods, available, me, meError, consuming, consumeError, sshConfirm };
+/** add the waiting SSH key to this account (the user saw its fingerprint and said yes) */
+export async function confirmSshLink(yes: boolean): Promise<void> {
+  const c = sshConfirm(); setSshConfirm(null);
+  if (!c || !yes) return;
+  try { await signedIn(await api.sshConsume(c.token, true), 'SSH key'); }
+  catch (e) { setConsumeError((e as Error).message); }
+}
 /** the signed-in account id (from /me, or from /auth/methods before /me has loaded) */
 export const accountId = (): string | null => me()?.account.id ?? methods()?.account?.id ?? null;
 /** what the header shows: the account's email (or first credential), else its id */
@@ -86,6 +95,14 @@ async function consumePending(): Promise<void> {
   } catch (e) {
     setConsuming(null);
     const err = e as ApiError;
+    if (err instanceof ApiError && err.code === 'confirm_link' && t.kind === 'ssh') {
+      setSshConfirm({ token: t.token, fingerprint: String(err.detail.fingerprint || '') });
+      return;
+    }
+    if (err instanceof ApiError && err.code === 'link_other_session') {
+      setConsumeError('This sign-in link was requested from another browser or session, so it cannot be added to the account you are signed in to. Sign out first to use it to sign in.');
+      return;
+    }
     // the contract names no code for an expired or used token: any 4xx other than these is that
     const generic = t.kind === 'email'
       ? 'This sign-in link has expired or was already used. Links work once, for 15 minutes. Request a new one below.'

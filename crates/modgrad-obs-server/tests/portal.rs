@@ -116,7 +116,8 @@ fn link_token(m: &modgrad_obs_server::mail::Mail, kind: &str) -> String {
 /// Sign in with a fresh address; returns (cookie, account id).
 async fn email_sign_in(t: &T, address: &str, cookie: Option<&str>) -> (StatusCode, Option<String>, Value) {
     let before = t.mail.0.lock().unwrap().len();
-    let (c, _, v) = call(t, "POST", "/api/v1/auth/email", Req::default(), json!({ "email": address })).await;
+    // asked for from the same browser (signed in or not) that then opens the link
+    let (c, _, v) = call(t, "POST", "/api/v1/auth/email", as_cookie(cookie), json!({ "email": address })).await;
     assert_eq!(c, StatusCode::ACCEPTED, "{v}");
     let m = nth_mail(t, before).await;
     assert_eq!(m.to, address.trim().to_lowercase());
@@ -288,12 +289,15 @@ async fn ssh_login_link() {
     let (cookie2, acct2) = signed_in(&t, "me@x.org").await;
     let (p2, _) = t.auth.ssh_key_project_with("SHA256:def", Some("ssh-ed25519 AAAA def")).unwrap();
     let tok = t.auth.ssh_login_token("SHA256:def", "ssh-ed25519 AAAA def").unwrap();
+    // signed in, the key is only added after an explicit confirmation of the key shown
     let (c, _, v) = call(&t, "POST", "/api/v1/auth/ssh/consume", as_cookie(Some(&cookie2)), json!({ "token": tok })).await;
-    assert_eq!((c, v["linked"].as_bool(), v["account"]["id"].as_str()), (StatusCode::OK, Some(true), Some(acct2.as_str())), "{v}");
+    assert_eq!((c, v["code"].as_str(), v["fingerprint"].as_str()), (StatusCode::CONFLICT, Some("confirm_link"), Some("SHA256:def")), "{v}");
+    let (c, _, v) = call(&t, "POST", "/api/v1/auth/ssh/consume", as_cookie(Some(&cookie2)), json!({ "token": tok, "confirm_link": true })).await;
+    assert_eq!((c, v["linked"].as_bool(), v["account"]["id"].as_str()), (StatusCode::OK, Some(true), Some(acct2.as_str())), "the unconfirmed call did not use the link up: {v}");
     assert_eq!(t.auth.owned(&p2).unwrap().owner, acct2);
     // the first key's account has signed in on the web: linking it elsewhere is 409
     let tok = t.auth.ssh_login_token("SHA256:abc", "ssh-ed25519 AAAA abc").unwrap();
-    let (c, _, v) = call(&t, "POST", "/api/v1/auth/ssh/consume", as_cookie(Some(&cookie2)), json!({ "token": tok })).await;
+    let (c, _, v) = call(&t, "POST", "/api/v1/auth/ssh/consume", as_cookie(Some(&cookie2)), json!({ "token": tok, "confirm_link": true })).await;
     assert_eq!((c, v["code"].as_str()), (StatusCode::CONFLICT, Some("cred_taken")));
 }
 
@@ -691,4 +695,26 @@ async fn public_profile_by_handle() {
     assert_eq!(c, StatusCode::OK);
     let (c, _, _) = call(&t, "GET", "/api/v1/u/ada", Req::default(), Value::Null).await;
     assert_eq!(c, StatusCode::NOT_FOUND);
+}
+
+/// Review r2: someone else's sign-in link opened in a signed-in browser must
+/// not add their address to that account (account takeover by link).
+#[tokio::test]
+async fn foreign_email_link_does_not_link() {
+    let t = app("ato");
+    let (victim_cookie, victim) = signed_in(&t, "victim@x.org").await;
+    // the attacker asks for a link to their own address, signed out, and sends it to the victim
+    let before = t.mail.0.lock().unwrap().len();
+    let (c, _, _) = call(&t, "POST", "/api/v1/auth/email", Req::default(), json!({ "email": "attacker@x.org" })).await;
+    assert_eq!(c, StatusCode::ACCEPTED);
+    let tok = link_token(&nth_mail(&t, before).await, "email");
+    let (c, h, v) = call(&t, "POST", "/api/v1/auth/email/consume", as_cookie(Some(&victim_cookie)), json!({ "token": tok })).await;
+    assert_eq!((c, v["code"].as_str()), (StatusCode::CONFLICT, Some("link_other_session")), "{v}");
+    assert!(set_cookie(&h).is_none());
+    let (_, _, me) = call(&t, "GET", "/api/v1/me", as_cookie(Some(&victim_cookie)), Value::Null).await;
+    assert_eq!(me["creds"].as_array().unwrap().len(), 1, "the victim's account gained nothing: {me}");
+    // the link still works for its owner, signed out: their own, new account
+    let (c, _, v) = call(&t, "POST", "/api/v1/auth/email/consume", Req::default(), json!({ "token": tok })).await;
+    assert_eq!(c, StatusCode::OK, "{v}");
+    assert_ne!(v["account"]["id"].as_str(), Some(victim.as_str()));
 }

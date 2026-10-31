@@ -534,6 +534,17 @@ async fn static_file(AxState(st): AxState<AppState>, uri: Uri, h: HeaderMap) -> 
     }
     // `/`: the obs root's dashboard.html, or the app's own index.html (obs/web/dist)
     let rel = if !rel.is_empty() && !APP_PATHS.contains(&rel) { rel } else if root.join("dashboard.html").is_file() { "dashboard.html" } else { "index.html" };
+    // secrets never, whatever the static dir is; and when it is the store root itself (a server
+    // run without a built app), only what the static dashboard reads (review r5: the SSH host
+    // key was served at /ssh_host_ed25519)
+    let first = rel.split('/').next().unwrap_or("");
+    if first.starts_with(crate::ssh::HOST_KEY_FILE) || first.contains(".sqlite") || first.starts_with(".obs-") {
+        return Err(ApiError::NotFound);
+    }
+    let store_root = root.canonicalize().ok() == st.read.snapshot().root.canonicalize().ok();
+    if store_root && !matches!(first, "dashboard.html" | "index.html" | "index.json" | "pkg" | "runs" | "boards") {
+        return Err(ApiError::NotFound);
+    }
     // a store root served as files: its runs and boards read like the API
     if let Some(rest) = rel.strip_prefix("runs/").or_else(|| rel.strip_prefix("boards/")) {
         st.guard(&h, rest).map_err(|_| ApiError::NotFound)?;

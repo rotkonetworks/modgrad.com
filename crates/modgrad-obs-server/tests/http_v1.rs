@@ -392,6 +392,12 @@ async fn root_serves_dashboard_html_else_the_apps_index() {
     assert_eq!(get(app.clone()).await, html("<html>app</html>"));
     // the app's own paths still get the page
     assert_eq!(get_with(&app, "/login", &[]).await.2, "<html>app</html>");
+    // a store root served as static files hands out only what the dashboard reads (review r5)
+    std::fs::write(root.join("ssh_host_ed25519"), "-----BEGIN OPENSSH PRIVATE KEY-----").unwrap();
+    std::fs::write(root.join("notes.txt"), "x").unwrap();
+    for p in ["/ssh_host_ed25519", "/ssh_host_ed25519.pub", "/notes.txt"] {
+        assert_eq!(get_with(&app, p, &[]).await.0, StatusCode::NOT_FOUND, "{p}");
+    }
 }
 
 #[tokio::test]

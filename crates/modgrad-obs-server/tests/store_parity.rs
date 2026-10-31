@@ -166,3 +166,48 @@ async fn store_columns_equal_the_history_endpoint() {
         }
     }
 }
+
+/// Review r14-05: a history written in descending step order, with repeats (the later line wins),
+/// gives the store the columns the endpoint returns, and the store takes 300k such rows in
+/// seconds, not the minutes the old row-by-row insert needed (19 s for 400k in release).
+#[tokio::test]
+async fn descending_steps_equal_the_history_endpoint_and_are_fast() {
+    let app = app("desc");
+    let mut rng = Lcg(11);
+    let rows: Vec<Value> = (0..4000u64)
+        .map(|i| {
+            let step = 4000 - i - if rng.below(7) == 0 { 1 } else { 0 };
+            let mut row = json!({ "step": step, "loss": i as f64 });
+            if rng.below(3) == 0 {
+                row["aux"] = json!(i as f64 * 0.5);
+            }
+            row
+        })
+        .collect();
+    let (code, body) = call(&app, "POST", "/api/v1/runs/pd/r/log", &json!({ "rows": rows }).to_string()).await;
+    assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let hist = json_of(&app, "/api/v1/runs/pd/r/history?keys=loss,aux").await;
+    let (_, metrics) = call(&app, "GET", "/api/v1/runs/pd/r/raw/metrics", "").await;
+    let mut store = RunStore::new();
+    store.want_keys(["loss", "aux"]);
+    feed(&mut store, Stream::Metrics, &metrics, &mut rng, 4096);
+    let want_steps: Vec<u64> = hist["steps"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(store.steps(), &want_steps[..]);
+    for k in ["loss", "aux"] {
+        for (i, (x, w)) in store.column(k).unwrap().iter().zip(hist["columns"][k].as_array().unwrap()).enumerate() {
+            match w.as_f64() {
+                Some(w) => assert_eq!(*x, w as f32, "{k}[{i}]"),
+                None => assert!(x.is_nan() || x.to_bits() == GAP.to_bits(), "{k}[{i}]"),
+            }
+        }
+    }
+    // the time bound, on a big descending stream built by hand
+    let text: String = (0..300_000u64).map(|i| format!("{{\"step\":{},\"t\":{i},\"loss\":{i}}}\n", 300_000 - i)).collect();
+    let mut big = RunStore::new();
+    big.want_keys(["loss"]);
+    let t0 = std::time::Instant::now();
+    feed(&mut big, Stream::Metrics, text.as_bytes(), &mut rng, 1 << 20);
+    let took = t0.elapsed();
+    assert_eq!(big.n_rows(), 300_000);
+    assert!(took.as_secs_f64() < 15.0, "300k descending rows took {took:?}");
+}

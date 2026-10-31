@@ -131,6 +131,26 @@ impl RunStore {
         self.inner.n_rows()
     }
 
+    /// The most bytes this store may hold; `ingest` stops at it (review r14).
+    pub fn set_budget(&mut self, bytes: f64) {
+        self.inner.set_budget(if bytes.is_finite() && bytes >= 0.0 { bytes as usize } else { usize::MAX });
+    }
+
+    /// The budget ran out: the store keeps what it had and every stream has stopped.
+    pub fn truncated(&self) -> bool {
+        self.inner.truncated()
+    }
+
+    /// Whether `key` is a column of this store (wanted and not refused past the per-store cap).
+    pub fn wants(&self, key: &str) -> bool {
+        self.inner.wants(key)
+    }
+
+    /// Wanted keys refused past the per-store cap.
+    pub fn refused_keys(&self) -> usize {
+        self.inner.refused_keys()
+    }
+
     /// Cut metrics ranges of at least twice this many bytes into pieces of about this size and
     /// parse the pieces in parallel (0: never). The default is 256 KiB with threads, else never.
     pub fn set_piece_bytes(&mut self, bytes: usize) {

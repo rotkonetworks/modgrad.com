@@ -8,11 +8,17 @@
 // Requests are {id, op, ...}; replies {id, ...} or {id, error}. Unprompted messages:
 //   {type: 'updated', run, streams}   new bytes were ingested (charts of that run are stale)
 //   {type: 'evicted', run}            the run's store was dropped to stay in the budget
-//   {type: 'notice', run, text}       a run alone exceeds the budget: it stops growing
+//   {type: 'notice', run, text}       a run alone exceeds the budget (it stops growing), or the reader refused keys
+//                                     past the per-run cap, or a run's store failed: shown to the user
 // Ops: open, series, events, array, committed, refresh, drop, config, stats, census.
 //
-// Budget: the stores together stay under `budget` bytes (default 512 MiB, op `config`); over it, the
-// least recently asked-for runs without a request in flight are dropped (they reload on demand).
+// Budget: the stores together stay under `budget` bytes (default 512 MiB, op `config`). The budget is
+// passed into each store (`set_budget`, what is left after the other runs) and checked inside its
+// `ingest` before anything grows, so a wide run cannot overshoot it by a page (review r14); a store
+// that reaches it keeps what it had and stops every stream (`truncated`). Before a page is ingested
+// the least recently asked-for runs without a request in flight are dropped to make room (they
+// reload on demand). A run asks for at most 256 keys (MAX_WANTED_KEYS in the store); the rest are
+// answered `{refused: 'cap'}`, which the main thread must not turn into per-series server reads.
 //
 // Threads (design §4.3): a cross-origin isolated page (COOP/COEP from modgrad-server) loads the
 // multithreaded build of the same module (pkg-mt/, copied next to the bundle by vite.config.ts),
@@ -62,7 +68,7 @@ interface Entry {
   committed: Record<Stream, number>; epoch: string; finished: boolean;
   keys: Set<string>; arrKeys: Set<string>; eventsOpen: boolean;
   pend: { keys: Set<string>; arrKeys: Set<string> }; flush: { keys: Promise<void> | null; arrKeys: Promise<void> | null };
-  used: number; busy: number; chain: Promise<unknown>; truncated: boolean;
+  used: number; busy: number; chain: Promise<unknown>; told: { truncated: boolean; cap: boolean };
   /** time spent in fetch and in ingest (the parse), bytes ingested */
   fetchMs: number; parseMs: number; parsed: number;
 }
@@ -92,13 +98,19 @@ async function loadManifest(e: Entry): Promise<void> {
   for (const s of STREAMS) e.committed[s] = m.committed[s] || 0;
 }
 
+/** runs whose store failed (a wasm panic poisons it): they are refused, not retried on every ask */
+const failed = new Map<string, string>();
+class Refused extends Error { constructor(msg: string, readonly why: string) { super(msg); } }
+
 async function openEntry(run: string, base: string): Promise<Entry> {
+  const f = failed.get(run);
+  if (f) throw new Refused(f, 'failed');
   let e = entries.get(run);
   if (!e) {
     e = {
       run, base, store: new wasm.RunStore(), committed: { metrics: 0, arrays: 0, events: 0 }, epoch: '', finished: false,
       keys: new Set(), arrKeys: new Set(), eventsOpen: false, pend: { keys: new Set(), arrKeys: new Set() }, flush: { keys: null, arrKeys: null },
-      used: 0, busy: 0, chain: Promise.resolve(), truncated: false, fetchMs: 0, parseMs: 0, parsed: 0,
+      used: 0, busy: 0, chain: Promise.resolve(), told: { truncated: false, cap: false }, fetchMs: 0, parseMs: 0, parsed: 0,
     };
     entries.set(run, e);
     const made = e;
@@ -115,21 +127,30 @@ function dispose(e: Entry): void {
 
 const total = () => { let t = 0; for (const e of entries.values()) if (e.store) t += e.store.mem_bytes(); return t; };
 
-/** drop least recently used runs until under budget; `keep` and runs with requests in flight stay */
-function enforce(keep: Entry): void {
+/** the part of the budget run `keep` may fill: what the other runs leave */
+const share = (keep: Entry): number => Math.max(0, budget - (total() - (keep.store ? keep.store.mem_bytes() : 0)));
+
+/** headroom wanted before a page is ingested: idle runs are dropped, least recently used first, until
+ *  the stores together leave this much of the budget free (or only `keep` and busy runs remain) */
+const HEADROOM = 64 << 20;
+function makeRoom(keep: Entry): void {
   let t = total();
-  if (t <= budget) return;
+  if (t + HEADROOM <= budget) return;
   const idle = [...entries.values()].filter((x) => x !== keep && !x.busy && x.store).sort((a, b) => a.used - b.used);
   for (const o of idle) {
-    if (t <= budget) break;
+    if (t + HEADROOM <= budget) break;
     t -= o.store!.mem_bytes();
     dispose(o);
     post({ type: 'evicted', run: o.run });
   }
-  if (t > budget && !keep.truncated) {
-    keep.truncated = true;
-    post({ type: 'notice', run: keep.run, text: `run ${keep.run} alone is over the ${budget >> 20} MiB browser budget: showing what was read before it (${(live(keep).mem_bytes() / 1048576).toFixed(0)} MiB)` });
-  }
+}
+
+/** tell the user once when a run's store ran out of budget */
+function noteTruncated(e: Entry): void {
+  const st = e.store;
+  if (!st || !st.truncated() || e.told.truncated) return;
+  e.told.truncated = true;
+  post({ type: 'notice', run: e.run, text: `run ${e.run} reached its share of the ${budget >> 20} MiB browser budget at ${st.rows().toLocaleString()} rows (${(st.mem_bytes() / 1048576).toFixed(0)} MiB, ${e.keys.size} series): the rest of it is not read, and its charts show only what was read before. Open fewer series or fewer runs, or raise the budget (localStorage obs-reader-budget).` });
 }
 
 interface Page { bytes: Uint8Array; committed: number; epoch: string }
@@ -147,7 +168,9 @@ async function sync(e: Entry, s: Stream): Promise<boolean> {
   let grew = false;
   for (;;) {
     const st = live(e), next = st.next_offset(s);
-    if (next >= e.committed[s] || (e.truncated && s === 'metrics')) return grew;
+    if (next >= e.committed[s] || st.truncated()) return grew;
+    makeRoom(e);
+    st.set_budget(share(e));
     const t0 = performance.now();
     const p = await page(e, s, next);
     e.fetchMs += performance.now() - t0;
@@ -166,7 +189,7 @@ async function sync(e: Entry, s: Stream): Promise<boolean> {
     e.parseMs += performance.now() - t1; e.parsed += p.bytes.length;
     out.free();
     grew = true;
-    enforce(e);
+    noteTruncated(e);
   }
 }
 
@@ -190,6 +213,11 @@ function want(e: Entry, kind: 'keys' | 'arrKeys', ks: string[]): Promise<void> {
         const st = live(e);
         for (const k of batch) e[kind].add(k);
         if (kind === 'keys') st.want_keys(batch); else st.want_array_keys(batch);
+        if (kind === 'keys' && st.refused_keys() && !e.told.cap) {
+          e.told.cap = true;
+          post({ type: 'notice', run: e.run, text: `run ${e.run}: only the first 256 series are read per run; ${st.refused_keys()} more asked for are not drawn. Pick the series to look at (a panel's metric) instead of scanning them all.` });
+        }
+        st.set_budget(share(e));
         await sync(e, kind === 'keys' ? 'metrics' : 'arrays');
       }).then(resolve, reject);
     }, BATCH_MS);
@@ -233,7 +261,7 @@ async function handle(m: Msg): Promise<{ out: unknown; transfer?: Transferable[]
       budget = Math.max(1 << 20, m.bytes || DEFAULT_BUDGET);
       return { out: { budget } };
     case 'stats':
-      return { out: { budget, total: total(), build, threads: poolThreads, note: bootNote, runs: [...entries.values()].map((e) => ({ run: e.run, bytes: e.store ? e.store.mem_bytes() : 0, rows: e.store ? e.store.rows() : 0, keys: e.keys.size, truncated: e.truncated, committed: { ...e.committed }, fetchMs: e.fetchMs, parseMs: e.parseMs, parsed: e.parsed })) } };
+      return { out: { budget, total: total(), build, threads: poolThreads, note: bootNote, runs: [...entries.values()].map((e) => ({ run: e.run, bytes: e.store ? e.store.mem_bytes() : 0, rows: e.store ? e.store.rows() : 0, keys: e.keys.size, truncated: e.store ? e.store.truncated() : false, committed: { ...e.committed }, fetchMs: e.fetchMs, parseMs: e.parseMs, parsed: e.parsed })) } };
     case 'drop': {
       const e = entries.get(m.run!);
       if (e) await e.chain.catch(() => {});
@@ -266,13 +294,14 @@ async function handle(m: Msg): Promise<{ out: unknown; transfer?: Transferable[]
     case 'series': {
       await want(e, 'keys', [m.key!]);
       return enqueue(e, async () => {
+        if (!live(e).wants(m.key!)) return { out: { refused: 'cap' } };
         const c = live(e).chart(m.key!, m.from ?? NaN, m.to ?? NaN, m.maxPoints || 4000);
-        if (!c || !c.n) { c?.free(); return { out: { empty: true, truncated: e.truncated } }; }
+        if (!c || !c.n) { c?.free(); return { out: { empty: true, truncated: live(e).truncated() } }; }
         const steps = c.steps(), mean = c.mean(), min = c.min(), max = c.max(), n = c.n;
         c.free();
         // what the pass that filled the column counted on the way
         const rows = JSON.parse(live(e).row_stats_json()) as RowStats;
-        return { out: { steps, mean, min, max, n, truncated: e.truncated, rows }, transfer: [steps.buffer, mean.buffer, min.buffer, max.buffer] };
+        return { out: { steps, mean, min, max, n, truncated: live(e).truncated(), rows }, transfer: [steps.buffer, mean.buffer, min.buffer, max.buffer] };
       });
     }
     case 'events':
@@ -298,6 +327,15 @@ self.onmessage = async (ev: MessageEvent<Msg>) => {
     const { out, transfer } = await handle(m);
     post({ id: m.id, ...(out as object) }, transfer);
   } catch (err) {
-    post({ id: m.id, error: String((err as Error)?.message || err) });
+    const msg = String((err as Error)?.message || err);
+    // a wasm trap leaves the store unusable ("recursive use of an object..."): drop it and say so once,
+    // instead of every later ask failing the same way
+    const e = m.run ? entries.get(m.run) : undefined;
+    if (e && /recursive use of an object|unreachable|memory access out of bounds|RuntimeError/.test(msg)) {
+      failed.set(e.run, `the reader failed on run ${e.run} (${msg}); it is not read again until the page is reloaded`);
+      dispose(e);
+      post({ type: 'notice', run: e.run, text: failed.get(e.run)! });
+    }
+    post({ id: m.id, error: msg, refused: err instanceof Refused ? err.why : undefined });
   }
 };

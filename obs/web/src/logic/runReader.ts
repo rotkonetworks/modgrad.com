@@ -46,6 +46,12 @@ export interface ReaderHooks {
   notice?: (run: string, text: string) => void;
 }
 
+/** The reader declined this read on purpose (a key past the per-run cap, a run whose store failed): the
+ *  server's per-series endpoint must not be asked instead, it is the flood this refusal prevents (review r14). */
+export class ReaderRefused extends Error {
+  constructor(msg: string, readonly why: string) { super(msg); this.name = 'ReaderRefused'; }
+}
+
 let worker: Worker | null = null, broken = false, seq = 0, hooks: ReaderHooks = {};
 const pending = new Map<number, { ok: (v: unknown) => void; fail: (e: Error) => void }>();
 
@@ -57,7 +63,7 @@ function getWorker(): Worker | null {
   if (worker || broken) return worker;
   try {
     const w = new Worker(new URL('./runWorker.ts', import.meta.url), { type: 'module' });
-    w.onmessage = (e: MessageEvent<Record<string, unknown> & { id?: number; type?: string; error?: string }>) => {
+    w.onmessage = (e: MessageEvent<Record<string, unknown> & { id?: number; type?: string; error?: string; refused?: string }>) => {
       const m = e.data;
       if (m.type === 'updated') { hooks.updated?.(m.run as string, m.streams as string[]); return; }
       if (m.type === 'evicted') { hooks.evicted?.(m.run as string); return; }
@@ -65,7 +71,7 @@ function getWorker(): Worker | null {
       const p = pending.get(m.id!);
       if (!p) return;
       pending.delete(m.id!);
-      if (m.error) p.fail(new Error(m.error)); else p.ok(m);
+      if (m.error) p.fail(m.refused ? new ReaderRefused(m.error, String(m.refused)) : new Error(m.error)); else p.ok(m);
     };
     w.onerror = () => {
       // the worker died (or never started): reads fall back to the server endpoints
@@ -96,7 +102,8 @@ function configure(): void {
 /** one metric of one run, at most `maxPoints` (block means; every point below that) */
 export async function readSeries(run: string, key: string, maxPoints = MAX_POINTS): Promise<{ steps: number[]; values: number[]; n: number; rows: RowStats | null } | null> {
   configure();
-  const r = await call<Partial<ReaderSeries> & { empty?: boolean; rows?: RowStats }>('series', { run, key, maxPoints });
+  const r = await call<Partial<ReaderSeries> & { empty?: boolean; rows?: RowStats; refused?: string }>('series', { run, key, maxPoints });
+  if (r.refused) throw new ReaderRefused(`${key} of ${run} is not read: more than 256 series asked of one run`, r.refused);
   if (r.empty || !r.steps || !r.mean) return null;
   return { steps: Array.from(r.steps), values: Array.from(r.mean), n: r.n ?? r.steps.length, rows: r.rows ?? null };
 }

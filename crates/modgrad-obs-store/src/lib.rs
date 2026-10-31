@@ -31,6 +31,20 @@
 //!   array records, events) for a run the dashboard has not opened.
 //! * **Accounted.** [`RunStore::mem_bytes`] is what the store holds, so the
 //!   tab can enforce a budget across runs.
+//! * **Bounded inside `ingest`** (review r14). [`RunStore::set_budget`] is the most
+//!   bytes this store may hold. A range is taken in stretches of at most
+//!   [`STRETCH_LINES`] lines, and before each the store checks that the stretch
+//!   fits (its lines times the cost of a row at the current column count, for
+//!   arrays its records' metadata and data): the one that does not is cut at the
+//!   last line that does, and the store is then [`RunStore::truncated`]: every
+//!   stream stops, nothing more is kept. Nothing grows before the check, so a
+//!   run of any width cannot take a page's worth of columns past the budget.
+//!   At most [`MAX_WANTED_KEYS`] metric keys are wanted per store.
+//! * **Ordered by sort, not by insertion.** A stretch of rows is sorted by step
+//!   (stable: file order among equal steps, the later line wins), grouped, and
+//!   merged into the columns in one pass, O(n log n) whatever the order of the
+//!   steps (review r14: a descending history inserted every row at the front,
+//!   400k rows took 19 s).
 //!
 //! The parsing is `modgrad-obs-format`'s (one parser, invariant 4); the
 //! downsampling is `modgrad-obs-analysis`'s.
@@ -53,6 +67,17 @@ pub fn is_gap(x: f32) -> bool {
 /// Piece size of the threaded metrics parse: small enough to spread an 8 MiB
 /// page over every core, large enough that a piece outweighs its task.
 pub const DEFAULT_PIECE_BYTES: usize = 256 << 10;
+
+/// Metric keys one store materialises at most. A column costs 4 bytes a row, so the number of
+/// columns times the rows is what the budget goes on; a run asked for more keys than this keeps
+/// the first (review r14: 1,359 keys over 400k rows was 3.4 GB).
+pub const MAX_WANTED_KEYS: usize = 256;
+
+/// Lines of a metrics range taken between two checks of the budget, and the same for array
+/// records (whose lines are large, so a stretch also stops at [`STRETCH_BYTES`]).
+pub const STRETCH_LINES: usize = 16_384;
+pub const STRETCH_ARRAY_LINES: usize = 1_024;
+pub const STRETCH_BYTES: usize = 1 << 20;
 
 /// Events kept (the newest), by count and by text bytes.
 pub const EVENTS_KEEP: usize = 2000;
@@ -146,57 +171,87 @@ impl Rows {
         }
     }
 
-    fn put(&mut self, intern: &Interner, step: u64, t: f64, cells: &[(std::borrow::Cow<'_, str>, f64)]) {
-        // the lookup table is borrowed while the columns are written: move it out for the call
-        let col_of = std::mem::take(&mut self.col_of);
-        self.put_resolved(step, t, cells.len(), cells.iter().map(|(k, v)| (intern.get(k).and_then(|id| col_of.get(id as usize).copied().flatten()), *v)));
-        self.col_of = col_of;
-    }
-
-    /// `put` with the cells already resolved to column indices (`None`: a key
-    /// with no column, which still makes the row non-empty).
-    fn put_resolved(&mut self, step: u64, t: f64, n_cells: usize, cells: impl Iterator<Item = (Option<usize>, f64)>) {
-        let slot = match self.steps.last() {
-            Some(&last) if step > last => None,
-            None => None,
-            _ => Some(self.steps.binary_search(&step)),
+    /// Merge a stretch of rows (file order, cells resolved to column indices) into the columns,
+    /// with the history's semantics: the rows of one step are one row, a later line's cell
+    /// replaces an earlier one's and its `t` is the row's `t`; a step with no wanted cell gets
+    /// no slot (but updates the `t` of a slot it already has). Sort, group, then merge: the
+    /// new slots are opened in every array in one backwards pass, O(n + m) with no copy of the
+    /// columns (review r14: inserting each out-of-order row was O(n) per row).
+    fn apply(&mut self, b: &PieceRows) {
+        let n = b.steps.len();
+        if n == 0 {
+            return;
+        }
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        order.sort_by_key(|&i| b.steps[i as usize]);
+        let cells_of = |i: usize| {
+            let from = if i == 0 { 0 } else { b.ends[i - 1] };
+            &b.cells[from..b.ends[i]]
         };
-        let at = match slot {
-            None => {
-                if n_cells == 0 {
-                    return;
+        let put = |cols: &mut Vec<(u32, Vec<f32>)>, at: usize, i: usize| {
+            for &(c, v) in cells_of(i) {
+                if c != u32::MAX {
+                    cols[c as usize].1[at] = if v.is_nan() { f32::NAN } else { v as f32 };
                 }
-                self.steps.push(step);
-                self.ts.push(t);
-                for (_, c) in &mut self.cols {
-                    c.push(GAP);
-                }
-                self.steps.len() - 1
-            }
-            Some(Ok(i)) => {
-                self.ts[i] = t;
-                i
-            }
-            Some(Err(i)) => {
-                if n_cells == 0 {
-                    return;
-                }
-                self.steps.insert(i, step);
-                self.ts.insert(i, t);
-                for (_, c) in &mut self.cols {
-                    c.insert(i, GAP);
-                }
-                i
             }
         };
-        for (c, v) in cells {
-            let Some(c) = c else { continue };
-            self.cols[c].1[at] = if v.is_nan() { f32::NAN } else { v as f32 };
+        // groups of equal steps; rows that already have a slot are updated now, the others wait
+        let mut new_groups: Vec<(u64, std::ops::Range<usize>)> = Vec::new();
+        let mut g = 0;
+        while g < n {
+            let step = b.steps[order[g] as usize];
+            let mut e = g;
+            while e < n && b.steps[order[e] as usize] == step {
+                e += 1;
+            }
+            let last = order[e - 1] as usize;
+            match self.steps.binary_search(&step) {
+                Ok(at) => {
+                    self.ts[at] = b.ts[last];
+                    for &i in &order[g..e] {
+                        put(&mut self.cols, at, i as usize);
+                    }
+                }
+                Err(_) if order[g..e].iter().any(|&i| !cells_of(i as usize).is_empty()) => new_groups.push((step, g..e)),
+                Err(_) => {}
+            }
+            g = e;
+        }
+        if new_groups.is_empty() {
+            return;
+        }
+        let ins: Vec<usize> = new_groups.iter().map(|(step, _)| self.steps.partition_point(|s| s < step)).collect();
+        open_gaps(&mut self.steps, &ins, 0);
+        open_gaps(&mut self.ts, &ins, 0.0);
+        for (_, c) in &mut self.cols {
+            open_gaps(c, &ins, GAP);
+        }
+        for (j, (step, range)) in new_groups.iter().enumerate() {
+            let at = ins[j] + j;
+            self.steps[at] = *step;
+            self.ts[at] = b.ts[order[range.end - 1] as usize];
+            for &i in &order[range.clone()] {
+                put(&mut self.cols, at, i as usize);
+            }
         }
     }
 
     fn bytes(&self) -> usize {
         self.steps.capacity() * 8 + self.ts.capacity() * 8 + self.cols.iter().map(|c| c.1.capacity() * 4 + 32).sum::<usize>() + self.col_of.capacity() * 16
+    }
+}
+
+/// Open a slot of `fill` before each of the (non-decreasing) old positions `ins`, shifting what
+/// follows right, in one backwards pass; capacity grows by exactly the slots added.
+fn open_gaps<T: Copy>(v: &mut Vec<T>, ins: &[usize], fill: T) {
+    let old = v.len();
+    v.reserve_exact(ins.len());
+    v.resize(old + ins.len(), fill);
+    let mut end = old;
+    for j in (0..ins.len()).rev() {
+        v.copy_within(ins[j]..end, ins[j] + j + 1);
+        v[ins[j] + j] = fill;
+        end = ins[j];
     }
 }
 
@@ -319,6 +374,26 @@ fn split_lines(bytes: &[u8], piece: usize) -> Vec<&[u8]> {
         at = end;
     }
     out
+}
+
+/// The first stretch of `bytes`: up to `max_lines` lines or `max_bytes` bytes (at least one line),
+/// cut after a newline, or the whole of `bytes` when it has fewer. Returns its length and the
+/// number of lines it can complete or hold (a trailing partial line counts as one, and so does a
+/// carried one that its first bytes complete).
+fn stretch(bytes: &[u8], max_lines: usize, max_bytes: usize) -> (usize, usize) {
+    let (mut end, mut lines) = (0, 0);
+    while end < bytes.len() && lines < max_lines {
+        let line_end = bytes[end..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| end + i + 1);
+        if lines > 0 && line_end > max_bytes {
+            break;
+        }
+        end = line_end;
+        lines += 1;
+        if end >= max_bytes {
+            break;
+        }
+    }
+    (end, lines + 1)
 }
 
 /// The part of `bytes` (which start at `offset`) that a stream read up to
@@ -466,6 +541,12 @@ pub struct RunStore {
     ev_total: u64,
     /// Lines the parser skipped, over the three streams.
     pub skipped: usize,
+    /// Most bytes the store may hold ([`RunStore::set_budget`]).
+    budget: usize,
+    /// The budget ran out: every stream has stopped (review r14).
+    truncated: bool,
+    /// Wanted keys refused past [`MAX_WANTED_KEYS`].
+    refused: usize,
 }
 
 impl Default for RunStore {
@@ -494,7 +575,34 @@ impl RunStore {
             ev_bytes: 0,
             ev_total: 0,
             skipped: 0,
+            budget: usize::MAX,
+            truncated: false,
+            refused: 0,
         }
+    }
+
+    /// The most bytes this store may hold (default: no limit). The tab gives each store what is
+    /// left of its budget; [`RunStore::ingest`] stops, and the store is [`truncated`], rather than
+    /// pass it (review r14).
+    ///
+    /// [`truncated`]: RunStore::truncated
+    pub fn set_budget(&mut self, bytes: usize) {
+        self.budget = bytes;
+    }
+
+    /// Whether the budget ran out: the store keeps what it had and takes nothing more.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Wanted keys refused because [`MAX_WANTED_KEYS`] were already wanted.
+    pub fn refused_keys(&self) -> usize {
+        self.refused
+    }
+
+    /// Whether `key` is a wanted column (asked for and not refused).
+    pub fn wants(&self, key: &str) -> bool {
+        self.want.contains(key)
     }
 
     fn cursor(&self, s: Stream) -> &Cursor {
@@ -544,6 +652,7 @@ impl RunStore {
         for s in [Stream::Metrics, Stream::Arrays, Stream::Events] {
             self.reset_stream(s);
         }
+        self.truncated = false;
     }
 
     /// Materialise `keys` (in addition to those already wanted). Returns the
@@ -552,18 +661,31 @@ impl RunStore {
     pub fn want_keys<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>) -> Option<u64> {
         let mut added = false;
         for k in keys {
-            if self.want.insert(k.to_string()) {
-                let id = self.intern.intern(k);
-                self.rows.add_column(id);
-                added = true;
+            if self.want.contains(k) {
+                continue;
             }
+            if self.want.len() >= MAX_WANTED_KEYS {
+                self.refused += 1;
+                continue;
+            }
+            self.want.insert(k.to_string());
+            let id = self.intern.intern(k);
+            self.rows.add_column(id);
+            added = true;
         }
         if !added {
             return None;
         }
         self.sel = MetricSel::Keys(self.want.clone());
         if self.metrics.next > 0 {
+            // the replay fills every column from nothing: the rows are dropped first, so the
+            // new columns are not made as long as the old ones before they hold anything
             self.reset_stream(Stream::Metrics);
+            self.rows = Rows::default();
+            for id in self.want.iter().filter_map(|k| self.intern.get(k)).collect::<Vec<_>>() {
+                self.rows.add_column(id);
+            }
+            self.truncated = false;
             Some(0)
         } else {
             None
@@ -585,6 +707,7 @@ impl RunStore {
         }
         if self.arrays.next > 0 {
             self.reset_stream(Stream::Arrays);
+            self.truncated = false;
             Some(0)
         } else {
             None
@@ -596,17 +719,35 @@ impl RunStore {
     }
 
     /// Feed bytes `[offset, offset + bytes.len())` of `stream`.
+    ///
+    /// Once the store is [`truncated`](RunStore::truncated) nothing is taken and the answer is the
+    /// stream's current offset, so a caller that loops until the stream is read must stop when the
+    /// store says so.
     pub fn ingest(&mut self, stream: Stream, offset: u64, bytes: &[u8]) -> Ingest {
         let chunk = match fresh(self.cursor(stream).next, offset, bytes) {
             Ok(c) => c,
             Err(done) => return done,
         };
+        if self.truncated {
+            return Ingest::Ok { next: self.cursor(stream).next };
+        }
         match stream {
             Stream::Metrics => {
-                self.metrics.next += chunk.len() as u64;
-                self.ingest_metrics(chunk);
+                let mut at = 0;
+                while at < chunk.len() && !self.truncated {
+                    let (end, lines) = stretch(&chunk[at..], STRETCH_LINES, usize::MAX);
+                    let per_row = 16 + 4 * self.rows.cols.len();
+                    let (take, _) = self.fit(&chunk[at..], end, lines, |_, lines| lines.saturating_mul(per_row));
+                    self.metrics.next += take as u64;
+                    self.ingest_metrics(&chunk[at..at + take]);
+                    at += take;
+                }
             }
             Stream::Events => {
+                if self.mem_bytes() > self.budget {
+                    self.truncated = true;
+                    return Ingest::Ok { next: self.cursor(stream).next };
+                }
                 self.events.next += chunk.len() as u64;
                 let (ev, ev_bytes, total) = (&mut self.ev, &mut self.ev_bytes, &mut self.ev_total);
                 self.events.scan.events(chunk, |step, t, text| {
@@ -621,28 +762,64 @@ impl RunStore {
                 });
             }
             Stream::Arrays => {
-                self.arrays.next += chunk.len() as u64;
-                let (intern, ameta, awant, adata, scratch) = (&mut self.intern, &mut self.ameta, &self.awant, &mut self.adata, &mut self.scratch);
-                self.arrays.scan.lines(chunk, |line| {
-                    parse_array_line(line, scratch, |_, _| true, true, |v| {
-                        let (key, kind) = (intern.intern(v.key), intern.intern(v.kind));
-                        ameta.push(ArrayMeta { key, kind, step: v.step, shape: v.shape.clone() });
-                        if awant.contains(&key) {
-                            adata.entry(key).or_default().push(ArrayRec {
-                                step: v.step,
-                                t: v.t,
-                                shape: v.shape.clone(),
-                                data: v.bytes.map(f32s).unwrap_or_default(),
-                                labels: v.labels.clone(),
-                                edges: v.edges.clone(),
-                            });
-                        }
-                    })
-                });
+                let mut at = 0;
+                while at < chunk.len() && !self.truncated {
+                    let (end, lines) = stretch(&chunk[at..], STRETCH_ARRAY_LINES, STRETCH_BYTES);
+                    // a record's metadata (key, kind, step, shape of at most MAX_SHAPE_DIMS) and, for an
+                    // opened key, its data: at most the line's bytes decoded, twice over for the edges
+                    let opened = !self.awant.is_empty();
+                    let (take, taken_lines) = self.fit(&chunk[at..], end, lines, |bytes, lines| lines.saturating_mul(128).saturating_add(if opened { bytes.saturating_mul(2) } else { 0 }));
+                    self.arrays.next += take as u64;
+                    self.ingest_arrays(&chunk[at..at + take], taken_lines);
+                    at += take;
+                }
             }
         }
         let c = self.cursor(stream);
         Ingest::Ok { next: c.next }
+    }
+
+    /// How much of `rest[..end]` (a stretch of `lines` lines) fits the budget, given `cost(bytes,
+    /// lines)`, the most the stretch may add: all of it, or the lines that fit. When not all of it,
+    /// the store is truncated. Returns the bytes to take and the lines they hold.
+    fn fit(&mut self, rest: &[u8], end: usize, lines: usize, cost: impl Fn(usize, usize) -> usize) -> (usize, usize) {
+        let room = self.budget.saturating_sub(self.mem_bytes());
+        if cost(end, lines) <= room {
+            return (end, lines);
+        }
+        self.truncated = true;
+        // the longest prefix of whole lines that fits (a line is costed whole: bytes and one line)
+        let (mut take, mut n) = (0, 0);
+        for nl in rest[..end].iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i + 1) {
+            if cost(nl, n + 1) > room {
+                break;
+            }
+            take = nl;
+            n += 1;
+        }
+        (take, n)
+    }
+
+    fn ingest_arrays(&mut self, chunk: &[u8], lines: usize) {
+        // exactly the room the stretch was checked for: a doubling push could jump past the budget
+        self.ameta.reserve_exact(lines);
+        let (intern, ameta, awant, adata, scratch) = (&mut self.intern, &mut self.ameta, &self.awant, &mut self.adata, &mut self.scratch);
+        self.arrays.scan.lines(chunk, |line| {
+            parse_array_line(line, scratch, |_, _| true, true, |v| {
+                let (key, kind) = (intern.intern(v.key), intern.intern(v.kind));
+                ameta.push(ArrayMeta { key, kind, step: v.step, shape: v.shape.clone() });
+                if awant.contains(&key) {
+                    adata.entry(key).or_default().push(ArrayRec {
+                        step: v.step,
+                        t: v.t,
+                        shape: v.shape.clone(),
+                        data: v.bytes.map(f32s).unwrap_or_default(),
+                        labels: v.labels.clone(),
+                        edges: v.edges.clone(),
+                    });
+                }
+            })
+        });
     }
 
     /// Cells of a metrics range, in order, through the carrying scanner.
@@ -650,11 +827,19 @@ impl RunStore {
         if chunk.is_empty() {
             return;
         }
-        let (rows, intern, stats) = (&mut self.rows, &self.intern, &mut self.stats);
+        let (intern, stats, col_of) = (&self.intern, &mut self.stats, &self.rows.col_of);
+        let mut batch = PieceRows::default();
         self.metrics.scan.metrics(chunk, &self.sel, |step, t, cells| {
             stats.note(step, t);
-            rows.put(intern, step, t, cells);
+            batch.steps.push(step);
+            batch.ts.push(t);
+            for (k, v) in cells {
+                let c = intern.get(k).and_then(|id| col_of.get(id as usize).copied().flatten()).map_or(u32::MAX, |c| c as u32);
+                batch.cells.push((c, *v));
+            }
+            batch.ends.push(batch.cells.len());
         });
+        self.rows.apply(&batch);
     }
 
     /// A metrics range. A large one is cut at line boundaries: the first line
@@ -687,13 +872,10 @@ impl RunStore {
         let parsed: Vec<PieceRows> = pieces.iter().map(parse).collect();
         for p in parsed {
             self.skipped += p.skipped;
-            let mut from = 0;
-            for (i, &end) in p.ends.iter().enumerate() {
-                let cells = &p.cells[from..end];
-                from = end;
+            for i in 0..p.steps.len() {
                 self.stats.note(p.steps[i], p.ts[i]);
-                self.rows.put_resolved(p.steps[i], p.ts[i], cells.len(), cells.iter().map(|&(c, v)| ((c != u32::MAX).then_some(c as usize), v)));
             }
+            self.rows.apply(&p);
         }
         self.metrics_serial(tail);
     }
@@ -1209,6 +1391,94 @@ mod tests {
         assert_eq!(infos.iter().map(|k| (k.key.as_str(), k.n_steps, k.shape.clone(), k.kind.as_str())).collect::<Vec<_>>(), vec![("w", 6, vec![3], "tensor"), ("z", 1, vec![1], "tensor")]);
         assert_eq!((c.last_step(), c.n_events(), c.skipped_lines()), (Some(12), 2, 1));
         assert_eq!(c.ingest(Stream::Events, 100, b"x"), Ingest::Refetch { from: evs.len() as u64 });
+    }
+
+    /// Review r14-05: a history in descending (or shuffled) step order is merged by sort, not by
+    /// inserting each row at the front. 400k rows must take well under a second in a release build
+    /// (it was 19 s); the bound here is generous for a debug build. The columns equal the reference.
+    #[test]
+    fn descending_and_shuffled_steps_are_n_log_n() {
+        let n = 400_000u64;
+        let desc: String = (0..n).map(|i| format!("{{\"step\":{},\"t\":{i}.5,\"loss\":{}}}\n", n - i, i % 97)).collect();
+        let mut s = RunStore::new();
+        s.want_keys(["loss"]);
+        let t0 = std::time::Instant::now();
+        feed(&mut s, desc.as_bytes(), |_| 1 << 20);
+        let took = t0.elapsed();
+        assert!(took.as_secs_f64() < 20.0, "400k descending rows took {took:?}");
+        assert_eq!(s.n_rows(), n as usize);
+        assert!(s.steps().windows(2).all(|w| w[0] < w[1]), "steps are sorted");
+        assert_eq!(s.steps()[0], 1);
+        assert_eq!(s.column("loss").unwrap()[0], ((n - 1) % 97) as f32);
+        // a shuffled stream with repeats equals the reference rows, whatever the page size
+        let mut r = Lcg(7);
+        let text: String = (0..50_000).map(|i| format!("{{\"step\":{},\"t\":{i},\"loss\":{i},\"b\":{}}}\n", r.below(20_000), i * 2)).collect();
+        for page in [1usize << 30, 4096, 999] {
+            let mut s = RunStore::new();
+            s.want_keys(["loss", "b"]);
+            feed(&mut s, text.as_bytes(), |_| page);
+            check(&s, text.as_bytes(), &["loss", "b"]);
+        }
+    }
+
+    /// Review r14-04: the budget is checked inside `ingest`, before any column grows, and a run that
+    /// does not fit is cut at the last line that does. All three streams stop.
+    #[test]
+    fn the_budget_holds_inside_ingest_and_truncation_stops_every_stream() {
+        // a wide run: 64 wanted keys, a page of 30k rows would be 30k x (16 + 256) = 8 MB
+        let keys: Vec<String> = (0..64).map(|k| format!("layers/{k}/grad_norm")).collect();
+        let text: String = (0..60_000).map(|i| format!("{{\"step\":{i},\"t\":{i},{}}}\n", keys.iter().map(|k| format!("\"{k}\":1.5")).collect::<Vec<_>>().join(","))).collect();
+        let mut s = RunStore::new();
+        s.want_keys(keys.iter().map(String::as_str));
+        let budget = 4 << 20;
+        s.set_budget(budget);
+        let out = s.ingest(Stream::Metrics, 0, text.as_bytes());
+        assert!(s.truncated(), "60k rows x 64 keys do not fit 4 MiB");
+        assert!(s.mem_bytes() <= budget, "{} over the budget {budget}", s.mem_bytes());
+        assert!(s.n_rows() > 1000, "what fit was kept: {}", s.n_rows());
+        let Ingest::Ok { next } = out else { panic!("{out:?}") };
+        assert!(next < text.len() as u64 && text.as_bytes()[next as usize - 1] == b'\n', "cut after a whole line");
+        // the other streams are stopped too, and nothing is taken
+        let a = array_line("w", 1, &[2], &[1.0, 2.0]);
+        let e = "{\"step\":1,\"t\":1.0,\"text\":\"x\"}\n";
+        assert_eq!(s.ingest(Stream::Arrays, 0, a.as_bytes()), Ingest::Ok { next: 0 });
+        assert_eq!(s.ingest(Stream::Events, 0, e.as_bytes()), Ingest::Ok { next: 0 });
+        assert_eq!((s.array_keys().len(), s.events_total()), (0, 0));
+        assert_eq!(s.ingest(Stream::Metrics, next, &text.as_bytes()[next as usize..]), Ingest::Ok { next }, "metrics stay stopped");
+        let rows = s.n_rows();
+        // a replay with fewer keys starts over, within the budget again
+        s.clear();
+        assert!(!s.truncated() && s.n_rows() == 0);
+        assert!(rows > 0);
+    }
+
+    /// Review r14-04/06: array records count toward the budget before they are kept.
+    #[test]
+    fn array_state_counts_toward_the_budget() {
+        let text: String = (0..60_000u64).map(|i| array_line(&format!("k{}", i % 50), i, &[4], &[1.0; 4])).collect();
+        let mut s = RunStore::new();
+        s.set_budget(1 << 20);
+        s.ingest(Stream::Arrays, 0, text.as_bytes());
+        assert!(s.truncated());
+        assert!(s.mem_bytes() <= 1 << 20, "{}", s.mem_bytes());
+        assert!(!s.array_keys().is_empty());
+        // opened keys' data counts too
+        let mut s = RunStore::new();
+        s.want_array_keys(["k1"]);
+        s.set_budget(256 << 10);
+        let big: String = (0..2_000u64).map(|i| array_line("k1", i, &[1000], &[0.5; 1000])).collect();
+        s.ingest(Stream::Arrays, 0, big.as_bytes());
+        assert!(s.truncated() && s.mem_bytes() <= 256 << 10, "{}", s.mem_bytes());
+    }
+
+    #[test]
+    fn wanted_keys_are_capped() {
+        let mut s = RunStore::new();
+        let keys: Vec<String> = (0..MAX_WANTED_KEYS + 40).map(|i| format!("k{i}")).collect();
+        s.want_keys(keys.iter().map(String::as_str));
+        assert_eq!((s.wanted_keys().len(), s.refused_keys()), (MAX_WANTED_KEYS, 40));
+        assert!(s.wants("k0") && !s.wants(&format!("k{}", MAX_WANTED_KEYS)));
+        assert!(s.column(&format!("k{}", MAX_WANTED_KEYS + 1)).is_none());
     }
 
     #[cfg(feature = "threads")]

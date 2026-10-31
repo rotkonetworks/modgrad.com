@@ -12,7 +12,7 @@ import type { ArrayFile, Index, Run, RunEvent } from '@/logic/types';
 import { catalogText } from '@/logic/data';
 import { dataURL } from '@/lib/base';
 import { lineage } from '@/stores/lineage';
-import { readSeries, readEvents, readArray, readerUsable, readerDrop, readerCensus, readerWanted, setReaderHooks, type Census } from '@/logic/runReader';
+import { readSeries, readEvents, readArray, readerUsable, readerDrop, readerCensus, readerWanted, setReaderHooks, ReaderRefused, type Census } from '@/logic/runReader';
 import { fetchCatalogue } from '@/logic/catalogue';
 
 /** `catalogue`: where the run list came from. 'manifests': built here from api/v1/manifests pages (runs are
@@ -93,6 +93,9 @@ const series = new Map<string, Promise<SeriesData | null>>();
 const skey = (id: string, k: string) => id + '\u0001' + k;
 /** series served by the run worker: live bytes re-read them (reader hooks below), rows are not appended */
 const readerKeys = new Set<string>();
+/** series of a run read from the server's per-series endpoint because the worker failed, and the most that is done */
+const fallbacks = new Map<string, number>();
+export const SERVER_FALLBACK_MAX = 4;
 // Local runs (dropped files) are served from memory; like the server's ?max_points, long series
 // are strided (never averaged).
 const LOCAL_MAX_POINTS = 4000;
@@ -112,13 +115,23 @@ async function fetchSeries(run: Run, key: string): Promise<SeriesData | null> {
   }
   if (!run.metrics[key]) return null;
   if (S.api && readerUsable()) {
-    // committed bytes parsed in the run worker; the server's parsed endpoint is the fallback
+    // committed bytes parsed in the run worker; the server's parsed endpoint is the fallback, for a few
+    // series only (review r14: a store that failed or ran out of budget sent one server read per series,
+    // 1,359 of them from the Anomalies panel). A refusal on purpose is never retried on the server.
     try {
       const r = await readSeries(run.id, key);
       readerKeys.add(skey(run.id, key));
       if (r) noteRows(run, key, r.n, r.rows);
       return r ? { steps: r.steps, values: r.values } : { steps: [], values: [] };
-    } catch { /* worker or routes unavailable: the old path */ }
+    } catch (e) {
+      if (e instanceof ReaderRefused) return { steps: [], values: [] }; // the worker said why (a notice is shown)
+      const n = (fallbacks.get(run.id) ?? 0) + 1;
+      fallbacks.set(run.id, n);
+      if (n > SERVER_FALLBACK_MAX) {
+        if (n === SERVER_FALLBACK_MAX + 1) err(`run ${run.id}: the browser reader is not working (${String((e as Error)?.message || e)}); more than ${SERVER_FALLBACK_MAX} series are not fetched from the server one by one. Reload the page, or add ?reader=server.`);
+        return { steps: [], values: [] };
+      }
+    }
   }
   const j = await getJSON<{ step: number[]; value: (number | null)[] }>(src.metric(run, key));
   return { steps: j.step.slice(), values: Array.from(nums(j.value)) };
@@ -133,6 +146,7 @@ export function metricSeries(run: Run, key: string): Promise<SeriesData | null> 
 function dropRunCaches(r: Run): void {
   for (const k of [...series.keys()]) if (k.startsWith(r.id + '\u0001')) series.delete(k);
   for (const k of [...readerKeys]) if (k.startsWith(r.id + '\u0001')) readerKeys.delete(k);
+  fallbacks.delete(r.id);
   for (const k of [...arrays.keys()]) if (k.startsWith(r.id + '\u0001')) arrays.delete(k);
   void readerDrop(r.id);
   for (const k of [...cache.keys()]) if ((r.path && k.startsWith(r.path + '/')) || k.startsWith(`api/runs/${enc(r.id)}/`)) cache.delete(k);

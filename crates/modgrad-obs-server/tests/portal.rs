@@ -923,3 +923,40 @@ async fn the_manifest_listing_shows_what_the_index_shows() {
     let (_, _, alone) = call(&t, "GET", &format!("/api/v1/runs/{}/manifest", m["run"].as_str().unwrap()), Req::default(), Value::Null).await;
     assert_eq!(m, &alone);
 }
+
+/// Review r14-07: ending a session (logout, or revoking it from another) moves the epoch of the
+/// account's projects, so a raw URL minted in that session dies with it.
+#[tokio::test]
+async fn ending_a_session_kills_the_raw_urls_it_minted() {
+    let t = app("endses");
+    let (cookie, _) = signed_in(&t, "me@x.org").await;
+    call(&t, "POST", "/api/v1/me/projects", as_cookie(Some(&cookie)), json!({ "name": "end-lab" })).await;
+    let (_, _, tk) = call(&t, "POST", "/api/v1/me/tokens", as_cookie(Some(&cookie)), json!({ "project": "end-lab", "label": "ci" })).await;
+    let token = tk["token"].as_str().unwrap().to_string();
+    call(&t, "POST", "/api/v1/runs/r1/log", Req { token: Some(&token), ..Default::default() }, json!({ "step": 0, "loss": 0.5 })).await;
+    let mint = |c: String| {
+        let t = &t;
+        async move {
+            let (code, _, u) = call(t, "GET", "/api/v1/runs/end-lab/r1/raw/metrics/url", as_cookie(Some(&c)), Value::Null).await;
+            assert_eq!(code, StatusCode::OK, "{u}");
+            u["url"].as_str().unwrap().strip_prefix("http://obs.test").unwrap().to_string()
+        }
+    };
+
+    // the stolen session mints a URL; the owner, from another session, ends it
+    let (second, _) = signed_in(&t, "me@x.org").await;
+    let url = mint(cookie.clone()).await;
+    assert_eq!(raw(&t, url.clone(), Req::default()).await.0, StatusCode::OK, "alive while the session is");
+    let (_, _, me) = call(&t, "GET", "/api/v1/me", as_cookie(Some(&second)), Value::Null).await;
+    for s in me["sessions"].as_array().unwrap().iter().filter(|s| s["current"] == false) {
+        let sid = s["id"].as_str().unwrap();
+        assert_eq!(call(&t, "DELETE", &format!("/api/v1/me/sessions/{sid}"), as_cookie(Some(&second)), Value::Null).await.0, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(raw(&t, url, Req::default()).await.0, StatusCode::FORBIDDEN, "ending the session killed its URL");
+
+    // logout does the same
+    let url = mint(second.clone()).await;
+    assert_eq!(raw(&t, url.clone(), Req::default()).await.0, StatusCode::OK);
+    assert_eq!(call(&t, "POST", "/api/v1/auth/logout", as_cookie(Some(&second)), Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(raw(&t, url, Req::default()).await.0, StatusCode::FORBIDDEN, "logout killed its URL");
+}

@@ -447,10 +447,23 @@ impl Auth {
         self.persist(&mut db).map_err(store)
     }
 
-    /// Sign out the session behind a cookie.
+    /// Signed raw URLs a session minted for the account's projects outlive it by up to their
+    /// TTL unless the projects' epoch moves (review r14: a stolen session's URLs lived an hour
+    /// after the owner ended it). Ending a session is when the owner says "that was not me".
+    fn bump_account_epochs(db: &crate::auth::Db, account: &str) {
+        for (name, o) in &db.owned {
+            if o.owner == account {
+                crate::files::bump_epoch(name);
+            }
+        }
+    }
+
+    /// Sign out the session behind a cookie. The account's projects' epoch moves (every signed
+    /// URL for them dies, review r14-07).
     pub fn end_session(&self, cookie: &str) -> Result<(), AccountError> {
         let mut db = self.db.write().unwrap();
-        if db.sessions.remove(&hash(cookie)).is_some() {
+        if let Some(s) = db.sessions.remove(&hash(cookie)) {
+            Self::bump_account_epochs(&db, &s.account);
             self.persist(&mut db).map_err(store)?;
         }
         Ok(())
@@ -461,6 +474,7 @@ impl Auth {
         let mut db = self.db.write().unwrap();
         let h = db.sessions.iter().find(|(h, s)| s.account == account && handle("ses", h) == id).map(|(h, _)| h.clone()).ok_or(AccountError::NotFound("session"))?;
         db.sessions.remove(&h);
+        Self::bump_account_epochs(&db, account);
         self.persist(&mut db).map_err(store)?;
         Ok(())
     }

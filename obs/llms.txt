@@ -93,7 +93,10 @@ is started by `modgrad run --name X` logs into run X (one run, not two).
 the current directory or a parent. Precedence: flag > environment variable >
 `.modgrad.json` > default. The token in it is only sent to the server it
 names. `MODGRAD_URL` picks a server and `MODGRAD_DATA` a local obs
-directory, whatever the file says.
+directory, whatever the file says. A server's URL is its base: a hosted one is
+`https://app.modgrad.com` (its own origin; it was `https://modgrad.com/app`
+under a path, which redirects there), a local one `http://127.0.0.1:8790`.
+Use the URL exactly as the server prints it in links; never add or drop a path.
 
 Data lives in an obs directory (default `./obs`): `obs/runs/<run>/` holds
 `config.json`, `metrics.jsonl`, `arrays.jsonl` (histograms, tensors),

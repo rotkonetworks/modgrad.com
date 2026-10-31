@@ -2,7 +2,7 @@
 //! modgrad-server [--root <obs dir>] [--listen 127.0.0.1:8790] [--static <dir> | --no-static]
 //!            [--dev] [--no-anon] [--anon-expiry-days 30] [--mcp]
 //!            [--h3 <udp addr> (--tls-cert <pem> --tls-key <pem> | --h3-self-signed) [--h3-advertise <port>]]
-//!            [--ssh <tcp addr> [--ssh-idle <secs>] [--ssh-max-conns 256] [--ssh-max-per-key 8]]
+//!            [--ssh <tcp addr> [--ssh-idle <secs>] [--ssh-max-conns 256] [--ssh-max-per-key 8] [--ssh-host <host[:port]>]]
 //!            [--public-url <https://obs.example.org>] [--mail log | cmd:<path> | jmap] [--mail-from <addr>]
 //! modgrad-server token add <project> [--root <obs dir>] [--json]
 //! ```
@@ -43,7 +43,15 @@
 //! = its host). Without it a request's own Host is the origin (dev). A
 //! path in it (`https://modgrad.com/app`) is where a reverse proxy mounts
 //! the server, stripping the path before it gets here: links keep the
-//! path and the session cookie is scoped to it.
+//! path and the session cookie is scoped to it. With no path
+//! (`https://app.modgrad.com`) the server owns its origin: links have no
+//! prefix and the cookie is `Path=/`. The origin and the prefix come from
+//! this flag alone once it is given; the request's headers are not read.
+//!
+//! `--ssh-host <host[:port]>` is the name (and public port, default 22) the
+//! sign-in page prints in `ssh <host> login`, for a door that lives under a
+//! name other than the web origin's (a DNS-only `ssh.modgrad.com`); default:
+//! the host of `--public-url` and the listen port.
 //!
 //! Sign-in (`/api/v1/auth/*`, `/api/v1/me/*`, see `portal.rs`): `--mail`
 //! picks how email sign-in links go out: `log` (default; nothing is sent,
@@ -77,13 +85,15 @@ const USAGE: &str = "usage:
 --trust-proxy: peers (besides loopback) whose X-Real-IP / X-Forwarded-For give the client
   address for per-client limits, e.g. the container network a reverse proxy runs on.
 --public-url is the sign-in origin (cookies, zafu, passkeys); default: the request's Host.
+  A path in it is a reverse-proxy mount (https://host/app); none means the server owns the origin.
+--ssh-host: the host[:port] the sign-in page prints for `ssh … login` (port default 22).
 --mail: how email sign-in links go out. log (default): not sent, logged at info level.
   cmd:<path>: the message on the stdin of `<path> -t -i` (sendmail, msmtp), From --mail-from.
   jmap (built with --features jmap): env MODGRAD_JMAP_URL, MODGRAD_JMAP_USER, MODGRAD_JMAP_PASS.";
 /// flags that take a value, and flags that do not
 const VALUED: &[&str] = &[
     "--root", "--listen", "--static", "--anon-expiry-days", "--quota-account-mb", "--quota-anon-mb", "--quota-runs-per-project", "--anon-retention-days", "--trust-proxy", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
-    "--ssh", "--ssh-idle", "--ssh-max-conns", "--ssh-max-per-key", "--public-url", "--mail", "--mail-from",
+    "--ssh", "--ssh-idle", "--ssh-max-conns", "--ssh-max-per-key", "--ssh-host", "--public-url", "--mail", "--mail-from",
 ];
 const SWITCHES: &[&str] = &["--no-static", "--dev", "--no-anon", "--mcp", "--h3-self-signed", "--json", "--retention-dry-run", "--quota-any-account"];
 
@@ -351,7 +361,45 @@ async fn ssh_listener(args: &[String], root: &std::path::Path, state: &http::App
         eprintln!("modgrad-server: warning: ssh is reachable from other hosts but its links point at {public}; pass --public-url <https://your.host>");
     }
     let port = lis.local_addr().map(|a| a.port()).unwrap_or(22);
-    let host = public.split_once("://").map_or(public.as_str(), |(_, r)| r).split(['/', ':']).next().unwrap_or("localhost").to_string();
+    let (host, port) = match flag("--ssh-host") {
+        Some(h) => ssh_host_port(&h).unwrap_or_else(|e| die(format!("--ssh-host {h:?}: {e}"))),
+        None => (public.split_once("://").map_or(public.as_str(), |(_, r)| r).split(['/', ':']).next().unwrap_or("localhost").to_string(), port),
+    };
     tokio::spawn(serve(lis, key, state.clone(), public, cfg));
-    Some(if port == 22 { format!("ssh {host} login") } else { format!("ssh -p {port} {host} login") })
+    Some(ssh_login_command(&host, port))
+}
+
+/// `ssh [-p <port>] <host> login`
+#[cfg(feature = "ssh")]
+fn ssh_login_command(host: &str, port: u16) -> String {
+    if port == 22 { format!("ssh {host} login") } else { format!("ssh -p {port} {host} login") }
+}
+
+/// `--ssh-host host[:port]` (port default 22, the public door's).
+#[cfg(feature = "ssh")]
+fn ssh_host_port(v: &str) -> Result<(String, u16), String> {
+    let (host, port) = match v.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok().filter(|p| *p > 0).ok_or("the port is 1-65535")?),
+        None => (v, 22),
+    };
+    if host.is_empty() || host.starts_with('-') || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
+        return Err("want a plain host name".into());
+    }
+    Ok((host.to_string(), port))
+}
+
+#[cfg(all(test, feature = "ssh"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_host_flag() {
+        assert_eq!(ssh_host_port("ssh.modgrad.com"), Ok(("ssh.modgrad.com".into(), 22)));
+        assert_eq!(ssh_host_port("ssh.modgrad.com:2222"), Ok(("ssh.modgrad.com".into(), 2222)));
+        for bad in ["", ":22", "a b", "h:0", "h:x", "h:99999", "-p evil;x", "-oProxyCommand=x"] {
+            assert!(ssh_host_port(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(ssh_login_command("ssh.modgrad.com", 22), "ssh ssh.modgrad.com login");
+        assert_eq!(ssh_login_command("modgrad.com", 2222), "ssh -p 2222 modgrad.com login");
+    }
 }

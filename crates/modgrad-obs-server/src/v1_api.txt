@@ -190,8 +190,15 @@ Accounts (sign in on the web)
   The session is the HttpOnly cookie mg_session (30 days, sliding). Cookie
   requests that change state need a same-origin browser (Sec-Fetch-Site /
   Origin); bearer requests are unaffected. Errors here are {"error", "code"}.
-  Under a path (--public-url https://host/app) every link keeps the path,
-  the cookie gets Path=/app, and the Origin checked is still https://host.
+  Origin and prefix come from --public-url when it is given (else from the
+  request's Host / X-Forwarded-*). On its own origin (--public-url
+  https://app.modgrad.com) links have no prefix, the cookie is Path=/, and
+  the passkey rpId is app.modgrad.com. Under a path (--public-url
+  https://host/app) every link keeps the path, the cookie gets Path=/app,
+  and the Origin checked is still https://host. The cookie is host-only (no
+  Domain), HttpOnly, SameSite=Lax, and Secure under an https URL. Passkeys
+  and zafu keys are bound to the host: a server moved to another host starts
+  with none.
 
   GET  /api/v1/auth/methods        {email, zafu, passkey, ssh: {command} | null, account | null}
   POST /api/v1/auth/email          {"email"} -> 202 always; mails <site>/login#email=<token> (15 min)

@@ -70,7 +70,8 @@ $ modgrad tail exp1
   level, a server (`init(url=...)`, `MODGRAD_URL`, the file's `server`) means online and a
   data directory (`init(data=...)`, `MODGRAD_DATA`, a file without `server`) means local
   mode. With nothing set the client uses `modgrad.DEFAULT_URL` (`http://127.0.0.1:8790`,
-  the same default as the `modgrad` CLI). The token and project in `.modgrad.json` are used
+  the same default as the `modgrad` CLI; a hosted server is chosen with `MODGRAD_URL`, e.g.
+  `https://app.modgrad.com`, which replaces `https://modgrad.com/app`). The token and project in `.modgrad.json` are used
   the same way, and the token only goes to the server the file names. Run a local server
   with `modgrad-server --dev`.
 - **No token and no project.** On first use the client creates an anonymous project

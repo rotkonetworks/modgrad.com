@@ -21,8 +21,8 @@ from ._spool import Spool, SpoolBusy, default_root, dir_for
 from ._types import convert, warn_once
 
 # The server used when neither `url`, MODGRAD_URL nor a project file (.modgrad.json from
-# `modgrad init`) names one. It matches the `modgrad` CLI default; change it here once a hosted
-# modgrad server exists.
+# `modgrad init`) names one. It matches the `modgrad` CLI default: the client is not tied to a
+# host. A hosted server is picked with MODGRAD_URL (https://app.modgrad.com).
 DEFAULT_URL = "http://127.0.0.1:8790"
 
 

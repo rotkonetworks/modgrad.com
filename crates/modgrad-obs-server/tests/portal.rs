@@ -661,6 +661,102 @@ async fn mounted_under_a_path_prefix() {
     assert!(h.get("set-cookie").unwrap().to_str().unwrap().contains("; Path=/app;"));
 }
 
+/// One origin mode end to end: `public` is `--public-url`, `host` the Host the proxy forwards,
+/// `origin` what a browser sends as Origin, `base` the prefix-bearing base every link starts with,
+/// `path` the cookie's Path, `rp` the WebAuthn rpId. The request's own headers (a spoofed
+/// X-Forwarded-Host / -Prefix) must change none of it.
+async fn origin_mode(tag: &str, public: &str, host: &str, origin: &str, base: &str, path: &str, rp: &str) {
+    let t = app_full(tag, PortalConfig::default(), Some(public));
+    let secure = public.starts_with("https://");
+    fn mk<'a>(cookie: Option<&'a str>, origin: &'a str, host: &'a str) -> Req<'a> {
+        Req { cookie, origin: Some(origin), host: Some(host), ..Default::default() }
+    }
+    // sign-in mail: the link is the configured base, not the request's
+    let before = t.mail.0.lock().unwrap().len();
+    let (c, _, v) = call(&t, "POST", "/api/v1/auth/email", mk(None, origin, host), json!({ "email": "me@x.org" })).await;
+    assert_eq!(c, StatusCode::ACCEPTED, "{v}");
+    let m = nth_mail(&t, before).await;
+    assert!(m.body.contains(&format!("{base}/login#email=")), "{}", m.body);
+    let (c, h, v) = call(&t, "POST", "/api/v1/auth/email/consume", mk(None, origin, host), json!({ "token": link_token(&m, "email") })).await;
+    assert_eq!(c, StatusCode::OK, "{v}");
+    // the session cookie: host-only (no Domain), HttpOnly, SameSite=Lax, Path = the mount, Secure under https
+    let sc = h.get("set-cookie").unwrap().to_str().unwrap().to_string();
+    let attrs: Vec<&str> = sc.split(';').map(str::trim).collect();
+    assert!(attrs[0].starts_with("mg_session="), "{sc}");
+    assert!(attrs.contains(&"HttpOnly") && attrs.contains(&"SameSite=Lax") && attrs.contains(&format!("Path={path}").as_str()), "{sc}");
+    assert_eq!(attrs.contains(&"Secure"), secure, "{sc}");
+    assert!(!sc.to_ascii_lowercase().contains("domain"), "host-only: {sc}");
+    let cookie = set_cookie(&h).unwrap();
+    // logout clears it with the same attributes
+    let (_, h, _) = call(&t, "POST", "/api/v1/auth/logout", mk(Some(&cookie), origin, host), Value::Null).await;
+    let sc = h.get("set-cookie").unwrap().to_str().unwrap();
+    assert!(sc.contains("Max-Age=0") && sc.contains(&format!("Path={path};")) && sc.contains("SameSite=Lax") && !sc.to_ascii_lowercase().contains("domain"), "{sc}");
+    let (c, _, v) = call(&t, "POST", "/api/v1/auth/email", mk(None, origin, host), json!({ "email": "me@x.org" })).await;
+    assert_eq!(c, StatusCode::ACCEPTED, "{v}");
+    let m = nth_mail(&t, before + 1).await;
+    let (_, h, _) = call(&t, "POST", "/api/v1/auth/email/consume", mk(None, origin, host), json!({ "token": link_token(&m, "email") })).await;
+    let cookie = set_cookie(&h).unwrap();
+    // CSRF: only the origin itself (never a path, never the other mode's origin)
+    let (c, _, v) = call(&t, "POST", "/api/v1/me/projects", mk(Some(&cookie), origin, host), json!({ "name": "lab-two" })).await;
+    assert_eq!(c, StatusCode::CREATED, "{v}");
+    for bad in [format!("{origin}/x"), "https://evil.test".to_string(), "http://app.modgrad.com".to_string(), "https://modgrad.com.evil.test".to_string()] {
+        let (c, _, e) = call(&t, "POST", "/api/v1/me/projects", Req { origin: Some(&bad), ..mk(Some(&cookie), origin, host) }, json!({ "name": "lab-three" })).await;
+        assert_eq!((c, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("csrf")), "{bad}: {e}");
+    }
+    // tokens, run links and anonymous board links
+    let (_, _, tk) = call(&t, "POST", "/api/v1/me/tokens", mk(Some(&cookie), origin, host), json!({ "project": "lab-two" })).await;
+    assert!(tk["use"].as_str().unwrap().contains(&format!("--server {base} -- ")), "{tk}");
+    let token = tk["token"].as_str().unwrap().to_string();
+    let (_, _, v) = call(&t, "POST", "/api/v1/runs/r1/log", Req { token: Some(&token), ..Default::default() }, json!({ "step": 1, "loss": 0.5 })).await;
+    assert_eq!(v["dashboard"].as_str(), Some(format!("{base}/#run=lab-two%2Fr1").as_str()), "{v}");
+    let (_, _, p) = call(&t, "POST", "/api/v1/projects", Req { no_origin: true, host: Some(host), ..Default::default() }, Value::Null).await;
+    assert!(p["board"].as_str().unwrap().starts_with(&format!("{base}/#project=anon-")), "{p}");
+    // passkeys and zafu: bound to the host of the configured origin
+    let (_, _, o) = call(&t, "POST", "/api/v1/auth/passkey/login/options", mk(None, origin, host), Value::Null).await;
+    assert_eq!(o["rpId"].as_str(), Some(rp), "{o}");
+    let (_, _, o) = call(&t, "POST", "/api/v1/auth/passkey/register/options", mk(Some(&cookie), origin, host), Value::Null).await;
+    assert_eq!(o["rp"]["id"].as_str(), Some(rp), "{o}");
+    let (_, _, z) = call(&t, "POST", "/api/v1/auth/zafu/challenge", mk(None, origin, host), Value::Null).await;
+    assert_eq!(z["statement"].as_str(), Some(format!("Sign in to modgrad at {origin}").as_str()), "{z}");
+    let text = String::from_utf8(hex_decode(z["challenge_hex"].as_str().unwrap())).unwrap();
+    assert!(text.lines().nth(1) == Some(origin), "the signed text names the origin: {text:?}");
+    // the raw and manifest routes: signed URLs carry the base and verify on the same server
+    let manifest = "/api/v1/runs/lab-two/r1/manifest";
+    let (c, _, mf) = call(&t, "GET", manifest, mk(Some(&cookie), origin, host), Value::Null).await;
+    assert_eq!(c, StatusCode::OK, "{mf}");
+    let (c, _, u) = call(&t, "GET", "/api/v1/runs/lab-two/r1/raw/metrics/url", mk(Some(&cookie), origin, host), Value::Null).await;
+    assert_eq!(c, StatusCode::OK, "{u}");
+    let url = u["url"].as_str().unwrap();
+    let route = url.strip_prefix(base).unwrap_or_else(|| panic!("{url} should start with {base}")).to_string();
+    assert!(route.starts_with("/api/v1/runs/lab-two/r1/raw/metrics?exp="), "{route}");
+    let (c, _, bytes) = raw(&t, route.clone(), Req::default()).await;
+    assert_eq!(c, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&bytes).contains("\"loss\""), "the signed URL serves the stream");
+    assert_eq!(raw(&t, "/api/v1/runs/lab-two/r1/raw/metrics".into(), Req::default()).await.0, StatusCode::UNAUTHORIZED, "no credential: still signed out");
+    assert_eq!(raw(&t, route.replace("/raw/metrics", "/raw/events"), Req::default()).await.0, StatusCode::FORBIDDEN);
+    // a proxy's forwarded headers (or a client's) do not move the origin once it is configured
+    let r = Request::builder().method("POST").uri("/api/v1/projects").header("host", "evil.test").header("x-forwarded-host", "evil.test").header("x-forwarded-proto", "http").header("x-forwarded-prefix", "/evil").body(Body::empty()).unwrap();
+    let v: Value = serde_json::from_slice(&to_bytes(t.app.clone().oneshot(r).await.unwrap().into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert!(v["board"].as_str().unwrap().starts_with(&format!("{base}/#project=")), "{v}");
+}
+
+fn hex_decode(h: &str) -> Vec<u8> {
+    (0..h.len() / 2).map(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap()).collect()
+}
+
+/// The mount under modgrad.com (`/app`, stripped by nginx) and the app's own origin (no prefix).
+#[tokio::test]
+async fn origin_mode_under_a_prefix() {
+    origin_mode("om-prefix", "https://modgrad.com/app", "modgrad.com", "https://modgrad.com", "https://modgrad.com/app", "/app", "modgrad.com").await;
+}
+
+#[tokio::test]
+async fn origin_mode_on_its_own_origin() {
+    origin_mode("om-own", "https://app.modgrad.com", "app.modgrad.com", "https://app.modgrad.com", "https://app.modgrad.com", "/", "app.modgrad.com").await;
+    // a trailing slash on the flag is the same origin
+    origin_mode("om-own-slash", "https://app.modgrad.com/", "app.modgrad.com", "https://app.modgrad.com", "https://app.modgrad.com", "/", "app.modgrad.com").await;
+}
+
 /// Without --public-url, a proxy's X-Forwarded-Prefix keeps the path in links.
 #[tokio::test]
 async fn forwarded_prefix_without_a_public_url() {

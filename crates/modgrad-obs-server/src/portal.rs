@@ -50,7 +50,7 @@ pub struct Portal {
     windows: Arc<Mutex<(HashMap<(&'static str, String), (f64, VecDeque<f64>)>, f64)>>,
     /// Open live streams per client.
     streams: Arc<Mutex<HashMap<String, usize>>>,
-    /// E.g. `ssh -p 2222 modgrad.com login`; None = no SSH door.
+    /// E.g. `ssh -p 2222 modgrad.com login` or `ssh ssh.modgrad.com login`; None = no SSH door.
     pub ssh_login: Option<String>,
 }
 
@@ -293,7 +293,7 @@ fn secure(st: &AppState, h: &HeaderMap) -> bool {
     }
 }
 
-/// The path of a URL (`/app` of `https://modgrad.com/app/`), `/` for none.
+/// The path of a URL (`/app` of `https://modgrad.com/app/`), `/` for none (`https://app.modgrad.com`).
 fn path_of(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let path = rest.find('/').map_or("", |i| rest[i..].trim_end_matches('/'));
@@ -302,7 +302,8 @@ fn path_of(url: &str) -> String {
 
 /// The cookie is scoped to `--public-url`'s path, so a server mounted under
 /// a prefix (`https://modgrad.com/app`) does not hand its session to the
-/// rest of the site.
+/// rest of the site. It never carries `Domain`: host-only, so a sibling
+/// subdomain (`modgrad.com` next to `app.modgrad.com`) neither gets nor sets it.
 fn set_cookie(st: &AppState, h: &HeaderMap, value: &str, max_age: u64) -> HeaderValue {
     let path = st.public_url.as_deref().map_or_else(|| "/".to_string(), path_of);
     let s = format!("{COOKIE}={value}; HttpOnly; SameSite=Lax; Path={path}; Max-Age={max_age}{}", if secure(st, h) { "; Secure" } else { "" });

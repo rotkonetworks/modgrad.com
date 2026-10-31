@@ -241,11 +241,14 @@ pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h:
         Some(c) => st.auth.check(run, c).map_err(ApiError::Auth)?,
     }
     let dir = st.read.snapshot().runs.get(run).map(|c| c.dir.clone()).ok_or(ApiError::NotFound)?;
+    let project = crate::account::project_of(run).to_string();
+    st.auth.quota.check(&st.auth, &project, body.len() as u64, false, 0).map_err(ApiError::Auth)?;
     let (run, n) = (run.to_string(), body.len());
     let p2 = path.clone();
     let d2 = dir.clone();
     let b2 = body.clone();
     tokio::task::spawn_blocking(move || store(&d2, &p2, &b2)).await.map_err(|e| ApiError::Bad(e.to_string()))??;
+    st.auth.quota.note(&project, n as u64);
     // W&B media become data as well as files
     if let Some(rec) = media_record(&path, &body) {
         st.ingest.clone().oneshot(IngestRequest::Rows { run: run.clone(), records: vec![rec] }).await.map_err(|e| ApiError::Ingest(crate::IngestError::classify(e)))?;

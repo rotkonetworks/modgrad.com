@@ -29,6 +29,7 @@ pub mod mcp_http;
 pub mod meta;
 pub mod onboard;
 pub mod portal;
+pub mod quota;
 pub mod read;
 #[cfg(feature = "ssh")]
 pub mod ssh;

@@ -81,6 +81,9 @@ pub enum AuthError {
     Unconfirmed,
     #[error("auth store: {0}")]
     Store(String),
+    /// A write past a storage limit ([`crate::quota`]; HTTP 413).
+    #[error("{0}")]
+    Quota(String),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -353,6 +356,8 @@ pub struct Auth {
     pub(crate) db: Arc<RwLock<Db>>,
     /// Where the store persists ([`crate::meta`]); None = memory only (tests).
     meta: Option<Arc<crate::meta::Meta>>,
+    /// Storage limits on the write path (off unless [`Auth::with_quota`]).
+    pub quota: Arc<crate::quota::Quota>,
     pub cfg: AuthConfig,
     pub portal: PortalConfig,
 }
@@ -500,7 +505,7 @@ fn migrate_v1(db: &mut Db, now: f64) -> io::Result<()> {
 impl Auth {
     /// In-memory store (tests).
     pub fn memory(cfg: AuthConfig) -> Auth {
-        Auth { db: Arc::default(), meta: None, cfg, portal: PortalConfig::default() }
+        Auth { db: Arc::default(), meta: None, quota: Arc::default(), cfg, portal: PortalConfig::default() }
     }
 
     /// Open the store at `<root>/.obs-meta.sqlite` ([`crate::meta`]). An
@@ -529,7 +534,7 @@ impl Auth {
                 Err(e) => return Err(e),
             },
         };
-        let a = Auth { db: Arc::new(RwLock::new(db)), meta: Some(Arc::new(meta)), cfg, portal: PortalConfig::default() };
+        let a = Auth { db: Arc::new(RwLock::new(db)), meta: Some(Arc::new(meta)), quota: Arc::default(), cfg, portal: PortalConfig::default() };
         if version < SCHEMA_VERSION || imported {
             let mut db = a.db.write().unwrap();
             a.persist(&mut db)?;
@@ -538,6 +543,12 @@ impl Auth {
             std::fs::rename(&json_path, json_path.with_extension("json.migrated"))?;
         }
         Ok(a)
+    }
+
+    /// Enforce storage limits on runs under `<root>/runs` ([`crate::quota`]).
+    pub fn with_quota(mut self, root: &Path, cfg: crate::quota::QuotaConfig) -> Auth {
+        self.quota = Arc::new(crate::quota::Quota::new(root, cfg));
+        self
     }
 
     /// The metadata store, when this `Auth` persists (backups, tests).
@@ -814,6 +825,11 @@ pub struct Authed {
     pub inner: IngestService,
 }
 
+/// Bytes committed so far to a run's metrics/arrays/events files.
+fn committed(read: &ReadState, run: &str) -> u64 {
+    read.snapshot().runs.get(run).map_or(0, |c| c.committed.iter().sum())
+}
+
 fn set_run(req: &mut IngestRequest, id: String) {
     match req {
         IngestRequest::CreateRun { name, .. } => *name = id,
@@ -861,6 +877,14 @@ impl Service<AuthedRequest> for Authed {
             };
             let exists = read.snapshot().runs.contains_key(&id);
             let anonymous = cred == Cred::None;
+            // storage limits: anything that adds a run or data; never Finish,
+            // Summary, Config or Meta (a full client can still end its run)
+            let grows = matches!(req, IngestRequest::CreateRun { .. } | IngestRequest::Log { .. } | IngestRequest::LogArray { .. } | IngestRequest::Event { .. } | IngestRequest::Rows { .. });
+            if grows && !auth.quota.cfg.is_off() {
+                let p = crate::account::project_of(&id);
+                let runs = if exists { 0 } else { read.snapshot().runs.keys().filter(|r| crate::account::project_of(r) == p).count() };
+                auth.quota.check(&auth, p, 0, !exists, runs)?;
+            }
             let mut token = None;
             match req {
                 IngestRequest::CreateRun { name, project: body_project, config, meta } => {
@@ -880,7 +904,10 @@ impl Service<AuthedRequest> for Authed {
                     if !auth.known(&id) {
                         token = auth.register_run(&id, anonymous)?;
                     }
+                    let before = committed(&read, &id);
                     let resp = inner.oneshot(other).await?;
+                    // count what this write committed against the quota until the next walk
+                    auth.quota.note(crate::account::project_of(&id), committed(&read, &id).saturating_sub(before));
                     Ok(AuthedResponse { run: id, created: !exists, token, resp })
                 }
             }

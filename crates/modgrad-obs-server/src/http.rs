@@ -127,6 +127,7 @@ impl IntoResponse for ApiError {
             ApiError::Auth(e @ (AuthError::Unauthorized | AuthError::Expired)) => (StatusCode::UNAUTHORIZED, e.to_string(), EX_TOKEN),
             ApiError::Auth(e @ AuthError::Forbidden(_)) => (StatusCode::FORBIDDEN, e.to_string(), EX_LOG),
             ApiError::Auth(e @ AuthError::Conflict(_)) => (StatusCode::CONFLICT, e.to_string(), EX_CREATE),
+            ApiError::Auth(e @ AuthError::Quota(_)) => (StatusCode::PAYLOAD_TOO_LARGE, e.to_string(), EX_START),
             ApiError::Auth(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), EX_LOG),
             ApiError::Read(e @ (ReadError::UnknownRun(_) | ReadError::UnknownKey { .. })) => (StatusCode::NOT_FOUND, e.to_string(), EX_READ),
             ApiError::Read(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), EX_READ),
@@ -140,6 +141,9 @@ impl IntoResponse for ApiError {
         let mut body = json!({ "error": msg, "example": example, "help": help, "message": format!("{msg}\nExample: {example}\nHelp: {help}") });
         if let ApiError::Private { signed_out, .. } = &self {
             body["code"] = json!(if *signed_out { "signed_out" } else { "forbidden" });
+        }
+        if let ApiError::Auth(AuthError::Quota(_)) = &self {
+            body["code"] = json!("quota_exceeded");
         }
         let mut r = (code, axum::Json(body)).into_response();
         if code == StatusCode::UNAUTHORIZED {

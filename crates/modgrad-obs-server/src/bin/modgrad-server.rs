@@ -60,19 +60,23 @@ use std::path::PathBuf;
 const USAGE: &str = "usage:
   modgrad-server [--root <obs dir>] [--listen 127.0.0.1:8790] [--static <dir> | --no-static]
              [--dev] [--no-anon] [--anon-expiry-days 30] [--mcp]
+             [--quota-account-mb <n>] [--quota-anon-mb <n>] [--quota-runs-per-project <n>]
              [--h3 <udp addr> (--tls-cert <pem> --tls-key <pem> | --h3-self-signed) [--h3-advertise <port>]]
              [--ssh <tcp addr> [--ssh-idle <secs>] [--ssh-max-conns 256] [--ssh-max-per-key 8]]
              [--public-url <https://obs.example.org>]
              [--mail log | cmd:<path> | jmap] [--mail-from <addr>]
   modgrad-server token add <project> [--root <obs dir>] [--json]
 --dev accepts writes without a token (local use only). Logging: RUST_LOG=info.
+--quota-*: storage limits (default: none). An owned project counts against its owner's
+  --quota-account-mb across all their projects; an unclaimed anonymous project against
+  --quota-anon-mb; operator projects (token add) are not metered.
 --public-url is the sign-in origin (cookies, zafu, passkeys); default: the request's Host.
 --mail: how email sign-in links go out. log (default): not sent, logged at info level.
   cmd:<path>: the message on the stdin of `<path> -t -i` (sendmail, msmtp), From --mail-from.
   jmap (built with --features jmap): env MODGRAD_JMAP_URL, MODGRAD_JMAP_USER, MODGRAD_JMAP_PASS.";
 /// flags that take a value, and flags that do not
 const VALUED: &[&str] = &[
-    "--root", "--listen", "--static", "--anon-expiry-days", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
+    "--root", "--listen", "--static", "--anon-expiry-days", "--quota-account-mb", "--quota-anon-mb", "--quota-runs-per-project", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
     "--ssh", "--ssh-idle", "--ssh-max-conns", "--ssh-max-per-key", "--public-url", "--mail", "--mail-from",
 ];
 const SWITCHES: &[&str] = &["--no-static", "--dev", "--no-anon", "--mcp", "--h3-self-signed", "--json"];
@@ -160,6 +164,13 @@ async fn main() {
         eprintln!("modgrad-server: token store under {}: {e}", root.display());
         std::process::exit(1)
     });
+    let mb = |k: &str| flag(k).map(|v| v.parse::<u64>().unwrap_or_else(|_| { eprintln!("modgrad-server: {k} takes a whole number of MiB"); std::process::exit(2) }) << 20);
+    let quota = modgrad_obs_server::quota::QuotaConfig {
+        account_bytes: mb("--quota-account-mb"),
+        anon_bytes: mb("--quota-anon-mb"),
+        runs_per_project: flag("--quota-runs-per-project").and_then(|v| v.parse().ok()),
+    };
+    let auth = auth.with_quota(&root, quota);
     let lis = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| {
         eprintln!("modgrad-server: bind {listen}: {e}");
         std::process::exit(1)

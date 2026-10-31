@@ -50,18 +50,29 @@ fn newest(d: &Path) -> f64 {
     t
 }
 
+/// The newest write anywhere in a project (runs, boards, sweeps).
+fn last_write(root: &Path, project: &str) -> f64 {
+    ["runs", "boards", ".wandb-sweeps"].iter().map(|d| newest(&root.join(d).join(project))).fold(0.0, f64::max)
+}
+
 /// Unclaimed anonymous projects under `<root>/runs` idle for more than
 /// `days` at `now`: (project, idle days).
 pub fn expired(auth: &Auth, root: &Path, now: f64, days: f64) -> Vec<(String, f64)> {
-    let Ok(rd) = std::fs::read_dir(root.join("runs")) else { return vec![] };
+    // a project is anything under runs/, boards/ or sweeps (one holding only boards: review r7)
+    let mut names = std::collections::BTreeSet::new();
+    for d in ["runs", "boards", ".wandb-sweeps"] {
+        for e in std::fs::read_dir(root.join(d)).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                names.insert(e.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
     let mut out = Vec::new();
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if !name.starts_with(ANON_PREFIX) || auth.owned(&name).is_some() || !e.file_type().is_ok_and(|t| t.is_dir()) {
+    for name in names {
+        if !name.starts_with(ANON_PREFIX) || auth.owned(&name).is_some() {
             continue;
         }
-        let last = newest(&e.path()).max(newest(&root.join(".wandb-sweeps").join(&name)));
-        let idle = (now - last) / 86400.0;
+        let idle = (now - last_write(root, &name)) / 86400.0;
         if idle > days {
             out.push((name, idle));
         }
@@ -80,7 +91,9 @@ pub async fn sweep(st: &AppState, root: &Path, cfg: RetentionConfig) -> usize {
             continue;
         }
         // tokens first: nothing can write to it while its data goes
-        if let Err(e) = st.auth.forget_project(p) {
+        // written to since it was listed: not idle any more
+        let still_idle = || (modgrad_obs::now_unix() - last_write(root, p)) / 86400.0 > cfg.anon_days;
+        if let Err(e) = st.auth.forget_project_if(p, still_idle) {
             tracing::warn!(project = %p, "retention: tokens: {e}");
             continue;
         }
@@ -124,6 +137,10 @@ mod tests {
         let e: Vec<String> = expired(&auth, &root, later, 30.0).into_iter().map(|(p, _)| p).collect();
         assert_eq!(e, vec!["anon-new".to_string(), "anon-old".to_string()], "anonymous only, never `team`");
         assert!(expired(&auth, &root, now, 30.0).is_empty(), "nothing is idle yet");
+        // a project holding only boards expires too (review r7)
+        std::fs::create_dir_all(root.join("boards/anon-boards")).unwrap();
+        std::fs::write(root.join("boards/anon-boards/b.json"), b"{}").unwrap();
+        assert!(expired(&auth, &root, later, 30.0).iter().any(|(p, _)| p == "anon-boards"));
         // an empty file created later (a server start) does not refresh a project
         std::fs::write(root.join("runs/anon-old/r/events.jsonl"), b"").unwrap();
         assert!(newest(&root.join("runs/anon-old")) <= now + 1.0);

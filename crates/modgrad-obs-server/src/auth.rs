@@ -143,6 +143,9 @@ pub(crate) struct ProjectTok {
     /// the model proxy). Only minted on the web, on request (review r6).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spend: bool,
+    /// The credential of the session that minted it: removing it revokes the token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cred: Option<String>,
 }
 
 /// One way to sign in. Serialised with a `kind` tag (`ssh`, `email`,
@@ -292,6 +295,9 @@ pub struct Session {
     /// The key of the credential that opened it (removing that credential ends it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cred: Option<String>,
+    /// When a credential of the account was last proven in it (None: at `created`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proven: Option<f64>,
     /// `last_seen` as last written to disk.
     #[serde(skip)]
     pub(crate) written: f64,
@@ -739,6 +745,10 @@ impl Auth {
             return Ok((p, false));
         }
         let project = project?;
+        // a web paste may have landed since the check above (review r7)
+        if matches!(db.holder(&key), Some((_, Credential { kind: CredKind::Ssh { verified: false, .. }, .. }))) {
+            return Err(AuthError::Unconfirmed);
+        }
         let now = modgrad_obs::now_unix();
         db.ssh_keys.insert(fingerprint.to_string(), project.clone());
         let owner = match db.holder(&key) {

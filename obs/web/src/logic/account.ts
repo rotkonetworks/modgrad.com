@@ -25,6 +25,7 @@ export class ApiError extends Error {
 }
 const FRIENDLY: Record<string, string> = {
   signed_out: 'You are signed out. Sign in again.',
+  reauth: 'Confirm it is you first: under "Confirm it\'s you" on the account page, use a sign-in method this account already has, then try again within 10 minutes.',
   cred_taken: 'That credential already belongs to another account. Sign in with it there and remove it first; accounts are never merged automatically.',
   name_taken: 'That project name is taken.',
   bad_name: 'Project names are 3 to 40 characters: lowercase letters, digits and hyphens, starting with a letter or digit.',

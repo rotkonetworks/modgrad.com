@@ -47,6 +47,9 @@ pub enum AccountError {
     Busy,
     #[error("{0}")]
     RateLimited(String),
+    /// The session has not proven a credential recently enough for this.
+    #[error("confirm it is you: sign in again with one of this account's sign-in methods, then retry within 10 minutes")]
+    Reauth,
     #[error("auth store: {0}")]
     Store(String),
 }
@@ -65,6 +68,7 @@ impl AccountError {
             AccountError::BadToken => "bad_token",
             AccountError::Busy => "busy",
             AccountError::RateLimited(_) => "rate_limited",
+            AccountError::Reauth => "reauth",
             AccountError::Store(_) => "store",
         }
     }
@@ -73,7 +77,7 @@ impl AccountError {
             AccountError::CredTaken | AccountError::LastCred | AccountError::NameTaken | AccountError::AlreadyOwned(_) => 409,
             AccountError::BadName(_) => 400,
             AccountError::NotFound(_) => 404,
-            AccountError::Forbidden(_) => 403,
+            AccountError::Forbidden(_) | AccountError::Reauth => 403,
             AccountError::BadToken => 401,
             AccountError::Busy => 503,
             AccountError::RateLimited(_) => 429,
@@ -180,12 +184,13 @@ impl Auth {
     /// Present a proven credential (the caller verified it), signed in as
     /// `current` or not. See the module docs for the linking rule.
     pub fn sign_in(&self, current: Option<&str>, kind: CredKind) -> Result<SignIn, AccountError> {
-        self.sign_in_gated(current, kind, || true)
+        self.sign_in_gated(current, kind, || true, || true)
     }
 
     /// [`Auth::sign_in`], asking `may_create` before making a new account
-    /// (the web's per-address and global account-creation limits: review r6).
-    pub fn sign_in_gated(&self, current: Option<&str>, kind: CredKind, may_create: impl FnOnce() -> bool) -> Result<SignIn, AccountError> {
+    /// (the web's account-creation limits: review r6) and `may_link` before
+    /// adding a credential to `current` (a recent sign-in: review r7).
+    pub fn sign_in_gated(&self, current: Option<&str>, kind: CredKind, may_create: impl FnOnce() -> bool, may_link: impl Fn() -> bool) -> Result<SignIn, AccountError> {
         let now = Self::now();
         let key = kind.key();
         let mut db = self.db.write().unwrap();
@@ -205,8 +210,11 @@ impl Auth {
         // a web-added SSH key that is now proven
         if let Some((hid, _, _, CredKind::Ssh { verified: false, .. })) = &holder {
             let hid = hid.clone();
-            let acct = db.accounts.get_mut(&hid).unwrap();
             if current == Some(hid.as_str()) {
+                if !may_link() {
+                    return Err(AccountError::Reauth);
+                }
+                let acct = db.accounts.get_mut(&hid).unwrap();
                 for c in acct.creds.iter_mut().filter(|c| c.kind.key() == key) {
                     c.kind = kind.clone();
                     c.last_used = Some(now);
@@ -215,7 +223,7 @@ impl Auth {
                 self.persist(&mut db).map_err(store)?;
                 return Ok(SignIn { account: hid, linked: true, created: false });
             }
-            acct.creds.retain(|c| c.kind.key() != key);
+            db.accounts.get_mut(&hid).unwrap().creds.retain(|c| c.kind.key() != key);
             holder = None;
         }
         let out = match (holder, current) {
@@ -227,6 +235,7 @@ impl Auth {
                 touch(db.accounts.get_mut(&hid).unwrap(), &kind, now);
                 SignIn { account: hid, linked: false, created: false }
             }
+            (Some((_, true, 1, _)), Some(_)) if !may_link() => return Err(AccountError::Reauth),
             (Some((hid, true, 1, _)), Some(cur)) => {
                 // fold the key's auto account into this one
                 let gone = db.accounts.remove(&hid).unwrap();
@@ -242,6 +251,7 @@ impl Auth {
                 SignIn { account: cur.to_string(), linked: true, created: false }
             }
             (Some(_), Some(_)) => return Err(AccountError::CredTaken),
+            (None, Some(_)) if !may_link() => return Err(AccountError::Reauth),
             (None, Some(cur)) => {
                 db.accounts.get_mut(cur).unwrap().creds.push(Credential { kind: kind.clone(), added: now, last_used: Some(now) });
                 SignIn { account: cur.to_string(), linked: true, created: false }
@@ -333,7 +343,7 @@ impl Auth {
     }
 
     /// Remove one credential (by [`CredKind::id`]); never the last.
-    pub fn remove_cred(&self, account: &str, id: &str) -> Result<(), AccountError> {
+    pub fn remove_cred(&self, account: &str, id: &str) -> Result<Credential, AccountError> {
         let mut db = self.db.write().unwrap();
         let acct = db.accounts.get_mut(account).ok_or(AccountError::NotFound("account"))?;
         let i = acct.creds.iter().position(|c| c.kind.id() == id).ok_or(AccountError::NotFound("credential"))?;
@@ -344,15 +354,28 @@ impl Auth {
             return Err(AccountError::LastCred);
         }
         let c = acct.creds.remove(i);
+        let removed = c.clone();
         // whoever signed in with it is signed out (a stolen credential, removed, takes its sessions)
         let k = c.kind.key();
-        db.sessions.retain(|_, s| s.cred.as_deref() != Some(k.as_str()));
+        // sessions with no recorded credential (older than review r6) are ended too: they may be its
+        db.sessions.retain(|_, s| !(s.account == account && (s.cred.is_none() || s.cred.as_deref() == Some(k.as_str()))));
+        let mut revoked = Vec::new();
+        db.projects.retain(|_, p| {
+            let keep = p.cred.as_deref() != Some(k.as_str());
+            if !keep {
+                revoked.push(p.project.clone());
+            }
+            keep
+        });
+        for p in revoked {
+            crate::files::bump_epoch(&p);
+        }
         // the key no longer routes to the account's project
         if let CredKind::Ssh { fingerprint, .. } = &c.kind {
             db.ssh_keys.remove(fingerprint);
         }
         self.persist(&mut db).map_err(store)?;
-        Ok(())
+        Ok(removed)
     }
 
     // ------------------------------------------------------------ sessions
@@ -372,7 +395,7 @@ impl Auth {
         let acct = db.accounts.get_mut(account).ok_or(AccountError::NotFound("account"))?;
         acct.auto = false;
         let ua: String = ua.chars().filter(|c| !c.is_control()).take(200).collect();
-        db.sessions.insert(hash(&cookie), Session { account: account.into(), created: now, last_seen: now, expires: now + self.portal.session_days * 86400.0, ua, cred: cred.map(CredKind::key), written: now });
+        db.sessions.insert(hash(&cookie), Session { account: account.into(), created: now, last_seen: now, expires: now + self.portal.session_days * 86400.0, ua, cred: cred.map(CredKind::key), proven: None, written: now });
         self.persist(&mut db).map_err(store)?;
         Ok(cookie)
     }
@@ -402,6 +425,24 @@ impl Auth {
             tracing::warn!("auth store: {e}");
         }
         Some(account)
+    }
+
+    /// The session behind a cookie: (account, its credential key, whether a
+    /// credential was proven in it within [`REAUTH_SECS`]). Does not slide it.
+    pub fn session_state(&self, cookie: &str) -> Option<(String, Option<String>, bool)> {
+        let now = Self::now();
+        let db = self.db.read().unwrap();
+        let s = db.sessions.get(&hash(cookie)).filter(|s| s.expires > now)?;
+        Some((s.account.clone(), s.cred.clone(), now - s.proven.unwrap_or(s.created) < REAUTH_SECS))
+    }
+
+    /// A credential of the session's own account was just proven in it.
+    pub fn mark_proven(&self, cookie: &str) -> Result<(), AccountError> {
+        let mut db = self.db.write().unwrap();
+        if let Some(s) = db.sessions.get_mut(&hash(cookie)) {
+            s.proven = Some(Self::now());
+        }
+        self.persist(&mut db).map_err(store)
     }
 
     /// Sign out the session behind a cookie.
@@ -646,12 +687,12 @@ impl Auth {
 
     /// Mint a project token for one of the account's projects: (id, token).
     pub fn mint_token(&self, account: &str, project: &str, label: Option<String>, expires_days: Option<f64>) -> Result<(String, String), AccountError> {
-        self.mint_token_with(account, project, label, expires_days, false)
+        self.mint_token_with(account, project, label, expires_days, false, None)
     }
 
     /// [`Auth::mint_token`], with `spend`: the token may also stand for the
     /// account where that costs money (see [`Auth::token_spends`]).
-    pub fn mint_token_with(&self, account: &str, project: &str, label: Option<String>, expires_days: Option<f64>, spend: bool) -> Result<(String, String), AccountError> {
+    pub fn mint_token_with(&self, account: &str, project: &str, label: Option<String>, expires_days: Option<f64>, spend: bool, cred: Option<String>) -> Result<(String, String), AccountError> {
         let t = format!("obsp_{}", random_bytes(24).map_err(store)?.iter().map(|x| format!("{x:02x}")).collect::<String>());
         let h = hash(&t);
         let now = Self::now();
@@ -660,7 +701,7 @@ impl Auth {
             return Err(AccountError::NotFound("project"));
         }
         let label = label.map(|l| l.chars().filter(|c| !c.is_control()).take(100).collect());
-        db.projects.insert(h.clone(), ProjectTok { project: project.into(), expires_unix: expires_days.filter(|d| *d > 0.0).map(|d| now + d * 86400.0), label, created: Some(now), last_used: None, spend });
+        db.projects.insert(h.clone(), ProjectTok { project: project.into(), expires_unix: expires_days.filter(|d| *d > 0.0).map(|d| now + d * 86400.0), label, created: Some(now), last_used: None, spend, cred });
         self.persist(&mut db).map_err(store)?;
         Ok((handle("tok", &h), t))
     }
@@ -721,6 +762,10 @@ impl Auth {
     }
 }
 
+/// How recently a session must have proven a credential to add or remove
+/// one, mint a spending token or delete the account.
+pub const REAUTH_SECS: f64 = 600.0;
+
 /// Seconds a released handle (changed or its account deleted) is kept from others.
 pub const HANDLE_COOLDOWN: f64 = 30.0 * 86400.0;
 
@@ -767,6 +812,8 @@ impl Auth {
         if let Some(o) = old
             && Some(&o) != h.as_ref()
         {
+            // one held handle per account: cycling names must not reserve them all (review r7)
+            db.released_handles.retain(|_, (by, _)| by != account);
             db.released_handles.insert(o, (account.to_string(), now + HANDLE_COOLDOWN));
         }
         if let Some(h) = &h {
@@ -786,7 +833,16 @@ impl Auth {
     /// mappings, run tokens) without touching any account: what retention
     /// does before it deletes an unclaimed anonymous project's data.
     pub fn forget_project(&self, project: &str) -> Result<(), AccountError> {
+        self.forget_project_if(project, || true)
+    }
+
+    /// [`Auth::forget_project`] if `still_idle` holds once the store is
+    /// locked (retention re-checks a project written to since it was listed).
+    pub fn forget_project_if(&self, project: &str, still_idle: impl FnOnce() -> bool) -> Result<(), AccountError> {
         let mut db = self.db.write().unwrap();
+        if !still_idle() {
+            return Err(AccountError::AlreadyOwned(format!("{project} was written to since it was listed")));
+        }
         // retention: a project claimed since it was picked is not anonymous any more (review r3b)
         if db.owned.contains_key(project) {
             return Err(AccountError::AlreadyOwned(format!("{project} was claimed")));
@@ -1037,9 +1093,9 @@ mod tests {
     fn review_r6_account_rules() {
         let a = Auth::memory(AuthConfig::default());
         // creation can be refused; signing in to an existing account cannot
-        assert!(matches!(a.sign_in_gated(None, email("new@x.org"), || false), Err(AccountError::RateLimited(_))));
+        assert!(matches!(a.sign_in_gated(None, email("new@x.org"), || false, || true), Err(AccountError::RateLimited(_))));
         let me = a.sign_in(None, email("me@x.org")).unwrap().account;
-        assert_eq!(a.sign_in_gated(None, email("me@x.org"), || false).unwrap().account, me);
+        assert_eq!(a.sign_in_gated(None, email("me@x.org"), || false, || true).unwrap().account, me);
         // a passkey proven against another key than the stored one
         let pk = |k: &str| CredKind::Passkey { cred_id: "c1".into(), public_key: k.into(), alg: -8, sign_count: 0, label: None };
         a.sign_in(Some(&me), pk("K1")).unwrap();
@@ -1060,6 +1116,36 @@ mod tests {
         a.delete_account(&me).unwrap();
         assert_eq!(a.set_handle(&you, Some("alice")), Err(AccountError::NameTaken));
         assert_eq!(a.set_handle(&you, Some("alice2")), Err(AccountError::NameTaken));
+    }
+
+    #[test]
+    fn review_r7_account_rules() {
+        let a = Auth::memory(AuthConfig::default());
+        let me = a.sign_in(None, email("me@x.org")).unwrap().account;
+        // linking needs a recent sign-in
+        assert_eq!(a.sign_in_gated(Some(&me), email("two@x.org"), || true, || false), Err(AccountError::Reauth));
+        // a stale session is fresh again once a credential of its account is proven in it
+        let c = a.new_session_with(&me, "", Some(&email("me@x.org"))).unwrap();
+        assert!(a.session_state(&c).unwrap().2);
+        a.db.write().unwrap().sessions.get_mut(&hash(&c)).unwrap().created -= REAUTH_SECS + 1.0;
+        assert!(!a.session_state(&c).unwrap().2);
+        a.mark_proven(&c).unwrap();
+        assert!(a.session_state(&c).unwrap().2);
+        // a spending token goes with the credential that minted it
+        a.sign_in(Some(&me), email("two@x.org")).unwrap();
+        a.create_project(&me, "r7-lab", Visibility::Private, false).unwrap();
+        let (_, t) = a.mint_token_with(&me, "r7-lab", None, None, true, Some(email("two@x.org").key())).unwrap();
+        assert!(a.token_spends(&t));
+        a.remove_cred(&me, &email("two@x.org").id()).unwrap();
+        assert!(!a.token_spends(&t) && a.cred(Some(&t)).is_err());
+        // cycling handles holds only the last one let go
+        let you = a.sign_in(None, email("you@x.org")).unwrap().account;
+        for h in ["hh-one", "hh-two", "hh-three"] {
+            a.set_handle(&me, Some(h)).unwrap();
+        }
+        a.set_handle(&me, None).unwrap();
+        a.set_handle(&you, Some("hh-one")).unwrap();
+        assert_eq!(a.set_handle(&you, Some("hh-three")), Err(AccountError::NameTaken));
     }
 
     #[test]

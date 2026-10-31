@@ -226,8 +226,16 @@ impl Handler for Conn {
     async fn auth_publickey(&mut self, _user: &str, key: &PublicKey) -> Result<SshAuth, Self::Error> {
         let fp = fingerprint(key);
         let line = key.to_openssh().ok();
-        // each new key is an account and a project: a few per address per hour
-        if !self.door.st.auth.ssh_key_known(&fp) && !self.door.st.portal.allow("ssh-new-key", &self.peer, crate::portal::NEW_KEYS_PER_IP, modgrad_obs::now_unix()) {
+        // a small-order Ed25519 key would be one identity anyone can use (review r7)
+        if let Some(k) = key.key_data().ed25519()
+            && !crate::webauthn::ed25519_key_ok(k.as_ref())
+        {
+            tracing::info!("ssh: {}: weak Ed25519 key refused", self.peer);
+            return Ok(SshAuth::Reject { proceed_with_methods: None, partial_success: false });
+        }
+        // each new key is an account and a project: a few per address (IPv6: per /64) per hour
+        let by = self.peer.parse().map(crate::portal::ip_key).unwrap_or_else(|_| self.peer.clone());
+        if !self.door.st.auth.ssh_key_known(&fp) && !self.door.st.portal.allow("ssh-new-key", &by, crate::portal::NEW_KEYS_PER_IP, modgrad_obs::now_unix()) {
             tracing::info!("ssh: {}: new key {fp} refused: too many new keys from this address", self.peer);
             return Ok(SshAuth::Reject { proceed_with_methods: None, partial_success: false });
         }

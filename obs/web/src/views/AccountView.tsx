@@ -94,6 +94,12 @@ function Credentials() {
         )}</For></tbody>
       </table></div>
       <Msg err={a.err()} />
+      <h3 class="psub">Confirm it's you</h3>
+      <p class="note">Adding or removing a sign-in method, creating a token that may spend credits and deleting the account need a sign-in from the last 10 minutes. Sign in again here with a method this account already has (an email link to one of its addresses works too).</p>
+      <div class="pgrid">
+        <Show when={webauthn().available()}><div class="pbox"><h3>Passkey</h3><PasskeyMethod mode="login" /></div></Show>
+        <div class="pbox"><h3>zafu wallet</h3><ZafuMethod mode="login" /></div>
+      </div>
       <h3 class="psub">Add another</h3>
       <div class="pgrid">
         <div class="pbox"><h3>Email</h3><EmailMethod /></div>

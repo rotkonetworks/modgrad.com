@@ -110,7 +110,10 @@ impl Drop for StreamSlot {
 pub const CHALLENGES_PER_IP: (usize, f64) = (30, 600.0);
 /// New accounts per client address, and overall, per hour.
 pub const ACCOUNTS_PER_IP: (usize, f64) = (5, 3600.0);
-pub const ACCOUNTS_TOTAL: (usize, f64) = (300, 3600.0);
+/// New accounts per IPv6 /48 or IPv4 /24, per hour.
+pub const ACCOUNTS_PER_NET: (usize, f64) = (20, 3600.0);
+/// Handle changes per account per day.
+pub const HANDLE_CHANGES: (usize, f64) = (5, 86400.0);
 /// New SSH keys (each one an account and a project) per address per hour.
 pub const NEW_KEYS_PER_IP: (usize, f64) = (5, 3600.0);
 
@@ -311,6 +314,17 @@ fn need_session(st: &AppState, h: &HeaderMap) -> Result<(String, String), Portal
     session(st, h).ok_or_else(signed_out)
 }
 
+/// A session that proved a credential within [`crate::account::REAUTH_SECS`]:
+/// (account, the session's credential key).
+fn need_fresh(st: &AppState, h: &HeaderMap) -> Result<(String, Option<String>), PortalError> {
+    let (_, c) = need_session(st, h)?;
+    match st.auth.session_state(&c) {
+        Some((a, cred, true)) => Ok((a, cred)),
+        Some(_) => Err(AccountError::Reauth.into()),
+        None => Err(signed_out()),
+    }
+}
+
 /// Who is asking: session account and bearer credential (an unknown or
 /// expired token counts as none, as reads always treated it).
 pub fn viewer(st: &AppState, h: &HeaderMap) -> Viewer {
@@ -404,13 +418,36 @@ fn local_proxy(ip: std::net::IpAddr) -> bool {
 /// to multiply; review r3b).
 pub(crate) fn client_ip(peer: Option<SocketAddr>, h: &HeaderMap) -> String {
     let ip = client_addr(peer, h);
-    match ip.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(v)) if v.to_ipv4_mapped().is_none() => {
+    ip.parse().map(ip_key).unwrap_or(ip)
+}
+
+/// The rate-limit key of an address: IPv6 by /64 (one host gets a /64).
+pub(crate) fn ip_key(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V6(v) if v.to_ipv4_mapped().is_none() => {
             let s = v.segments();
             format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
         }
-        Ok(std::net::IpAddr::V6(v)) => v.to_ipv4_mapped().unwrap().to_string(),
-        _ => ip,
+        std::net::IpAddr::V6(v) => v.to_ipv4_mapped().unwrap().to_string(),
+        v4 => v4.to_string(),
+    }
+}
+
+/// The wider network of a client: IPv6 /48 (a site), IPv4 /24.
+fn client_net(peer: Option<SocketAddr>, h: &HeaderMap) -> String {
+    match client_addr(peer, h).parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v)) if v.to_ipv4_mapped().is_none() => {
+            let s = v.segments();
+            format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
+        }
+        Ok(ip) => {
+            let o = match ip {
+                std::net::IpAddr::V4(v) => v.octets(),
+                std::net::IpAddr::V6(v) => v.to_ipv4_mapped().unwrap().octets(),
+            };
+            format!("{}.{}.{}.0/24", o[0], o[1], o[2])
+        }
+        Err(_) => "unknown".into(),
     }
 }
 
@@ -463,14 +500,26 @@ fn json_status(status: StatusCode, v: Value) -> Response {
 /// After a proven credential: link or sign in, and start a session when
 /// there was none. `{account: {id, created}, linked, created}`.
 fn finish(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, current: Option<(String, String)>, kind: CredKind) -> PResult {
-    let ip = client_ip(peer.map(|c| c.0), h);
+    let (ip, net) = (client_ip(peer.map(|c| c.0), h), client_net(peer.map(|c| c.0), h));
     let now = modgrad_obs::now_unix();
-    // new accounts are metered per address and overall (each one gets a free tier: review r6)
-    let may_create = || st.portal.allow("account", &ip, ACCOUNTS_PER_IP, now) && st.portal.allow("account", "*", ACCOUNTS_TOTAL, now);
-    let SignIn { account, linked, created } = st.auth.sign_in_gated(current.as_ref().map(|(a, _)| a.as_str()), kind.clone(), may_create)?;
+    // new accounts (each gets a free tier) are metered per address and per network; no global
+    // window, which one client could fill to close sign-up for everyone (reviews r6, r7)
+    let may_create = || st.portal.allow("account", &ip, ACCOUNTS_PER_IP, now) && st.portal.allow("account-net", &net, ACCOUNTS_PER_NET, now);
+    // adding a sign-in method takes a recent sign-in, not just a (possibly stolen) cookie (review r7)
+    let fresh = current.as_ref().is_some_and(|(_, c)| st.auth.session_state(c).is_some_and(|s| s.2));
+    let SignIn { account, linked, created } = st.auth.sign_in_gated(current.as_ref().map(|(a, _)| a.as_str()), kind.clone(), &may_create, || fresh)?;
     let acct = st.auth.account(&account);
+    // an account the SSH door made pays for its first web session like a new one (review r7)
+    if current.is_none() && acct.as_ref().is_some_and(|a| a.auto) && !may_create() {
+        return Err(AccountError::RateLimited("too many new accounts; try again later".into()).into());
+    }
+    match &current {
+        // a credential of this account proven again in its session: fresh for a while
+        Some((cur, c)) if !linked && *cur == account => st.auth.mark_proven(c)?,
+        _ => {}
+    }
     if linked && let Some(a) = &acct {
-        cred_added_notice(st, h, a, &kind);
+        cred_notice(st, h, a, &kind, true);
     }
     let mut r = json_status(StatusCode::OK, json!({ "account": { "id": account, "created": acct.as_ref().map(|a| a.created) }, "linked": linked, "created": created }));
     if current.is_none() {
@@ -480,25 +529,34 @@ fn finish(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, c
     Ok(r)
 }
 
-/// Tell an account's email addresses that a sign-in method was added, so a
-/// session in the wrong hands cannot quietly add its own way back in.
-fn cred_added_notice(st: &AppState, h: &HeaderMap, a: &crate::auth::Account, added: &CredKind) {
-    let to: Vec<String> = a.creds.iter().filter_map(|c| match &c.kind {
-        CredKind::Email { address } if c.kind.key() != added.key() => Some(address.clone()),
+/// Tell an account's email addresses that a sign-in method was added or
+/// removed, so a session in the wrong hands cannot quietly change them. A
+/// removed address is told too (removing the email first must not silence
+/// the rest: review r7). No user-chosen label goes in the mail.
+fn cred_notice(st: &AppState, h: &HeaderMap, a: &crate::auth::Account, changed: &CredKind, added: bool) {
+    let mut to: Vec<String> = a.creds.iter().filter_map(|c| match &c.kind {
+        CredKind::Email { address } if c.kind.key() != changed.key() => Some(address.clone()),
         _ => None,
     }).collect();
+    if let (false, CredKind::Email { address }) = (added, changed) {
+        to.push(address.clone());
+    }
     if to.is_empty() {
         return;
     }
-    let what = format!("{} ({})", added.kind(), added.label());
+    let what = match changed {
+        CredKind::Email { address } => format!("the email address {address}"),
+        other => format!("a {} key", other.kind()),
+    };
+    let (subject, verb) = if added { ("A sign-in method was added to your modgrad account", "added to") } else { ("A sign-in method was removed from your modgrad account", "removed from") };
     let settings = format!("{}/account", st.base_url(h));
     let mailer = st.portal.mailer.clone();
     tokio::task::spawn_blocking(move || {
         for t in to {
             let m = crate::mail::Mail {
                 to: t,
-                subject: "A sign-in method was added to your modgrad account".into(),
-                body: format!("A new way to sign in was added to your modgrad account: {what}.\n\nIf this was you, there is nothing to do. If not, remove it at {settings} and sign out other sessions.\n"),
+                subject: subject.into(),
+                body: format!("A way to sign in was {verb} your modgrad account: {what}.\n\nIf this was you, there is nothing to do. If not, sign in at {settings}, check your sign-in methods and tokens, and sign out other sessions.\n"),
             };
             if let Err(e) = mailer.send(&m) {
                 tracing::warn!("credential notice to {} failed: {e}", m.to);
@@ -863,7 +921,7 @@ async fn me(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
 /// `DELETE /api/v1/me {confirm: <account id>}`: the account, its sessions
 /// and tokens, and its projects' data.
 async fn delete_me(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PResult {
-    let (account, _) = need_session(&st, &h)?;
+    let (account, _) = need_fresh(&st, &h)?;
     let v = body(&b)?;
     if v.get("confirm").and_then(Value::as_str) != Some(account.as_str()) {
         return Err(perr(StatusCode::BAD_REQUEST, "bad_confirm", "send {\"confirm\": \"<your account id>\"} to delete the account"));
@@ -942,6 +1000,13 @@ async fn patch_me(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PRe
         Value::String(s) => Some(s.as_str()),
         _ => return Err(bad("handle is a string or null")),
     };
+    // a malformed handle is refused before it counts against the day's changes
+    if let Some(x) = handle {
+        crate::account::valid_handle(x)?;
+    }
+    if !st.portal.allow("handle", &account, HANDLE_CHANGES, modgrad_obs::now_unix()) {
+        return Err(perr(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "the handle can change a few times a day; try again tomorrow"));
+    }
     let set = st.auth.set_handle(&account, handle)?;
     Ok(axum::Json(json!({ "handle": set })).into_response())
 }
@@ -997,7 +1062,9 @@ async fn mint_token(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> P
         None | Some(Value::Null) => false,
         Some(s) => s.as_bool().ok_or_else(|| bad("spend is true or false"))?,
     };
-    let (id, token) = st.auth.mint_token_with(&account, project, label, days, spend)?;
+    // a spending token takes a recent sign-in, and is revoked with the credential that minted it
+    let cred = if spend { need_fresh(&st, &h)?.1 } else { None };
+    let (id, token) = st.auth.mint_token_with(&account, project, label, days, spend, cred)?;
     let base = st.base_url(&h);
     Ok(json_status(
         StatusCode::CREATED,
@@ -1014,7 +1081,7 @@ async fn revoke_token(AxState(st): AxState<AppState>, Path(id): Path<String>, h:
 /// `POST /api/v1/me/creds/ssh {public_key, label?}`: the key is added
 /// unconfirmed (see [`crate::account`]) until `ssh <server> login`.
 async fn add_ssh(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PResult {
-    let (account, _) = need_session(&st, &h)?;
+    let (account, _) = need_fresh(&st, &h)?;
     let v = body(&b)?;
     let line = field(&v, "public_key")?.trim();
     let fp = ssh_fingerprint(line)?;
@@ -1038,8 +1105,11 @@ pub fn ssh_fingerprint(_line: &str) -> Result<String, PortalError> {
 }
 
 async fn remove_cred(AxState(st): AxState<AppState>, Path(id): Path<String>, h: HeaderMap) -> PResult {
-    let (account, _) = need_session(&st, &h)?;
-    st.auth.remove_cred(&account, &id)?;
+    let (account, _) = need_fresh(&st, &h)?;
+    let gone = st.auth.remove_cred(&account, &id)?;
+    if let Some(a) = st.auth.account(&account) {
+        cred_notice(&st, &h, &a, &gone.kind, false);
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

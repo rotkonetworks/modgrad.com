@@ -1208,6 +1208,32 @@ mod tests {
 
     use super::*;
 
+    /// Review r14-09: a key scan that cannot be written to `.keys.json` is remembered in memory, so
+    /// the next reopen of the writer does not read the run's history again; and the writer's own
+    /// temp files are swept.
+    #[test]
+    fn an_unsaved_key_scan_is_remembered_and_writer_temp_files_are_swept() {
+        let d = tmpdir("unsaved");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.json"), br#"{"name":"r","config":{},"meta":{"start_unix":1.0}}"#).unwrap();
+        std::fs::write(d.join("metrics.jsonl"), b"{\"step\":0,\"t\":0,\"a\":1,\"b\":2}\n").unwrap();
+        // `.keys.json` is a non-empty directory: reading it fails, and so does the rename onto it
+        std::fs::create_dir_all(d.join(KEYS_FILE).join("x")).unwrap();
+        let mut run = Run::open_existing(&d).unwrap();
+        assert_eq!(run.key_count_with(&[]), 2, "scanned from the history");
+        drop(run);
+        std::fs::write(d.join("metrics.jsonl"), b"").unwrap();
+        let mut again = Run::open_existing(&d).unwrap();
+        assert_eq!(again.key_count_with(&[]), 2, "the scan was remembered, not repeated");
+        // writer temp files
+        for f in ["config.json.tmp", "summary.json.tmp", ".keys.json.tmp"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        assert_eq!(sweep_writer_tmp(&d), 3);
+        assert_eq!(sweep_writer_tmp(&d), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("modgrad-obs-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);

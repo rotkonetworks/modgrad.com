@@ -169,21 +169,44 @@ pub(crate) fn run_id(st: &AppState, c: &Caller, project: Option<&str>, name: &st
     Ok((proj, id))
 }
 
-/// The body, gunzipped when `Content-Encoding: gzip`, at most `limit` bytes.
-fn body_of(h: &HeaderMap, b: &Bytes, limit: usize) -> R<Vec<u8>> {
-    let gz = h.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("gzip"));
-    let out = if gz {
-        use std::io::Read;
-        let mut o = Vec::new();
-        flate2::read::GzDecoder::new(&b[..]).take(limit as u64 + 1).read_to_end(&mut o).map_err(|e| gql_err(StatusCode::BAD_REQUEST, format!("bad gzip body: {e}")))?;
-        o
-    } else {
-        b.to_vec()
-    };
-    if out.len() > limit {
-        return Err(gql_err(StatusCode::PAYLOAD_TOO_LARGE, format!("body over {} MiB", limit >> 20)));
+/// A parse permit, waited for at most this long (then 503).
+const PARSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn parse_permit() -> R<tokio::sync::SemaphorePermit<'static>> {
+    match tokio::time::timeout(PARSE_WAIT, BIG_PARSE.acquire()).await {
+        Ok(Ok(p)) => Ok(p),
+        _ => Err(gql_err(StatusCode::SERVICE_UNAVAILABLE, "modgrad-obs: busy parsing large bodies; retry after a short backoff")),
     }
-    Ok(out)
+}
+
+/// The body, gunzipped when `Content-Encoding: gzip`, at most `limit` bytes, and the permit a big
+/// one (over [`BIG_BODY`], inflated or not) must hold while it is parsed. A gzip body inflates
+/// 1000x: the permit is taken as soon as the inflated text passes [`BIG_BODY`], before the rest is
+/// inflated, not after (review r15: 64 small bodies of zeros each inflated to 16 MiB with no bound).
+async fn body_of(h: &HeaderMap, b: &Bytes, limit: usize) -> R<(Vec<u8>, Option<tokio::sync::SemaphorePermit<'static>>)> {
+    let gz = h.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("gzip"));
+    let too_big = || gql_err(StatusCode::PAYLOAD_TOO_LARGE, format!("body over {} MiB", limit >> 20));
+    if !gz {
+        if b.len() > limit {
+            return Err(too_big());
+        }
+        let permit = if b.len() > BIG_BODY { Some(parse_permit().await?) } else { None };
+        return Ok((b.to_vec(), permit));
+    }
+    use std::io::Read;
+    let bad = |e: std::io::Error| gql_err(StatusCode::BAD_REQUEST, format!("bad gzip body: {e}"));
+    let mut dec = flate2::read::GzDecoder::new(&b[..]);
+    let mut o = Vec::new();
+    (&mut dec).take(BIG_BODY as u64 + 1).read_to_end(&mut o).map_err(bad)?;
+    let mut permit = None;
+    if o.len() > BIG_BODY {
+        permit = Some(parse_permit().await?);
+        (&mut dec).take((limit as u64 + 1).saturating_sub(o.len() as u64)).read_to_end(&mut o).map_err(bad)?;
+    }
+    if o.len() > limit {
+        return Err(too_big());
+    }
+    Ok((o, permit))
 }
 
 /// JSON that may carry bare `NaN` / `Infinity` / `-Infinity` (made `null`).
@@ -700,11 +723,10 @@ async fn graphql(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> R
         Ok(c) => c,
         Err(r) => return r,
     };
-    let b = match body_of(&h, &body, MAX_GQL) {
+    let (b, _permit) = match body_of(&h, &body, MAX_GQL).await {
         Ok(b) => b,
         Err(r) => return r,
     };
-    let _permit = if b.len() > BIG_BODY { BIG_PARSE.acquire().await.ok() } else { None };
     let Ok(q) = serde_json::from_slice::<Value>(&b) else { return gql_err(StatusCode::BAD_REQUEST, "the body is not a GraphQL JSON request") };
     let op = op_name(&q);
     let v = q.get("variables").cloned().filter(Value::is_object).unwrap_or(json!({}));
@@ -754,8 +776,7 @@ async fn graphql(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> R
 async fn file_stream(AxState(st): AxState<AppState>, Path((_entity, project, run)): Path<(String, String, String)>, h: HeaderMap, body: Bytes) -> Response {
     let res: R<Response> = async {
         let c = caller(&st, &h)?;
-        let b = body_of(&h, &body, MAX_STREAM)?;
-        let _permit = if b.len() > BIG_BODY { Some(BIG_PARSE.acquire().await.map_err(|_| gql_err(StatusCode::SERVICE_UNAVAILABLE, "shutting down"))?) } else { None };
+        let (b, _permit) = body_of(&h, &body, MAX_STREAM).await?;
         let (_, id) = run_id(&st, &c, Some(&project), &run)?;
         let q: StreamBody = serde_json::from_slice(&b).map_err(|_| gql_err(StatusCode::BAD_REQUEST, "file_stream: the body is not a file_stream JSON object (files: {name: {offset, content: [lines]}})"))?;
         drop(b);
@@ -789,6 +810,32 @@ pub fn routes() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gz(n: usize) -> (HeaderMap, Bytes) {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(&vec![b' '; n]).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        (h, Bytes::from(e.finish().unwrap()))
+    }
+
+    /// Review r15: a gzip body that inflates past `BIG_BODY` holds the parse permit, a small one does not,
+    /// and one past the limit is refused having inflated at most the limit.
+    #[tokio::test]
+    async fn gzip_bodies_take_the_parse_permit_when_they_inflate_big() {
+        let (h, b) = gz(1000);
+        let (out, permit) = body_of(&h, &b, MAX_STREAM).await.unwrap();
+        assert_eq!((out.len(), permit.is_none()), (1000, true));
+        let (h, b) = gz(4 << 20);
+        assert!(b.len() < 100 << 10, "the bomb is small on the wire");
+        let (out, permit) = body_of(&h, &b, MAX_STREAM).await.unwrap();
+        assert_eq!((out.len(), permit.is_some()), (4 << 20, true));
+        drop(permit);
+        let (h, b) = gz(MAX_STREAM + 1000);
+        assert_eq!(body_of(&h, &b, MAX_STREAM).await.unwrap_err().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(BIG_PARSE.available_permits(), 2);
+    }
 
     #[test]
     fn config_and_summary() {

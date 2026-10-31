@@ -11,7 +11,6 @@ use crate::http::{ApiError, AppState, parse_item};
 use crate::ingest::IngestRequest;
 use crate::state::{AUTO_STEP, Record};
 use axum::Router;
-use axum::handler::Handler;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State as AxState};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -686,7 +685,7 @@ async fn get_dispatch(st: AxState<AppState>, peer: Option<axum::extract::Connect
 }
 
 /// `PUT /api/v1/runs/<run>/files/<path>`: the run file store (`crate::files`).
-async fn put_dispatch(AxState(st): AxState<AppState>, Path(path): Path<String>, Query(q): Query<HashMap<String, String>>, h: HeaderMap, body: Bytes) -> ApiResult {
+async fn put_dispatch(AxState(st): AxState<AppState>, Path(path): Path<String>, Query(q): Query<HashMap<String, String>>, h: HeaderMap, body: axum::body::Body) -> ApiResult {
     crate::files::put_file(&st, &path, &q, &h, body).await
 }
 
@@ -784,7 +783,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/runs", post(create))
         .route("/api/v1/stream", get(stream_all))
         .route("/api/v1/manifests", get(crate::raw::list_manifests))
-        .route("/api/v1/runs/*path", post(post_dispatch).get(get_dispatch).put(put_dispatch.layer(axum::extract::DefaultBodyLimit::max(crate::files::MAX_FILE + 1))))
+        .route("/api/v1/runs/*path", post(post_dispatch).get(get_dispatch).put(put_dispatch))
         .route("/api/v1/boards/*name", put(put_board).get(get_board))
 }
 

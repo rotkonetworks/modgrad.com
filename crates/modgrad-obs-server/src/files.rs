@@ -17,7 +17,6 @@ use crate::auth::Cred;
 use crate::http::{ApiError, AppState};
 use crate::ingest::IngestRequest;
 use crate::state::Record;
-use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use modgrad_obs::{Item, Tensor};
@@ -84,7 +83,7 @@ fn dir_usage(d: &Path) -> (u64, usize) {
     (n, count)
 }
 
-const EX_FILES: &str = r#"curl -X PUT "$OBS/api/v1/runs/my-project/my-run/files/ckpt/best.pt" -H "Authorization: Bearer $MODGRAD_TOKEN" --data-binary @best.pt"#;
+pub(crate) const EX_FILES: &str = r#"curl -X PUT "$OBS/api/v1/runs/my-project/my-run/files/ckpt/best.pt" -H "Authorization: Bearer $MODGRAD_TOKEN" --data-binary @best.pt"#;
 
 fn teach(status: StatusCode, error: impl Into<String>) -> ApiError {
     ApiError::Teach { status, error: error.into(), example: EX_FILES }
@@ -253,9 +252,16 @@ pub(crate) fn verify_sig(purpose: Purpose, run: &str, path: &str, q: &HashMap<St
 }
 
 
-/// Write `bytes` to `<run dir>/files/<path>` (temp file + rename), refusing
-/// anything that would leave the run's files directory.
-fn store(run_dir: &Path, path: &str, bytes: &[u8]) -> Result<PathBuf, ApiError> {
+/// Where an upload goes: the final path and the temp file beside it.
+struct Target {
+    full: PathBuf,
+    tmp: PathBuf,
+}
+
+/// Check that `path` may be written under `run_dir` (it stays inside the run's files, is not a
+/// directory, and `new_len` bytes fit the run's size and file caps) and name its temp file.
+/// Called before the body is read with the declared length, and again (`commit`) with the real one.
+fn prepare(run_dir: &Path, path: &str, new_len: u64) -> Result<Target, ApiError> {
     let base = run_dir.join("files");
     std::fs::create_dir_all(&base).map_err(|e| ApiError::Bad(format!("cannot create the run's files directory: {e}")))?;
     let full = base.join(path);
@@ -272,7 +278,7 @@ fn store(run_dir: &Path, path: &str, bytes: &[u8]) -> Result<PathBuf, ApiError> 
     }
     let old = std::fs::metadata(&full).ok();
     let (used, count) = dir_usage(&base);
-    if used.saturating_sub(old.as_ref().map_or(0, |m| m.len())) + bytes.len() as u64 > MAX_RUN_FILES {
+    if used.saturating_sub(old.as_ref().map_or(0, |m| m.len())) + new_len > MAX_RUN_FILES {
         return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("the run's files would exceed {} MiB", MAX_RUN_FILES >> 20)));
     }
     if old.is_none() && count >= MAX_RUN_FILE_COUNT {
@@ -282,18 +288,49 @@ fn store(run_dir: &Path, path: &str, bytes: &[u8]) -> Result<PathBuf, ApiError> 
     // unique per write: two uploads of one path never share a temp file
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = parent.join(format!(".{name}.tmp{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &full)).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        ApiError::Bad(format!("cannot store {path:?}: {e}"))
-    })?;
-    Ok(full)
+    Ok(Target { full, tmp })
+}
+
+/// A temp file that is removed unless it was renamed into place.
+struct Temp(Option<PathBuf>);
+
+impl Temp {
+    fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Run `f` on a blocking thread; an I/O error is a 400 that says the file could not be stored.
+async fn blocking_io<T: Send + 'static>(f: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| ApiError::Bad(e.to_string()))?.map_err(|e| ApiError::Bad(format!("cannot store the file: {e}")))
+}
+
+/// The `Content-Length` of an upload, or the reason it is refused.
+fn declared_len(h: &HeaderMap) -> Result<Option<u64>, ApiError> {
+    let n = crate::upload::content_length(h).map_err(|_| teach(StatusCode::BAD_REQUEST, "Content-Length is not a number"))?;
+    if n.is_some_and(|n| n > MAX_FILE as u64) {
+        return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("a file is at most {} MiB", MAX_FILE >> 20)));
+    }
+    Ok(n)
 }
 
 /// `PUT /api/v1/runs/<run>/files/<path>` (the run must exist).
-pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h: &HeaderMap, body: Bytes) -> Result<Response, ApiError> {
-    if body.len() > MAX_FILE {
-        return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("a file is at most {} MiB", MAX_FILE >> 20)));
-    }
+///
+/// The body is never held whole (review r15): the credential, the path, the declared length and the
+/// project's quota are checked from the headers before the first byte is read, then the body goes to
+/// a temp file in [`crate::raw::CHUNK`] pieces, stopping at the declared length (or at [`MAX_FILE`],
+/// or at the quota, for a chunked body that declares none), and is renamed into place once the checks
+/// that need the lock have passed again. [`crate::upload::gate_layer`] bounds how many run at once.
+pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h: &HeaderMap, body: axum::body::Body) -> Result<Response, ApiError> {
+    use futures_util::StreamExt;
     let signed = q.contains_key("sig");
     // a token resolves `<run>` like the other run endpoints; a signed URL names the full id
     let cred = if signed { None } else { Some(st.auth.cred(crate::v1::bearer(h).as_deref()).map_err(ApiError::Auth)?) };
@@ -315,41 +352,166 @@ pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h:
         None => verify_sig(Purpose::Upload, run, &path, q)?,
         Some(c) => st.auth.check(run, c).map_err(ApiError::Auth)?,
     }
+    let declared = declared_len(h)?;
     let dir = st.read.snapshot().runs.get(run).map(|c| c.dir.clone()).ok_or(ApiError::NotFound)?;
     let project = crate::account::project_of(run).to_string();
+    // what a write of `n` bytes costs the project: growth only for an overwrite (review r4b); a new
+    // file costs at least a block (and its directories): empty files and deep paths are not free
+    // (review r5: 300 empty uploads made 4,503 directories charged 0 bytes)
+    let growth = |n: u64| {
+        let f = dir.join("files").join(&path);
+        if f.exists() { n.saturating_sub(std::fs::metadata(&f).map_or(0, |m| m.len())) } else { n.max(MIN_FILE_CHARGE) }
+    };
+    // before the body: the quota and the run's caps at the declared length
+    st.auth.quota.check(&st.auth, &project, growth(declared.unwrap_or(0)), false, 0).map_err(ApiError::Auth)?;
+    let target = {
+        let (d, p, n) = (dir.clone(), path.clone(), declared.unwrap_or(0));
+        tokio::task::spawn_blocking(move || prepare(&d, &p, n)).await.map_err(|e| ApiError::Bad(e.to_string()))??
+    };
+    let mut temp = Temp(Some(target.tmp.clone()));
+    let file = {
+        let t = target.tmp.clone();
+        blocking_io(move || std::fs::OpenOptions::new().write(true).create_new(true).open(t)).await?
+    };
+    let mut file = Some(file);
+    // the body, a chunk at a time
+    let mut stream = body.into_data_stream();
+    let (mut got, mut buf, mut checked) = (0u64, Vec::<u8>::with_capacity(crate::raw::CHUNK), 0u64);
+    let flush = |file: &mut Option<std::fs::File>, buf: Vec<u8>| {
+        let mut f = file.take();
+        async move {
+            let r = blocking_io(move || {
+                use std::io::Write;
+                f.as_mut().expect("file present").write_all(&buf).map(|()| f)
+            })
+            .await;
+            r
+        }
+    };
+    while let Some(piece) = stream.next().await {
+        let piece = piece.map_err(|e| teach(StatusCode::BAD_REQUEST, format!("the body stopped before it was complete: {e}")))?;
+        got += piece.len() as u64;
+        if got > declared.unwrap_or(MAX_FILE as u64) {
+            return Err(teach(
+                if declared.is_some() { StatusCode::BAD_REQUEST } else { StatusCode::PAYLOAD_TOO_LARGE },
+                if declared.is_some() { "the body is longer than its Content-Length".to_string() } else { format!("a file is at most {} MiB", MAX_FILE >> 20) },
+            ));
+        }
+        // a chunked body declares nothing: the quota is asked again as it grows
+        if declared.is_none() && got - checked >= (4 << 20) {
+            checked = got;
+            st.auth.quota.check(&st.auth, &project, growth(got), false, 0).map_err(ApiError::Auth)?;
+        }
+        buf.extend_from_slice(&piece);
+        if buf.len() >= crate::raw::CHUNK {
+            file = flush(&mut file, std::mem::take(&mut buf)).await?;
+            buf.reserve(crate::raw::CHUNK);
+        }
+    }
+    if declared.is_some_and(|n| n != got) {
+        return Err(teach(StatusCode::BAD_REQUEST, "the body ended before its Content-Length"));
+    }
+    if !buf.is_empty() {
+        file = flush(&mut file, std::mem::take(&mut buf)).await?;
+    }
+    drop(file);
+    // the checks that must not race another upload of the project: size, count and quota, then rename
     let lock = project_lock(&project);
-    let _held = lock.lock().await;
-    // an overwrite is charged its growth only (review r4b)
-    // a new file costs at least a block (and its directories): empty files and deep paths are
-    // not free (review r5: 300 empty uploads made 4,503 directories charged 0 bytes)
-    let existed = dir.join("files").join(&path).exists();
-    let old = std::fs::metadata(dir.join("files").join(&path)).map_or(0, |m| m.len());
-    let grow = if existed { (body.len() as u64).saturating_sub(old) } else { (body.len() as u64).max(MIN_FILE_CHARGE) };
+    let held = lock.lock().await;
+    let grow = growth(got);
     st.auth.quota.check(&st.auth, &project, grow, false, 0).map_err(ApiError::Auth)?;
-    let (run, n) = (run.to_string(), body.len());
-    let p2 = path.clone();
-    let d2 = dir.clone();
-    let b2 = body.clone();
-    tokio::task::spawn_blocking(move || store(&d2, &p2, &b2)).await.map_err(|e| ApiError::Bad(e.to_string()))??;
+    {
+        let (d, p, t) = (dir.clone(), path.clone(), target.tmp.clone());
+        tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+            // the temp file is on disk now and counts in the walk: leave it out
+            let t2 = prepare_without(&d, &p, got, &t)?;
+            std::fs::rename(&t, &t2).map_err(|e| ApiError::Bad(format!("cannot store {p:?}: {e}")))
+        })
+        .await
+        .map_err(|e| ApiError::Bad(e.to_string()))??;
+    }
+    temp.keep();
     st.auth.quota.note(&project, grow);
-    drop(_held);
-    // W&B media become data as well as files
-    // a table is parsed into a JSON tree: a few at a time when big (review r9)
-    let _permit = if body.len() > crate::wandb::BIG_BODY && path.ends_with(".json") { crate::wandb::BIG_PARSE.acquire().await.ok() } else { None };
-    if let Some(rec) = media_record(&path, &body) {
-        // a decoded image or table is written as data too: check and count it like any write
-        let req = IngestRequest::Rows { run: run.clone(), records: vec![rec] };
-        let n = crate::quota::approx_bytes(&req);
-        st.auth.quota.check(&st.auth, &project, n, false, 0).map_err(ApiError::Auth)?;
-        st.ingest.clone().oneshot(req).await.map_err(|e| ApiError::Ingest(crate::IngestError::classify(e)))?;
-        st.auth.quota.note(&project, n);
+    drop(held);
+    let (run, n) = (run.to_string(), got as usize);
+    // W&B media become data as well as files; the decoders are bounded (PNG pixels, table text
+    // [`MAX_TABLE_PARSE`]), so only a small file is read back, and a table is parsed a few at a time (review r9)
+    if media_kind(&path, n) {
+        let _permit = if n > crate::wandb::BIG_BODY { crate::wandb::BIG_PARSE.acquire().await.ok() } else { None };
+        let bytes = {
+            let f = target.full.clone();
+            blocking_io(move || std::fs::read(f)).await?
+        };
+        if let Some(rec) = media_record(&path, &bytes) {
+            // a decoded image or table is written as data too: check and count it like any write
+            let req = IngestRequest::Rows { run: run.clone(), records: vec![rec] };
+            let n = crate::quota::approx_bytes(&req);
+            st.auth.quota.check(&st.auth, &project, n, false, 0).map_err(ApiError::Auth)?;
+            st.ingest.clone().oneshot(req).await.map_err(|e| ApiError::Ingest(crate::IngestError::classify(e)))?;
+            st.auth.quota.note(&project, n);
+        }
     }
     Ok((StatusCode::OK, axum::Json(json!({ "run": run, "path": path, "bytes": n }))).into_response())
+}
+
+/// [`prepare`] for the commit: the same checks with the finished temp file `tmp` left out of the
+/// run's size and count. Returns the final path.
+fn prepare_without(run_dir: &Path, path: &str, len: u64, tmp: &Path) -> Result<PathBuf, ApiError> {
+    let base = run_dir.join("files");
+    let full = base.join(path);
+    if std::fs::symlink_metadata(&full).is_ok_and(|m| !m.is_file()) {
+        return Err(teach(StatusCode::CONFLICT, format!("{path:?} exists and is not a file")));
+    }
+    let old = std::fs::metadata(&full).ok();
+    let (used, count) = dir_usage(&base);
+    let mine = std::fs::metadata(tmp).map_or(0, |m| m.len());
+    if used.saturating_sub(mine).saturating_sub(old.as_ref().map_or(0, |m| m.len())) + len > MAX_RUN_FILES {
+        return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("the run's files would exceed {} MiB", MAX_RUN_FILES >> 20)));
+    }
+    if old.is_none() && count.saturating_sub(1) >= MAX_RUN_FILE_COUNT {
+        return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("a run holds at most {MAX_RUN_FILE_COUNT} files")));
+    }
+    // the parent may not have become a link since the first check
+    match (base.canonicalize(), full.parent().map(Path::canonicalize)) {
+        (Ok(b), Some(Ok(p))) if p.starts_with(&b) => {}
+        _ => return Err(teach(StatusCode::BAD_REQUEST, format!("{path:?} leaves the run's files"))),
+    }
+    Ok(full)
+}
+
+/// Does an upload at `path` of `len` bytes become a data record as well ([`media_record`])?
+fn media_kind(path: &str, len: usize) -> bool {
+    let table = path.starts_with("media/table/") && path.ends_with(".table.json") && len <= MAX_TABLE_PARSE;
+    // a PNG that decodes to the pixel cap is a small file (`Limits`); a bigger one is refused unread
+    let image = path.starts_with("media/images/") && path.ends_with(".png") && len <= MAX_IMAGE_FILE;
+    table || image
+}
+
+/// Largest PNG upload read back for decoding (bytes): the pixel cap's worth of raw data, 16-bit.
+const MAX_IMAGE_FILE: usize = 1 << 20;
+
+/// Headers every served file carries: a download, never a page.
+fn download_headers(r: &mut Response, name: &str) {
+    let hd = r.headers_mut();
+    hd.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    hd.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    hd.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
+    hd.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", if name.is_empty() { "file" } else { name })) {
+        hd.insert(header::CONTENT_DISPOSITION, v);
+    }
 }
 
 /// `GET /api/v1/runs/<run>/files/<path>`: the file as a download. Guarded
 /// like every run read, or by a download URL this server signed for
 /// exactly this path ([`signed_download_url`]).
+///
+/// The file is streamed from disk in [`crate::raw::CHUNK`] pieces, one `pread` per piece
+/// ([`crate::raw::pages`], as the raw route does), so a response holds a chunk whatever the file's
+/// size and however many are open (review r15: the whole file was read into memory, 12 parallel
+/// downloads of a 64 MiB file were an OOM). One `Range` is honoured (206, or 416), with the rules of
+/// the raw route; `Content-Length` is always set, which is also what gives the response its send
+/// deadline ([`crate::serve::deadline_layer`]).
 pub async fn get_file(st: &AppState, full: &str, q: &HashMap<String, String>, h: &HeaderMap) -> Result<Response, ApiError> {
     let Some((run, path)) = split_files(st, full) else {
         // a missing run answers like a present one the caller may not read (review r8)
@@ -368,25 +530,46 @@ pub async fn get_file(st: &AppState, full: &str, q: &HashMap<String, String>, h:
     }
     let dir = st.read.snapshot().runs.get(run).map(|c| c.dir.join("files")).ok_or(ApiError::NotFound)?;
     let full = dir.join(&path);
-    let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+    let (file, len) = tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
         // refuse symlinks and anything outside the store
         let m = std::fs::symlink_metadata(&full)?;
         if !m.is_file() || !full.canonicalize()?.starts_with(dir.canonicalize()?) {
             return Err(std::io::ErrorKind::NotFound.into());
         }
-        std::fs::read(&full)
+        let f = std::fs::File::open(&full)?;
+        // the length of the file we hold, not of the path (a rename may have replaced it)
+        let len = f.metadata()?.len();
+        Ok((f, len))
     })
     .await
     .map_err(|e| ApiError::Bad(e.to_string()))?
     .map_err(|_| ApiError::NotFound)?;
     let name: String = path.rsplit('/').next().unwrap_or("file").chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).collect();
-    let mut r = (StatusCode::OK, bytes).into_response();
-    let hd = r.headers_mut();
-    hd.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
-    hd.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    hd.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", if name.is_empty() { "file" } else { &name })) {
-        hd.insert(header::CONTENT_DISPOSITION, v);
+    // no validator to compare an If-Range with: the whole file, as the RFC has it
+    let range = h.get(header::RANGE).and_then(|v| v.to_str().ok()).filter(|_| !h.contains_key(header::IF_RANGE));
+    let (status, start, end) = match range {
+        Some(v) => {
+            let r = crate::raw::parse_range(v).map_err(|e| teach(StatusCode::BAD_REQUEST, e))?;
+            match crate::raw::resolve_within(r, len, u64::MAX) {
+                crate::raw::Resolved::Part { start, end } => (StatusCode::PARTIAL_CONTENT, start, end),
+                crate::raw::Resolved::Unsatisfiable => {
+                    let mut r = teach(StatusCode::RANGE_NOT_SATISFIABLE, format!("{v:?} starts at or past the end of the file, which is {len} bytes")).into_response();
+                    r.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes */{len}")).expect("ascii"));
+                    download_headers(&mut r, &name);
+                    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                    return Ok(r);
+                }
+            }
+        }
+        None => (StatusCode::OK, 0, len.saturating_sub(1)),
+    };
+    let n = if len == 0 { 0 } else { end - start + 1 };
+    let mut r = Response::new(axum::body::Body::from_stream(crate::raw::pages(if n == 0 { None } else { Some(file) }, start, n)));
+    *r.status_mut() = status;
+    download_headers(&mut r, &name);
+    r.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(n));
+    if status == StatusCode::PARTIAL_CONTENT {
+        r.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{end}/{len}")).expect("ascii"));
     }
     Ok(r)
 }

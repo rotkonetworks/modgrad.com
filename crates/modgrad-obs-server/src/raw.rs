@@ -173,6 +173,12 @@ pub fn parse_range(v: &str) -> Result<ByteRange, String> {
 
 /// Clip `r` to `committed` bytes and to [`MAX_RESPONSE`] from its start.
 pub fn resolve(r: ByteRange, committed: u64) -> Resolved {
+    resolve_within(r, committed, MAX_RESPONSE)
+}
+
+/// Clip `r` to `len` bytes and to `cap` bytes from its start (review r15: the file route's
+/// responses are not paged, `cap` = `u64::MAX`).
+pub fn resolve_within(r: ByteRange, committed: u64, cap: u64) -> Resolved {
     if committed == 0 {
         return Resolved::Unsatisfiable;
     }
@@ -182,7 +188,7 @@ pub fn resolve(r: ByteRange, committed: u64) -> Resolved {
         ByteRange::Suffix(0) => return Resolved::Unsatisfiable,
         ByteRange::Suffix(n) => (committed.saturating_sub(n), committed - 1),
     };
-    Resolved::Part { start, end: end.min(start.saturating_add(MAX_RESPONSE - 1)) }
+    Resolved::Part { start, end: end.min(start.saturating_add(cap - 1)) }
 }
 
 /// `If-None-Match` against `etag` (weak validators compare equal; `*` matches).
@@ -221,7 +227,7 @@ fn cache_policy(st: &AppState, h: &HeaderMap, run: &str) -> &'static str {
 /// `len` bytes of `file` from `start`, in [`CHUNK`]-sized pieces: the only
 /// buffer a response ever holds. A file that comes up short (replaced under
 /// us) aborts the response: a Content-Length lie is worse than a reset.
-fn pages(file: Option<File>, start: u64, len: u64) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
+pub(crate) fn pages(file: Option<File>, start: u64, len: u64) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
     async_stream::try_stream! {
         let Some(file) = file else { return };
         let file = std::sync::Arc::new(file);

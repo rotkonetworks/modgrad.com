@@ -150,7 +150,7 @@ function noteTruncated(e: Entry): void {
   const st = e.store;
   if (!st || !st.truncated() || e.told.truncated) return;
   e.told.truncated = true;
-  post({ type: 'notice', run: e.run, text: `run ${e.run} reached its share of the ${budget >> 20} MiB browser budget at ${st.rows().toLocaleString()} rows (${(st.mem_bytes() / 1048576).toFixed(0)} MiB, ${e.keys.size} series): the rest of it is not read, and its charts show only what was read before. Open fewer series or fewer runs, or raise the budget (localStorage obs-reader-budget).` });
+  post({ type: 'notice', run: e.run, text: `run ${e.run} reached its share of the ${budget >> 20} MiB browser budget at ${st.rows().toLocaleString()} rows (${(st.mem_bytes() / 1048576).toFixed(0)} MiB, ${st.wanted_count()} series): the rest of it is not read, and its charts show only what was read before. Open fewer series or fewer runs, or raise the budget (localStorage obs-reader-budget).` });
 }
 
 interface Page { bytes: Uint8Array; committed: number; epoch: string }

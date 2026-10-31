@@ -78,6 +78,10 @@ pub const MAX_WANTED_KEYS: usize = 256;
 pub const STRETCH_LINES: usize = 16_384;
 pub const STRETCH_ARRAY_LINES: usize = 1_024;
 pub const STRETCH_BYTES: usize = 1 << 20;
+/// A stretch that does not fit the budget is tried again at a quarter of the lines, down to this
+/// many: the estimate counts every line as a row, so the store is cut only when even a stretch this
+/// small cannot fit, which is within this many rows of the real limit.
+pub const STRETCH_MIN_LINES: usize = 64;
 
 /// Events kept (the newest), by count and by text bytes.
 pub const EVENTS_KEEP: usize = 2000;
@@ -735,9 +739,8 @@ impl RunStore {
             Stream::Metrics => {
                 let mut at = 0;
                 while at < chunk.len() && !self.truncated {
-                    let (end, lines) = stretch(&chunk[at..], STRETCH_LINES, usize::MAX);
                     let per_row = 16 + 4 * self.rows.cols.len();
-                    let (take, _) = self.fit(&chunk[at..], end, lines, |_, lines| lines.saturating_mul(per_row));
+                    let (take, _) = self.fit(&chunk[at..], STRETCH_LINES, usize::MAX, |_, lines| lines.saturating_mul(per_row));
                     self.metrics.next += take as u64;
                     self.ingest_metrics(&chunk[at..at + take]);
                     at += take;
@@ -764,11 +767,10 @@ impl RunStore {
             Stream::Arrays => {
                 let mut at = 0;
                 while at < chunk.len() && !self.truncated {
-                    let (end, lines) = stretch(&chunk[at..], STRETCH_ARRAY_LINES, STRETCH_BYTES);
                     // a record's metadata (key, kind, step, shape of at most MAX_SHAPE_DIMS) and, for an
                     // opened key, its data: at most the line's bytes decoded, twice over for the edges
                     let opened = !self.awant.is_empty();
-                    let (take, taken_lines) = self.fit(&chunk[at..], end, lines, |bytes, lines| lines.saturating_mul(128).saturating_add(if opened { bytes.saturating_mul(2) } else { 0 }));
+                    let (take, taken_lines) = self.fit(&chunk[at..], STRETCH_ARRAY_LINES, STRETCH_BYTES, |bytes, lines| lines.saturating_mul(128).saturating_add(if opened { bytes.saturating_mul(2) } else { 0 }));
                     self.arrays.next += take as u64;
                     self.ingest_arrays(&chunk[at..at + take], taken_lines);
                     at += take;
@@ -779,16 +781,26 @@ impl RunStore {
         Ingest::Ok { next: c.next }
     }
 
-    /// How much of `rest[..end]` (a stretch of `lines` lines) fits the budget, given `cost(bytes,
-    /// lines)`, the most the stretch may add: all of it, or the lines that fit. When not all of it,
-    /// the store is truncated. Returns the bytes to take and the lines they hold.
-    fn fit(&mut self, rest: &[u8], end: usize, lines: usize, cost: impl Fn(usize, usize) -> usize) -> (usize, usize) {
+    /// The next stretch of `rest` to take: up to `max_lines` lines and `max_bytes` bytes, tried at a
+    /// quarter of the lines (down to [`STRETCH_MIN_LINES`]) until `cost(bytes, lines)`, the most it
+    /// may add, fits the budget. When even the smallest does not, the store is truncated and the
+    /// lines that do fit are taken (possibly none). Returns the bytes to take and the lines in them.
+    fn fit(&mut self, rest: &[u8], max_lines: usize, max_bytes: usize, cost: impl Fn(usize, usize) -> usize) -> (usize, usize) {
         let room = self.budget.saturating_sub(self.mem_bytes());
-        if cost(end, lines) <= room {
-            return (end, lines);
+        let mut cap = max_lines;
+        loop {
+            let (end, lines) = stretch(rest, cap, max_bytes);
+            if cost(end, lines) <= room {
+                return (end, lines);
+            }
+            if cap <= STRETCH_MIN_LINES {
+                break;
+            }
+            cap = (cap / 4).max(STRETCH_MIN_LINES);
         }
         self.truncated = true;
         // the longest prefix of whole lines that fits (a line is costed whole: bytes and one line)
+        let end = stretch(rest, STRETCH_MIN_LINES, max_bytes).0;
         let (mut take, mut n) = (0, 0);
         for nl in rest[..end].iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i + 1) {
             if cost(nl, n + 1) > room {
@@ -1395,7 +1407,7 @@ mod tests {
 
     /// Review r14-05: a history in descending (or shuffled) step order is merged by sort, not by
     /// inserting each row at the front. 400k rows must take well under a second in a release build
-    /// (it was 19 s); the bound here is generous for a debug build. The columns equal the reference.
+    /// (it was 19 s); the bound here is generous for a debug build (0.1 s release; the old code took 18.6 s). The columns equal the reference.
     #[test]
     fn descending_and_shuffled_steps_are_n_log_n() {
         let n = 400_000u64;
@@ -1405,7 +1417,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         feed(&mut s, desc.as_bytes(), |_| 1 << 20);
         let took = t0.elapsed();
-        assert!(took.as_secs_f64() < 20.0, "400k descending rows took {took:?}");
+        assert!(took.as_secs_f64() < 5.0, "400k descending rows took {took:?}");
         assert_eq!(s.n_rows(), n as usize);
         assert!(s.steps().windows(2).all(|w| w[0] < w[1]), "steps are sorted");
         assert_eq!(s.steps()[0], 1);

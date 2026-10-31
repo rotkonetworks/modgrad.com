@@ -146,6 +146,11 @@ impl RunStore {
         self.inner.wants(key)
     }
 
+    /// Columns this store materialises.
+    pub fn wanted_count(&self) -> usize {
+        self.inner.wanted_keys().len()
+    }
+
     /// Wanted keys refused past the per-store cap.
     pub fn refused_keys(&self) -> usize {
         self.inner.refused_keys()

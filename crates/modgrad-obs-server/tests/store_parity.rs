@@ -209,5 +209,5 @@ async fn descending_steps_equal_the_history_endpoint_and_are_fast() {
     feed(&mut big, Stream::Metrics, text.as_bytes(), &mut rng, 1 << 20);
     let took = t0.elapsed();
     assert_eq!(big.n_rows(), 300_000);
-    assert!(took.as_secs_f64() < 15.0, "300k descending rows took {took:?}");
+    assert!(took.as_secs_f64() < 5.0, "300k descending rows took {took:?}");
 }

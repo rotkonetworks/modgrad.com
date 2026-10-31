@@ -22,7 +22,7 @@ use modgrad_obs::mcp::Server;
 use modgrad_obs::mcp::store::RemoteStore;
 use serde_json::{Value, json};
 
-pub async fn post_mcp(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> Response {
+pub async fn post_mcp(AxState(st): AxState<AppState>, peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>, h: HeaderMap, body: Bytes) -> Response {
     let Some(internal) = st.mcp_self.clone() else { return StatusCode::NOT_FOUND.into_response() };
     let msg: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -30,11 +30,14 @@ pub async fn post_mcp(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes)
     };
     let token = crate::v1::bearer(&h);
     let public = st.base_url(&h);
+    // the tool calls below reach this server over loopback: they carry the caller's address so
+    // each agent has its own per-client limits (review r4b: all agents shared 127.0.0.1's)
+    let client = crate::portal::client_ip(peer.map(|c| c.0), &h);
     let reply = tokio::task::spawn_blocking(move || {
         let server = Server::new(Box::new(RemoteStore::new(&internal, token)));
         // URLs in tool output (board links, the store description) name the
         // loopback address; show the caller the address it used instead
-        let mut r = server.handle(&msg);
+        let mut r = modgrad_obs::net::with_forwarded_for(&client, || server.handle(&msg));
         if let Some(v) = r.as_mut() {
             fix_urls(v, &internal, &public);
         }

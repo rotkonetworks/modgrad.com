@@ -111,7 +111,7 @@ pub async fn serve(ep: quinn::Endpoint, app: Router) {
                     Ok(Some(resolver)) => {
                         let app = app.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle(resolver, app).await {
+                            if let Err(e) = handle(resolver, app, remote).await {
                                 tracing::debug!(%remote, "h3 request: {e}");
                             }
                         });
@@ -129,7 +129,7 @@ pub async fn serve(ep: quinn::Endpoint, app: Router) {
 
 type Resolver = h3::server::RequestResolver<h3_quinn::Connection, Bytes>;
 
-async fn handle(resolver: Resolver, app: Router) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn handle(resolver: Resolver, app: Router, remote: std::net::SocketAddr) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (req, mut stream) = resolver.resolve_request().await?;
     let (mut parts, ()) = req.into_parts();
     let mut body = BytesMut::new();
@@ -155,6 +155,9 @@ async fn handle(resolver: Resolver, app: Router) -> Result<(), Box<dyn std::erro
         parts.headers.insert(header::HOST, a);
     }
     parts.headers.entry("x-forwarded-proto").or_insert(HeaderValue::from_static("https"));
+    // the QUIC peer is the client: per-client limits key on it, as on HTTP/1 (review r4b: HTTP/3
+    // requests had no address, so the limits were spoofable or shared by every HTTP/3 client)
+    parts.extensions.insert(axum::extract::ConnectInfo(remote));
     let resp = app.oneshot(Request::from_parts(parts, Body::from(body.freeze()))).await.unwrap_or_else(|e| match e {});
     let (mut rparts, mut rbody) = resp.into_parts();
     for h in [header::CONNECTION, header::TRANSFER_ENCODING, header::UPGRADE] {

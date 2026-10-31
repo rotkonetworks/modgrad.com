@@ -42,6 +42,43 @@ pub const DOWNLOAD_TTL: f64 = 3600.0;
 const MAX_IMAGE_ELEMS: usize = 262_144;
 /// A table event's text cap (as the Python client).
 const MAX_TABLE_TEXT: usize = 64 << 10;
+/// Largest table upload also turned into a data record (bigger ones are
+/// stored as files only: parsing is the cost, not the text kept).
+const MAX_TABLE_PARSE: usize = 4 << 20;
+/// Most files under one run's `files/`.
+pub const MAX_RUN_FILE_COUNT: usize = 10_000;
+
+/// One upload at a time per project: the size, count and quota checks and
+/// the write happen under it, so parallel uploads cannot each pass a check
+/// that only one of them fits.
+fn project_lock(project: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut m = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > 10_000 {
+        m.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
+    }
+    m.entry(project.to_string()).or_default().clone()
+}
+
+/// (bytes, files) under `d`.
+fn dir_usage(d: &Path) -> (u64, usize) {
+    let (mut n, mut count) = (0, 0);
+    let mut stack = vec![d.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&p) else { continue };
+        for e in rd.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(t) if t.is_file() => {
+                    n += e.metadata().map(|m| m.len()).unwrap_or(0);
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    (n, count)
+}
 
 const EX_FILES: &str = r#"curl -X PUT "$OBS/api/v1/runs/my-project/my-run/files/ckpt/best.pt" -H "Authorization: Bearer $MODGRAD_TOKEN" --data-binary @best.pt"#;
 
@@ -173,21 +210,6 @@ fn verify_sig(purpose: Purpose, run: &str, path: &str, q: &HashMap<String, Strin
     ring::hmac::verify(key(), &sig_msg(purpose, run, path, exp), &bytes).map_err(|_| denied())
 }
 
-fn dir_size(d: &Path) -> u64 {
-    let mut n = 0;
-    let mut stack = vec![d.to_path_buf()];
-    while let Some(p) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&p) else { continue };
-        for e in rd.flatten() {
-            match e.file_type() {
-                Ok(t) if t.is_dir() => stack.push(e.path()),
-                Ok(t) if t.is_file() => n += e.metadata().map(|m| m.len()).unwrap_or(0),
-                _ => {}
-            }
-        }
-    }
-    n
-}
 
 /// Write `bytes` to `<run dir>/files/<path>` (temp file + rename), refusing
 /// anything that would leave the run's files directory.
@@ -206,12 +228,18 @@ fn store(run_dir: &Path, path: &str, bytes: &[u8]) -> Result<PathBuf, ApiError> 
     if std::fs::symlink_metadata(&full).is_ok_and(|m| !m.is_file()) {
         return Err(teach(StatusCode::CONFLICT, format!("{path:?} exists and is not a file")));
     }
-    let old = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
-    if dir_size(&base).saturating_sub(old) + bytes.len() as u64 > MAX_RUN_FILES {
+    let old = std::fs::metadata(&full).ok();
+    let (used, count) = dir_usage(&base);
+    if used.saturating_sub(old.as_ref().map_or(0, |m| m.len())) + bytes.len() as u64 > MAX_RUN_FILES {
         return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("the run's files would exceed {} MiB", MAX_RUN_FILES >> 20)));
     }
+    if old.is_none() && count >= MAX_RUN_FILE_COUNT {
+        return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("a run holds at most {MAX_RUN_FILE_COUNT} files")));
+    }
     let name = full.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let tmp = parent.join(format!(".{name}.tmp{}", std::process::id()));
+    // unique per write: two uploads of one path never share a temp file
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = parent.join(format!(".{name}.tmp{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &full)).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         ApiError::Bad(format!("cannot store {path:?}: {e}"))
@@ -242,6 +270,8 @@ pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h:
     }
     let dir = st.read.snapshot().runs.get(run).map(|c| c.dir.clone()).ok_or(ApiError::NotFound)?;
     let project = crate::account::project_of(run).to_string();
+    let lock = project_lock(&project);
+    let _held = lock.lock().await;
     st.auth.quota.check(&st.auth, &project, body.len() as u64, false, 0).map_err(ApiError::Auth)?;
     let (run, n) = (run.to_string(), body.len());
     let p2 = path.clone();
@@ -249,6 +279,7 @@ pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h:
     let b2 = body.clone();
     tokio::task::spawn_blocking(move || store(&d2, &p2, &b2)).await.map_err(|e| ApiError::Bad(e.to_string()))??;
     st.auth.quota.note(&project, n as u64);
+    drop(_held);
     // W&B media become data as well as files
     if let Some(rec) = media_record(&path, &body) {
         st.ingest.clone().oneshot(IngestRequest::Rows { run: run.clone(), records: vec![rec] }).await.map_err(|e| ApiError::Ingest(crate::IngestError::classify(e)))?;
@@ -305,6 +336,9 @@ fn media_key_step(rel: &str, suffix: &str) -> Option<(String, u64)> {
 /// `media/images/<key>_<step>_<h>.png` an image tensor under `<key>`.
 pub fn media_record(path: &str, body: &[u8]) -> Option<Record> {
     if let Some((key, step)) = path.strip_prefix("media/table/").and_then(|r| media_key_step(r, ".table.json")) {
+        if body.len() > MAX_TABLE_PARSE {
+            return None;
+        }
         let v: Value = serde_json::from_slice(body).ok()?;
         let mut t = json!({ "columns": v.get("columns").cloned().unwrap_or(json!([])), "data": v.get("data").cloned().unwrap_or(json!([])) });
         let mut text = format!("table {key} {t}");

@@ -714,7 +714,14 @@ async fn passkey_register_verify(AxState(st): AxState<AppState>, h: HeaderMap, b
     let origin = origin(&st, &h);
     let key = crate::webauthn::verify_registration(&cdj, &att, &challenge, &rp_id(&origin), &origin).map_err(webauthn_err)?;
     let label = v.get("label").and_then(Value::as_str).map(|l| l.chars().filter(|c| !c.is_control()).take(100).collect());
-    finish(&st, &h, me, CredKind::Passkey { cred_id: B64.encode(&key.cred_id), public_key: B64.encode(&key.public_key_cose), alg: key.alg, sign_count: key.sign_count, label })
+    let kind = CredKind::Passkey { cred_id: B64.encode(&key.cred_id), public_key: B64.encode(&key.public_key_cose), alg: key.alg, sign_count: key.sign_count, label };
+    // a registration makes a new credential; one whose id is already registered (to anyone) is
+    // refused, never treated as a sign-in to its holder (review r5: credential ids are not
+    // secret, and the stored key was never compared, so this signed a stranger in to the owner)
+    if st.auth.cred_registered(&kind) {
+        return Err(perr(StatusCode::CONFLICT, "cred_taken", "this passkey is already registered; sign in with it instead"));
+    }
+    finish(&st, &h, me, kind)
 }
 
 async fn passkey_login_options(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAddr>>, h: HeaderMap) -> PResult {

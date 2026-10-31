@@ -257,6 +257,11 @@ impl Auth {
         Ok(id)
     }
 
+    /// Is a credential with this key (its id) on any account?
+    pub fn cred_registered(&self, kind: &CredKind) -> bool {
+        self.db.read().unwrap().holder(&kind.key()).is_some()
+    }
+
     /// [`Auth::readable`] for one run: a run token also reads its own run.
     pub fn readable_run(&self, run: &str, v: &Viewer) -> Access {
         if matches!(&v.cred, Cred::Run(r) if r == run) {

@@ -539,6 +539,13 @@ async fn passkey_registers_and_signs_in_over_http() {
     assert_eq!(r["created"], true);
     let id = r["account"]["id"].as_str().unwrap().to_string();
     assert!(set_cookie(&h).is_some());
+    // the same credential id registered again (here by a stranger, signed out, with their own key
+    // material) is refused, never a sign-in to its owner (review r5)
+    let (_, _, o2) = call(&t, "POST", "/api/v1/auth/passkey/register/options", Req::default(), Value::Null).await;
+    let reg2 = json!({ "id": b64e(&cred_id), "rawId": b64e(&cred_id), "response": { "clientDataJSON": b64e(&cd("webauthn.create", &o2["challenge"])), "attestationObject": b64e(&att) } });
+    let (c, h2, r2) = call(&t, "POST", "/api/v1/auth/passkey/register/verify", Req::default(), reg2).await;
+    assert_eq!((c, r2["code"].as_str()), (StatusCode::CONFLICT, Some("cred_taken")), "{r2}");
+    assert!(set_cookie(&h2).is_none(), "no session for the owner's account");
 
     let login = |count: u32, ch: Value| {
         let cdj = cd("webauthn.get", &ch);

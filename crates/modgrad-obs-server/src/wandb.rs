@@ -112,9 +112,13 @@ pub(crate) fn token_project(c: &Cred) -> String {
     }
 }
 
-/// One run-id segment from a W&B name: `[A-Za-z0-9_.-]`, others become `-`.
+/// One run-id segment from a W&B name: `[A-Za-z0-9_.-]`, others become `-`;
+/// never a dotfile (a leading `.` becomes `-`).
 pub(crate) fn seg(s: &str) -> String {
-    let o: String = s.trim().chars().take(128).map(|c| if c.is_ascii_alphanumeric() || "_.-".contains(c) { c } else { '-' }).collect();
+    let mut o: String = s.trim().chars().take(128).map(|c| if c.is_ascii_alphanumeric() || "_.-".contains(c) { c } else { '-' }).collect();
+    if o.starts_with('.') && o != "." && o != ".." {
+        o.replace_range(..1, "-");
+    }
     match o.as_str() {
         "" | "." | ".." => "-".into(),
         _ => o,
@@ -674,7 +678,8 @@ async fn graphql(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> R
     let base = st.base_url(&h);
     let me = token_project(&c.cred);
     let query = q.get("query").and_then(Value::as_str).unwrap_or("");
-    tracing::debug!(op = %op, vars = %v, "wandb: GraphQL");
+    // the operation and its size, not its variables (whole configs, notes)
+    tracing::debug!(op = %op, var_bytes = v.to_string().len(), "wandb: GraphQL");
     let data: R<Value> = match op.as_str() {
         "Viewer" => Ok(json!({ "viewer": { "id": b64id("User", &me), "entity": me, "username": me, "email": null, "flags": "{}", "teams": { "edges": [] } } })),
         "GetDefaultEntity" => Ok(json!({ "viewer": { "id": b64id("User", &me), "entity": me } })),

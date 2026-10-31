@@ -190,7 +190,8 @@ root; `GET /api/v1` (`v1_api.txt`) lists the routes. In short:
   a consistent copy for backups. Rollback to a server older than this
   store: it sees no `.obs-auth.json` and starts empty, so rename
   `.obs-auth.json.migrated` back first (changes made since the import are
-  then lost).
+  then lost, and so are revocations: tokens and sessions revoked since the
+  import work again; rotate them after such a rollback).
 - An account holds credentials of four kinds (`ssh`, `email`, `zafu`,
   `passkey`). Linking rule: signed in + unknown credential -> added;
   credential of another account -> 409 `cred_taken`; signed out + unknown ->

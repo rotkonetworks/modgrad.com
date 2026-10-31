@@ -46,6 +46,9 @@ impl Meta {
             // (which SQLite gives the database file's mode) are private too
             create_private(&path)?;
         }
+        // private whatever created it (a restore, a copy, an older build)
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         let conn = Connection::open(&path).map_err(sql)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -134,7 +137,13 @@ impl Meta {
     /// A consistent copy of the database at `to` (for backups): `VACUUM INTO`.
     pub fn snapshot(&self, to: &Path) -> io::Result<()> {
         let conn = self.conn.lock().unwrap();
+        if !to.exists() {
+            create_private(to)?;
+            std::fs::remove_file(to)?; // VACUUM INTO wants no file; the mode below is what counts
+        }
         conn.execute("VACUUM INTO ?1", params![to.to_string_lossy()]).map_err(sql)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(to, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         Ok(())
     }
 }

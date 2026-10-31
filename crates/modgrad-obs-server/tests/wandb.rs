@@ -208,7 +208,9 @@ async fn auth_is_required_and_scoped() {
     // a name that tries to leave the project is one segment
     let (c, r) = gql(&a, &a.p, "UpsertBucket", json!({ "name": "../../q/x", "project": "p" })).await;
     assert_eq!(c, StatusCode::OK, "{r}");
-    assert_eq!(r["data"]["upsertBucket"]["bucket"]["name"], "..-..-q-x");
+    // ...and never a dotfile directory on disk (review r1)
+    assert_eq!(r["data"]["upsertBucket"]["bucket"]["name"], "-.-..-q-x");
+    assert!(a.root.join("runs/p/-.-..-q-x").is_dir());
     assert!(!a.root.join("runs/q").exists());
     // unsupported operations are GraphQL errors, not empty successes
     let (c, r) = gql(&a, &a.p, "DeleteRun", json!({})).await;

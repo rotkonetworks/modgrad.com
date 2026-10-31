@@ -60,7 +60,9 @@ def request(method: str, url: str, body: Any = None, token: Optional[str] = None
     if data is not None:
         req.add_header("Content-Type", "application/json")
     if token:
-        req.add_header("Authorization", "Bearer " + token)
+        # unredirected: urllib copies ordinary headers onto a redirect, which
+        # would hand the token to whatever host the redirect names
+        req.add_unredirected_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return Resp(r.status, r.read())
@@ -83,7 +85,9 @@ def put_file(server: str, run: str, name: str, path: str, token: Optional[str], 
     req.add_header("User-Agent", USER_AGENT)
     req.add_header("Content-Type", "application/octet-stream")
     if token:
-        req.add_header("Authorization", "Bearer " + token)
+        # unredirected: urllib copies ordinary headers onto a redirect, which
+        # would hand the token to whatever host the redirect names
+        req.add_unredirected_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return Resp(r.status, r.read())

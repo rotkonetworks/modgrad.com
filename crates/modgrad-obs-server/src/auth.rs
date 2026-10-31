@@ -661,6 +661,11 @@ impl Auth {
     /// new key gets an auto account that holds it and owns its project
     /// (public, like every anonymous project). A key added on the web and
     /// not yet confirmed is refused ([`AuthError::Unconfirmed`]).
+    /// Does the SSH key still lead to `project` (not removed, its account not deleted)?
+    pub fn ssh_key_routes_to(&self, fingerprint: &str, project: &str) -> bool {
+        self.db.read().unwrap().ssh_keys.get(fingerprint).is_some_and(|p| p == project)
+    }
+
     /// Has this SSH key been seen (a project, or an account credential)?
     pub fn ssh_key_known(&self, fingerprint: &str) -> bool {
         let db = self.db.read().unwrap();

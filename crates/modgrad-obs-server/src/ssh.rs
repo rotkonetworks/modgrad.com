@@ -261,6 +261,14 @@ impl Handler for Conn {
             reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
             return Ok(());
         };
+        // looked up at sign-in; checked again per channel: a key removed on the web (or whose
+        // account was deleted) must not keep a connection's access (review r4b)
+        if let Some(p) = &project
+            && !self.door.st.auth.ssh_key_routes_to(&fp, p)
+        {
+            reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+            return Ok(());
+        }
         if self.channels.fetch_add(1, Ordering::Relaxed) >= self.door.cfg.max_channels {
             self.channels.fetch_sub(1, Ordering::Relaxed);
             reply.reject(ChannelOpenFailure::ResourceShortage).await;
@@ -326,8 +334,12 @@ impl Door {
     /// Through [`crate::Authed`] as the key's project. Overload and timeouts
     /// are retried a few times: an HTTP client retries a 503 itself, but
     /// nobody is there to retry for a pipe.
-    async fn ingest_retry(&self, project: &str, req: IngestRequest) -> Result<AuthedResponse, String> {
+    async fn ingest_retry(&self, fp: &str, project: &str, req: IngestRequest) -> Result<AuthedResponse, String> {
         use crate::http::ApiError;
+        // the key may have been removed (or its account deleted) since this connection signed in
+        if !self.st.auth.ssh_key_routes_to(fp, project) {
+            return Err("this SSH key no longer belongs to the project (it was removed); reconnect".into());
+        }
         let mut wait = Duration::from_millis(200);
         for attempt in 1.. {
             let e = match self.st.authed().oneshot(AuthedRequest { token: None, cred: Some(Cred::Project(project.to_string())), req: req.clone() }).await {
@@ -422,7 +434,7 @@ async fn run_channel(door: &Door, mut ch: Channel<Msg>, fp: &str, line: &str, pr
         (_, ["login"]) => login(door, &ch, fp, line).await,
         (_, ["help" | "-h" | "--help" | "usage"]) => out(door, &ch, door.usage()).await.map(|_| 0),
         _ if project.is_none() => err(door, &ch, format!("modgrad: {}\n", crate::AuthError::Unconfirmed)).await.map(|_| 1),
-        _ => run_verb(door, &mut ch, project.unwrap_or_default(), command.is_none(), pty, &words).await,
+        _ => run_verb(door, &mut ch, fp, project.unwrap_or_default(), command.is_none(), pty, &words).await,
     };
     // a gone channel just drops (no exit status to deliver)
     if let Ok(code) = code {
@@ -431,14 +443,14 @@ async fn run_channel(door: &Door, mut ch: Channel<Msg>, fp: &str, line: &str, pr
 }
 
 /// The verbs that need the key's project.
-async fn run_verb(door: &Door, ch: &mut Channel<Msg>, project: &str, no_command: bool, pty: bool, words: &[&str]) -> Exit {
+async fn run_verb(door: &Door, ch: &mut Channel<Msg>, fp: &str, project: &str, no_command: bool, pty: bool, words: &[&str]) -> Exit {
     let ch_ref = &*ch;
     match (no_command, words) {
         // an interactive login (`ssh <server>` from a terminal) is not a log
         (true, _) if pty => err(door, ch_ref, door.usage().replace('\n', "\r\n")).await.map(|_| 0),
-        (_, []) => ingest(door, ch, project, None).await,
-        (_, ["run"]) => ingest(door, ch, project, None).await,
-        (_, ["run", name]) => ingest(door, ch, project, Some(name)).await,
+        (_, []) => ingest(door, ch, fp, project, None).await,
+        (_, ["run"]) => ingest(door, ch, fp, project, None).await,
+        (_, ["run", name]) => ingest(door, ch, fp, project, Some(name)).await,
         (_, ["token"]) => token(door, ch_ref, project).await,
         (_, ["runs"]) => runs(door, ch_ref, project).await,
         (_, ["tail", run]) => tail(door, ch_ref, project, run).await,
@@ -507,14 +519,14 @@ impl Lines {
 /// A verb's exit status, or [`Gone`].
 type Exit = Result<u32, Gone>;
 
-async fn ingest(door: &Door, ch: &mut Channel<Msg>, project: &str, name: Option<&str>) -> Exit {
+async fn ingest(door: &Door, ch: &mut Channel<Msg>, fp: &str, project: &str, name: Option<&str>) -> Exit {
     let name = name.map(String::from).unwrap_or_else(|| crate::v1::auto_name(modgrad_obs::now_unix(), &crate::v1::suffix()));
     let Some(id) = run_id(project, &name) else {
         err(door, ch, format!("modgrad: bad run name {name:?}: use 1-2 '/'-separated parts of [A-Za-z0-9_.-]\n")).await?;
         return Ok(2);
     };
     let create = IngestRequest::CreateRun { name: id.clone(), project: None, config: json!({}), meta: Some(json!({ "via": "ssh" })) };
-    let run = match door.ingest_retry(project, create).await {
+    let run = match door.ingest_retry(fp, project, create).await {
         Ok(a) => a.run,
         Err(e) => {
             err(door, ch, format!("modgrad: cannot create run {id}: {e}\n")).await?;
@@ -534,8 +546,8 @@ async fn ingest(door: &Door, ch: &mut Channel<Msg>, project: &str, name: Option<
             }
             Some(ChannelMsg::Eof) => {
                 lines.flush(&mut recs);
-                send_rows(door, ch, project, &run, recs, &mut warned).await?;
-                if let Err(e) = door.ingest_retry(project, IngestRequest::Finish { run: run.clone(), summary: json!({ "exit_code": 0 }) }).await {
+                send_rows(door, ch, fp, project, &run, recs, &mut warned).await?;
+                if let Err(e) = door.ingest_retry(fp, project, IngestRequest::Finish { run: run.clone(), summary: json!({ "exit_code": 0 }) }).await {
                     err(door, ch, format!("modgrad: could not finish {run}: {e}\n")).await?;
                 }
                 return Ok(0);
@@ -544,15 +556,15 @@ async fn ingest(door: &Door, ch: &mut Channel<Msg>, project: &str, name: Option<
             Some(ChannelMsg::Close) | None => return Err(Gone),
             _ => {}
         }
-        send_rows(door, ch, project, &run, recs, &mut warned).await?;
+        send_rows(door, ch, fp, project, &run, recs, &mut warned).await?;
     }
 }
 
-async fn send_rows(door: &Door, ch: &Channel<Msg>, project: &str, run: &str, records: Vec<Record>, warned: &mut bool) -> Result<(), Gone> {
+async fn send_rows(door: &Door, ch: &Channel<Msg>, fp: &str, project: &str, run: &str, records: Vec<Record>, warned: &mut bool) -> Result<(), Gone> {
     if records.is_empty() {
         return Ok(());
     }
-    if let Err(e) = door.ingest_retry(project, IngestRequest::Rows { run: run.to_string(), records }).await {
+    if let Err(e) = door.ingest_retry(fp, project, IngestRequest::Rows { run: run.to_string(), records }).await {
         // tell the user once; their output keeps flowing either way
         if !std::mem::replace(warned, true) {
             err(door, ch, format!("modgrad: rows not stored: {e}\n")).await?;

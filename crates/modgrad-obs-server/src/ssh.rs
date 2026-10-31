@@ -591,7 +591,7 @@ async fn token(door: &Door, ch: &Channel<Msg>, project: &str) -> Exit {
 
 async fn runs(door: &Door, ch: &Channel<Msg>, project: &str) -> Exit {
     let prefix = format!("{project}/");
-    let list = match door.st.read.clone().oneshot(ReadRequest::ListRuns { filter: Some(prefix.clone()) }).await {
+    let list = match door.st.read.clone().oneshot(ReadRequest::ListRuns { filter: Some(prefix.clone()), only: None }).await {
         Ok(ReadResponse::Runs(r)) => r,
         Ok(_) => Vec::new(),
         Err(e) => {

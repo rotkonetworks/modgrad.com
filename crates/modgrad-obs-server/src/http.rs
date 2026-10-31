@@ -306,6 +306,10 @@ async fn finish(AxState(st): AxState<AppState>, Path(run): Path<String>, body: O
 
 // ------------------------------------------------------------ read routes
 
+/// Runs one index response lists: in one project, and across projects.
+pub const MAX_INDEX_PROJECT: usize = 2000;
+pub const MAX_INDEX_ALL: usize = 200;
+
 pub(crate) async fn index(AxState(st): AxState<AppState>, Query(q): Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
     // anonymous projects are listed only when asked for by name (their board
     // URL) or by a project token, which scopes the list to its project
@@ -326,10 +330,22 @@ pub(crate) async fn index(AxState(st): AxState<AppState>, Query(q): Query<HashMa
         };
         listed && st.auth.readable_run(id, &viewer).ok()
     };
+    // pick the runs from the snapshot first (names only), so nothing that will not be shown is
+    // loaded; a listing across projects is capped (review r3b: it parsed every run on the server)
     let filter = q.get("filter").cloned().or_else(|| project.as_ref().map(|p| format!("{p}/")));
-    match read(&st, ReadRequest::ListRuns { filter }).await? {
+    let snap = st.read.snapshot();
+    let mut ids: Vec<String> = snap.runs.keys().filter(|id| filter.as_deref().is_none_or(|f| id.contains(f)) && keep(&json!({ "id": id }))).cloned().collect();
+    let total = ids.len();
+    let cap = if project.is_some() { MAX_INDEX_PROJECT } else { MAX_INDEX_ALL };
+    if ids.len() > cap {
+        // the most recently written ones
+        ids.sort_by_key(|id| std::cmp::Reverse(snap.runs[id].committed.iter().sum::<u64>()));
+        ids.truncate(cap);
+        ids.sort();
+    }
+    match read(&st, ReadRequest::ListRuns { filter: None, only: Some(ids) }).await? {
         ReadResponse::Runs(runs) => {
-            let runs: Vec<Value> = runs.into_iter().filter(keep).collect(); ok_json(json!({ "generated_unix": modgrad_obs::now_unix(), "runs": runs, "errors": [], "server": true, "project": project, "dev": st.auth.dev() }))
+            ok_json(json!({ "generated_unix": modgrad_obs::now_unix(), "runs": runs, "total": total, "errors": [], "server": true, "project": project, "dev": st.auth.dev() }))
         }
         _ => Err(ApiError::NotFound),
     }

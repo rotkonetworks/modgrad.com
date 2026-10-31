@@ -16,9 +16,11 @@ use tokio::sync::watch;
 
 #[derive(Debug, Clone)]
 pub enum ReadRequest {
-    /// Index entries (same schema as the static `index.json` runs), runs
-    /// whose name contains `filter`.
-    ListRuns { filter: Option<String> },
+    /// Index entries (same schema as the static `index.json` runs): exactly
+    /// the runs in `only` (those that exist), else the runs whose name
+    /// contains `filter`. Callers pick the runs from the snapshot first
+    /// (cheap) so nothing they will not show is loaded.
+    ListRuns { filter: Option<String>, only: Option<Vec<String>> },
     Config(String),
     Summary(String),
     /// Rows with `range.start <= step < range.end`, every `stride`-th row
@@ -99,20 +101,45 @@ fn commit<'a>(snap: &'a Snapshot, run: &str) -> Result<&'a RunCommit, ReadError>
     snap.runs.get(run).ok_or_else(|| ReadError::UnknownRun(run.to_string()))
 }
 
+/// A run's index entry, cached until its files change: its committed
+/// lengths, finished flag, config/summary/samples sizes and times. Building
+/// one parses the whole run, so a listing must not rebuild unchanged runs on
+/// every request (review r3b).
+fn index_entry(name: &str, c: &RunCommit) -> Result<Value, ReadError> {
+    type Key = ([u64; 3], bool, [Option<(u64, std::time::SystemTime)>; 3]);
+    // keyed by the run's directory: several servers in one process (tests) never share an entry
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Key, Value)>>> = std::sync::OnceLock::new();
+    let stamp = |f: &str| std::fs::metadata(c.dir.join(f)).ok().and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
+    let key: Key = (c.committed, c.finished, [stamp("config.json"), stamp("summary.json"), stamp("samples.jsonl")]);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((k, v)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&c.dir) {
+        if *k == key {
+            return Ok(v.clone());
+        }
+    }
+    let rd = load(c)?;
+    let rel = format!("runs/{name}");
+    let source = modgrad_obs::export::source_of(&rd, Some(name));
+    let mut entry = modgrad_obs::export::build_run(&rd, &rel, &source).0;
+    entry["n_samples"] = serde_json::json!(modgrad_obs::count_samples(&c.dir));
+    let mut m = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > 20_000 {
+        m.clear();
+    }
+    m.insert(c.dir.clone(), (key, entry.clone()));
+    Ok(entry)
+}
+
 fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
     match req {
-        ReadRequest::ListRuns { filter } => {
-            let mut out = Vec::new();
-            for (name, c) in &snap.runs {
-                if filter.as_deref().is_some_and(|f| !name.contains(f)) {
-                    continue;
-                }
-                let rd = load(c)?;
-                let rel = format!("runs/{name}");
-                let source = modgrad_obs::export::source_of(&rd, Some(name));
-                let mut entry = modgrad_obs::export::build_run(&rd, &rel, &source).0;
-                entry["n_samples"] = serde_json::json!(modgrad_obs::count_samples(&c.dir));
-                out.push(entry);
+        ReadRequest::ListRuns { filter, only } => {
+            let names: Vec<&String> = match &only {
+                Some(ids) => ids.iter().filter(|n| snap.runs.contains_key(*n)).collect(),
+                None => snap.runs.keys().filter(|n| filter.as_deref().is_none_or(|f| n.contains(f))).collect(),
+            };
+            let mut out = Vec::with_capacity(names.len());
+            for name in names {
+                out.push(index_entry(name, &snap.runs[name])?);
             }
             Ok(ReadResponse::Runs(out))
         }

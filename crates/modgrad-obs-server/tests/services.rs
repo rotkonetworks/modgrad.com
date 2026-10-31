@@ -59,7 +59,7 @@ async fn state_and_read_oneshot() {
     let ReadResponse::Summary(Some(s)) = read.clone().oneshot(ReadRequest::Summary("proj/a".into())).await.unwrap() else { panic!() };
     assert_eq!(s["summary"]["best"], 1.0);
     assert_eq!(s["summary"]["loss"], 1.0);
-    let ReadResponse::Runs(runs) = read.clone().oneshot(ReadRequest::ListRuns { filter: None }).await.unwrap() else { panic!() };
+    let ReadResponse::Runs(runs) = read.clone().oneshot(ReadRequest::ListRuns { filter: None, only: None }).await.unwrap() else { panic!() };
     assert_eq!(runs[0]["id"], "proj/a");
     assert_eq!(runs[0]["config"]["d"], 8);
     assert!(matches!(read.clone().oneshot(ReadRequest::Config("nope".into())).await, Err(ReadError::UnknownRun(_))));

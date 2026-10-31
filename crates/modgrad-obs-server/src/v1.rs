@@ -571,18 +571,33 @@ impl Filter {
 
 /// Also drops runs of private projects the viewer cannot read, checked per
 /// message (a project may turn private while a stream is open).
-fn sse(st: &AppState, filter: Filter, viewer: crate::account::Viewer) -> Response {
+fn sse(st: &AppState, filter: Filter, h: &HeaderMap, slot: crate::portal::StreamSlot) -> Response {
     use tokio::sync::broadcast::error::RecvError;
+    let viewer = crate::portal::viewer(st, h);
     let mut rx = st.live.subscribe(); // before hello, so nothing falls in between
     let auth = st.auth.clone();
-    let filter = move |r: &str| filter.keeps(r) && auth.readable_run(r, &viewer).ok();
+    let v2 = viewer.clone();
+    let filter = move |r: &str| filter.keeps(r) && auth.readable_run(r, &v2).ok();
     let f2 = filter.clone();
     let hello = st.live.hello(&move |r: &str| f2(r));
+    // the credential the stream was opened with is checked again as it runs: a revoked token or
+    // an ended session closes it (review r3b: it kept streaming a private project)
+    let (st2, h2) = (st.clone(), h.clone());
+    let still = move || crate::portal::viewer(&st2, &h2) == viewer;
     let stream = async_stream::stream! {
+        let _slot = slot;
+        let mut checked = std::time::Instant::now();
         yield Ok::<Event, std::convert::Infallible>(Event::default().event("hello").data(hello.to_string()));
         loop {
             match rx.recv().await {
                 Ok(m) => {
+                    if checked.elapsed() > std::time::Duration::from_secs(10) {
+                        checked = std::time::Instant::now();
+                        if !still() {
+                            yield Ok(Event::default().event("revoked").data(json!({ "error": "this stream's credential was revoked or its session ended" }).to_string()));
+                            break;
+                        }
+                    }
                     if filter(&m.run) {
                         yield Ok(Event::default().event(m.kind.name()).data(m.data.to_string()));
                     }
@@ -598,7 +613,8 @@ fn sse(st: &AppState, filter: Filter, viewer: crate::account::Viewer) -> Respons
     r
 }
 
-async fn stream_all(AxState(st): AxState<AppState>, Query(q): Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
+async fn stream_all(AxState(st): AxState<AppState>, peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>, Query(q): Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
+    let slot = stream_slot(&st, peer, &h)?;
     let f = if let Some(r) = q.get("runs") {
         Filter::Runs(r.split(',').filter(|s| !s.is_empty()).map(String::from).collect())
     } else if let Some(p) = q.get("project") {
@@ -607,10 +623,19 @@ async fn stream_all(AxState(st): AxState<AppState>, Query(q): Query<HashMap<Stri
     } else {
         Filter::Public
     };
-    Ok(sse(&st, f, crate::portal::viewer(&st, &h)))
+    Ok(sse(&st, f, &h, slot))
 }
 
-async fn get_dispatch(st: AxState<AppState>, Path(path): Path<String>, q: Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
+/// One of the client's live-stream slots, or 429.
+fn stream_slot(st: &AppState, peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>, h: &HeaderMap) -> Result<crate::portal::StreamSlot, ApiError> {
+    st.portal.stream_slot(&crate::portal::client_ip(peer.map(|c| c.0), h)).ok_or_else(|| ApiError::Teach {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        error: format!("at most {} live streams per client", crate::portal::STREAMS_PER_CLIENT),
+        example: EX_LOG,
+    })
+}
+
+async fn get_dispatch(st: AxState<AppState>, peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>, Path(path): Path<String>, q: Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
     use crate::http as hh;
     if crate::files::split_files(&st.0, &path).is_some() {
         return crate::files::get_file(&st.0, &path, &q.0, &h).await;
@@ -622,8 +647,8 @@ async fn get_dispatch(st: AxState<AppState>, Path(path): Path<String>, q: Query<
     match action {
         "stream" => {
             st.0.guard(&h, &run.0)?;
-            let v = crate::portal::viewer(&st.0, &h);
-            Ok(sse(&st.0, Filter::Runs(vec![run.0]), v))
+            let slot = stream_slot(&st.0, peer, &h)?;
+            Ok(sse(&st.0, Filter::Runs(vec![run.0]), &h, slot))
         }
         "history" => hh::history(st, run, q, h).await,
         "config" => hh::config(st, run, h).await,

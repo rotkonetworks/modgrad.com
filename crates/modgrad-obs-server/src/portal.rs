@@ -47,6 +47,8 @@ pub struct Portal {
     anon: Arc<Mutex<(HashMap<String, VecDeque<f64>>, VecDeque<f64>)>>,
     /// Other per-address sliding windows ([`Portal::allow`]), by (what, address).
     windows: Arc<Mutex<HashMap<(&'static str, String), VecDeque<f64>>>>,
+    /// Open live streams per client.
+    streams: Arc<Mutex<HashMap<String, usize>>>,
     /// E.g. `ssh -p 2222 modgrad.com login`; None = no SSH door.
     pub ssh_login: Option<String>,
 }
@@ -56,6 +58,52 @@ pub struct Portal {
 /// rate limited (sign in for more).
 pub const ANON_PER_IP_HOUR: usize = 10;
 pub const ANON_TOTAL_HOUR: usize = 600;
+
+/// Requests per client per minute, on every route (the static app included):
+/// a page load and a busy board stay far under it; a loop does not.
+pub const REQUESTS_PER_CLIENT: (usize, f64) = (3000, 60.0);
+/// Live streams (SSE) one client may hold open.
+pub const STREAMS_PER_CLIENT: usize = 16;
+
+/// The per-client request limit, in front of every route (review r3b: there
+/// was none on the data plane). 429 with Retry-After.
+pub async fn rate_layer(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAddr>>, req: Request, next: Next) -> Response {
+    let key = client_ip(peer.map(|c| c.0), req.headers());
+    if !st.portal.allow("request", &key, REQUESTS_PER_CLIENT, modgrad_obs::now_unix()) {
+        let mut r = (StatusCode::TOO_MANY_REQUESTS, axum::Json(json!({ "error": "too many requests from this address; slow down", "code": "rate_limited" }))).into_response();
+        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
+        return r;
+    }
+    next.run(req).await
+}
+
+impl Portal {
+    /// Take one of a client's live-stream slots (released when the returned
+    /// guard drops), or None at [`STREAMS_PER_CLIENT`].
+    pub fn stream_slot(&self, key: &str) -> Option<StreamSlot> {
+        let mut m = self.streams.lock().unwrap();
+        let n = m.entry(key.to_string()).or_default();
+        if *n >= STREAMS_PER_CLIENT {
+            return None;
+        }
+        *n += 1;
+        Some(StreamSlot(self.streams.clone(), key.to_string()))
+    }
+}
+
+/// A held live-stream slot.
+pub struct StreamSlot(Arc<Mutex<HashMap<String, usize>>>, String);
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
 
 /// Sign-in challenges (passkey, zafu) per address per 10 minutes: they are
 /// held in a bounded table, so one client must not be able to fill it.
@@ -110,7 +158,7 @@ impl Portal {
 
 impl Default for Portal {
     fn default() -> Self {
-        Portal { mailer: Arc::new(LogMailer), limits: Arc::default(), anon: Arc::default(), windows: Arc::default(), ssh_login: None }
+        Portal { mailer: Arc::new(LogMailer), limits: Arc::default(), anon: Arc::default(), windows: Arc::default(), streams: Arc::default(), ssh_login: None }
     }
 }
 

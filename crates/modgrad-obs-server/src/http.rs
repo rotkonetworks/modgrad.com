@@ -587,5 +587,6 @@ pub fn router(st: AppState) -> Router {
         .route("/api/runs/:run/metrics/:key", get(metric))
         .route("/api/runs/:run/arrays/:key", get(arrays))
         .fallback(static_file)
+        .layer(axum::middleware::from_fn_with_state(st.clone(), crate::portal::rate_layer))
         .with_state(st)
 }

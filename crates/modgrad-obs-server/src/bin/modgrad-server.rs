@@ -112,8 +112,30 @@ fn check_args(args: &[String]) {
     }
 }
 
+/// glibc's allocator keeps a heap per thread (up to 8 per core) and keeps the big buffers a
+/// thread freed, so a burst of 48 requests that each built a few-MB body on its own blocking
+/// thread left about 500 MB resident under a 700 MB limit (review r14, manifests pages), none
+/// of it live. Few arenas, and buffers over 1 MiB come from `mmap` and go back at once.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn limit_malloc_retention() {
+    unsafe extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    const M_MMAP_THRESHOLD: i32 = -3;
+    const M_ARENA_MAX: i32 = -8;
+    // SAFETY: mallopt only sets allocator parameters; it is called once, first thing in main.
+    unsafe {
+        mallopt(M_ARENA_MAX, 4);
+        mallopt(M_MMAP_THRESHOLD, 1 << 20);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn limit_malloc_retention() {}
+
 #[tokio::main]
 async fn main() {
+    limit_malloc_retention();
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
     let args: Vec<String> = std::env::args().collect();
     check_args(&args);

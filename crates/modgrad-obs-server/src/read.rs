@@ -236,6 +236,12 @@ fn hold(bytes: u64) -> Result<Permit<'static>, ReadError> {
     LOADS.acquire(bytes, LOAD_WAIT)
 }
 
+/// `bytes` of the read budget as a [`Hold`] whose response bytes keep it until sent. Waits on the
+/// calling (blocking) thread, never an async worker (review r14: manifests pages took none).
+pub fn hold_for(bytes: u64) -> Result<Hold, ReadError> {
+    Ok(Hold(Some(Arc::new(hold_all(bytes)?))))
+}
+
 /// Holds the file's full size: the arrays of one key are decoded into memory in proportion
 /// to the file, so four of them must not run at once (review r12).
 fn hold_all(bytes: u64) -> Result<Permit<'static>, ReadError> {

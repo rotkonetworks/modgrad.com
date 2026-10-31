@@ -342,16 +342,28 @@ fn unix_mtime(p: &Path) -> Option<f64> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok().map(crate::live::unix_of)
 }
 
+/// Read-budget bytes one manifest holds while it is built and sent: the key file read whole
+/// (<= [`MAX_KEYS_FILE`]), its two split copies, `config.json` / `summary.json` as parsed text,
+/// and the output (review r14: pages built with no bound at all, 48 in parallel were an OOM).
+pub const MANIFEST_CHARGE: u64 = 16 << 20;
+/// What a page of manifests holds: it stops at [`LIST_PAGE_BYTES`] but the manifest that crosses
+/// the line is whole, so the output can be about twice that, plus one manifest's working set.
+pub const PAGE_CHARGE: u64 = 32 << 20;
+
 /// `GET /api/v1/runs/<run>/manifest`.
 pub async fn get_manifest(st: &AppState, run: &str, h: &HeaderMap) -> Result<Response, ApiError> {
     st.guard(h, run)?;
     let commit = st.read.snapshot().runs.get(run).cloned().ok_or(ApiError::NotFound)?;
     let (run2, epoch) = (run.to_string(), epoch(crate::account::project_of(run)));
-    let v = tokio::task::spawn_blocking(move || manifest(&run2, epoch, &commit))
-        .await
-        .map_err(|e| ApiError::Bad(e.to_string()))?
-        .map_err(|e| ApiError::Bad(format!("cannot read the run: {e}")))?;
-    let mut r = axum::Json(v).into_response();
+    let body = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let hold = crate::read::hold_for(MANIFEST_CHARGE).map_err(ApiError::Read)?;
+        let mut out = Vec::new();
+        manifest_into(&mut out, &run2, epoch, &commit).map_err(|e| ApiError::Bad(format!("cannot read the run: {e}")))?;
+        Ok(hold.bytes(out))
+    })
+    .await
+    .map_err(|e| ApiError::Bad(e.to_string()))??;
+    let mut r = ([(header::CONTENT_TYPE, "application/json")], body).into_response();
     set(&mut r, header::CACHE_CONTROL, cache_policy(st, h, run));
     Ok(r)
 }
@@ -381,32 +393,48 @@ pub async fn list_manifests(axum::extract::State(st): axum::extract::State<AppSt
     let snap = st.read.snapshot();
     let todo: Vec<(String, crate::state::RunCommit)> = ids[start..].iter().take(limit).filter_map(|id| snap.runs.get(id).map(|c| (id.clone(), c.clone()))).collect();
     let total = ids.len();
-    let (last, manifests, errors) = tokio::task::spawn_blocking(move || {
-        let (mut out, mut errors, mut bytes, mut last) = (Vec::new(), Vec::new(), 0usize, None::<String>);
+    let generated = modgrad_obs::now_unix();
+    let (project, dev) = (scope.project.clone(), st.auth.dev());
+    // The page is written straight to bytes (no `Value` per manifest, review r14) under one
+    // read-budget permit that rides on the body until it is sent.
+    let body = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let hold = crate::read::hold_for(PAGE_CHARGE).map_err(ApiError::Read)?;
+        let (mut out, mut errors, mut last) = (Vec::with_capacity(64 << 10), Vec::new(), None::<String>);
+        out.extend_from_slice(b"{\"generated_unix\":");
+        serde_json::to_writer(&mut out, &generated).map_err(|e| ApiError::Bad(e.to_string()))?;
+        out.extend_from_slice(b",\"manifests\":[");
+        let mut first = true;
         for (id, commit) in todo {
-            if bytes >= LIST_PAGE_BYTES {
+            if out.len() >= LIST_PAGE_BYTES {
                 break;
             }
             last = Some(id.clone());
-            match manifest(&id, epoch(crate::account::project_of(&id)), &commit) {
-                Ok(m) => {
-                    bytes += serde_json::to_vec(&m).map_or(0, |b| b.len());
-                    out.push(m);
+            let mark = out.len();
+            if !first {
+                out.push(b',');
+            }
+            match manifest_into(&mut out, &id, epoch(crate::account::project_of(&id)), &commit) {
+                Ok(()) => first = false,
+                Err(e) => {
+                    out.truncate(mark);
+                    errors.push(json!({ "run": id, "error": e.to_string() }));
                 }
-                Err(e) => errors.push(json!({ "run": id, "error": e.to_string() })),
             }
         }
-        (last, out, errors)
+        // the cursor is the last id looked at; none when nothing is left after it
+        let next = last.filter(|l| ids.partition_point(|id| id.as_str() <= l.as_str()) < ids.len());
+        out.extend_from_slice(b"],\"next_cursor\":");
+        serde_json::to_writer(&mut out, &next).map_err(|e| ApiError::Bad(e.to_string()))?;
+        let tail = json!({ "total": total, "errors": errors, "server": true, "project": project, "dev": dev });
+        // `{"total":..}` minus its opening brace continues the object
+        let tail = serde_json::to_vec(&tail).map_err(|e| ApiError::Bad(e.to_string()))?;
+        out.push(b',');
+        out.extend_from_slice(&tail[1..]);
+        Ok(hold.bytes(out))
     })
     .await
-    .map_err(|e| ApiError::Bad(e.to_string()))?;
-    // the cursor is the last id looked at; none when nothing is left after it
-    let next = last.filter(|l| ids.partition_point(|id| id.as_str() <= l.as_str()) < ids.len());
-    let mut r = axum::Json(json!({
-        "generated_unix": modgrad_obs::now_unix(), "manifests": manifests, "next_cursor": next, "total": total,
-        "errors": errors, "server": true, "project": scope.project, "dev": st.auth.dev(),
-    }))
-    .into_response();
+    .map_err(|e| ApiError::Bad(e.to_string()))??;
+    let mut r = ([(header::CONTENT_TYPE, "application/json")], body).into_response();
     set(&mut r, header::CACHE_CONTROL, "no-store");
     Ok(r)
 }
@@ -415,20 +443,140 @@ fn teach_list(error: &str) -> ApiError {
     ApiError::Teach { status: StatusCode::BAD_REQUEST, error: error.into(), example: r#"curl "$OBS/api/v1/manifests?project=my-project&limit=100""# }
 }
 
-/// The manifest of one run (module docs). Nothing here parses a JSONL file.
-pub fn manifest(run: &str, epoch: u64, commit: &crate::state::RunCommit) -> std::io::Result<Value> {
+/// A string token of the key file's JSON array: the bytes from its opening quote to its closing
+/// quote, or `None` if the file is not a well-formed array of strings.
+struct KeyTokens<'a> {
+    b: &'a [u8],
+    at: usize,
+    started: bool,
+    done: bool,
+}
+
+impl<'a> KeyTokens<'a> {
+    fn new(b: &'a [u8]) -> Option<Self> {
+        std::str::from_utf8(b).ok()?;
+        Some(KeyTokens { b, at: 0, started: false, done: false })
+    }
+    fn ws(&mut self) {
+        while self.b.get(self.at).is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+    /// The next token; `Ok(None)` at the clean end of the array.
+    fn next(&mut self) -> Result<Option<&'a [u8]>, ()> {
+        if self.done {
+            return Ok(None);
+        }
+        self.ws();
+        if !self.started {
+            if self.b.get(self.at) != Some(&b'[') {
+                return Err(());
+            }
+            self.at += 1;
+            self.started = true;
+            self.ws();
+            if self.b.get(self.at) == Some(&b']') {
+                return self.end();
+            }
+        } else {
+            match self.b.get(self.at) {
+                Some(b']') => return self.end(),
+                Some(b',') => {
+                    self.at += 1;
+                    self.ws();
+                }
+                _ => return Err(()),
+            }
+        }
+        if self.b.get(self.at) != Some(&b'"') {
+            return Err(());
+        }
+        let start = self.at;
+        self.at += 1;
+        loop {
+            match self.b.get(self.at).copied().ok_or(())? {
+                b'"' => {
+                    self.at += 1;
+                    return Ok(Some(&self.b[start..self.at]));
+                }
+                c if c < 0x20 => return Err(()),
+                b'\\' => {
+                    match self.b.get(self.at + 1).copied().ok_or(())? {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => self.at += 2,
+                        b'u' => {
+                            let h = self.b.get(self.at + 2..self.at + 6).ok_or(())?;
+                            if !h.iter().all(u8::is_ascii_hexdigit) {
+                                return Err(());
+                            }
+                            self.at += 6;
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                _ => self.at += 1,
+            }
+        }
+    }
+    fn end(&mut self) -> Result<Option<&'a [u8]>, ()> {
+        self.at += 1;
+        self.ws();
+        self.done = true;
+        if self.at == self.b.len() { Ok(None) } else { Err(()) }
+    }
+}
+
+/// `{"metrics":[..],"arrays":[..]}` for the key file `b`, the tokens spliced from its bytes with
+/// the `m:` / `a:` tag cut off (no `Value`, no `String` per key: review r14, a page of 4,096-key
+/// runs was 5.2 MB of trees). `None` when the file is not a well-formed array of strings.
+fn keys_object(b: &[u8]) -> Option<Vec<u8>> {
+    let mut t = KeyTokens::new(b)?;
+    let (mut m, mut a) = (Vec::with_capacity(b.len() / 2 + 16), Vec::with_capacity(16));
+    while let Some(tok) = t.next().ok()? {
+        // tok is `"m:...."`; the tag is two plain bytes after the quote, so the cut stays valid JSON
+        let (dst, rest) = match tok.get(1..3) {
+            Some(b"m:") => (&mut m, &tok[3..]),
+            Some(b"a:") => (&mut a, &tok[3..]),
+            _ => continue,
+        };
+        if !dst.is_empty() {
+            dst.push(b',');
+        }
+        dst.push(b'"');
+        dst.extend_from_slice(rest);
+    }
+    let mut out = Vec::with_capacity(m.len() + a.len() + 32);
+    out.extend_from_slice(b"{\"metrics\":[");
+    out.extend_from_slice(&m);
+    out.extend_from_slice(b"],\"arrays\":[");
+    out.extend_from_slice(&a);
+    out.extend_from_slice(b"]}");
+    Some(out)
+}
+
+/// A small file's bytes, or `None` when absent or unreadable; the flag says it was over `cap`.
+fn small_bytes(path: &Path, cap: u64) -> (Option<Vec<u8>>, bool) {
+    let Ok(f) = File::open(path) else { return (None, false) };
+    let mut buf = Vec::new();
+    if f.take(cap + 1).read_to_end(&mut buf).is_err() {
+        return (None, false);
+    }
+    if buf.len() as u64 > cap {
+        return (None, true);
+    }
+    (Some(buf), false)
+}
+
+/// Append the manifest of one run (module docs) to `out` as JSON. Nothing here parses a JSONL
+/// file, and nothing builds a `Value` of the key set: `.keys.json` is spliced as bytes. The
+/// two small files (<= [`MAX_META_FILE`]) are parsed one at a time and dropped. On error `out`
+/// may hold a partial manifest: the caller truncates it.
+pub fn manifest_into(out: &mut Vec<u8>, run: &str, epoch: u64, commit: &crate::state::RunCommit) -> std::io::Result<()> {
     let dir = &commit.dir;
     let (cfg, cfg_big) = small_json(&dir.join("config.json"), MAX_META_FILE);
     let (sum, sum_big) = small_json(&dir.join("summary.json"), MAX_META_FILE);
-    let (keys, keys_big) = small_json(&dir.join(modgrad_obs::KEYS_FILE), MAX_KEYS_FILE);
-    let (mut metric_keys, mut array_keys) = (Vec::new(), Vec::new());
-    for k in keys.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-        match k.split_once(':') {
-            Some(("m", k)) => metric_keys.push(k),
-            Some(("a", k)) => array_keys.push(k),
-            _ => {}
-        }
-    }
+    let (keys_raw, keys_big) = small_bytes(&dir.join(modgrad_obs::KEYS_FILE), MAX_KEYS_FILE);
+    let keys = keys_raw.as_deref().and_then(keys_object);
+    drop(keys_raw);
     let mut committed = serde_json::Map::new();
     for s in STREAMS {
         committed.insert(s.into(), json!(committed_of(commit, s)?));
@@ -439,13 +587,20 @@ pub fn manifest(run: &str, epoch: u64, commit: &crate::state::RunCommit) -> std:
         .chain([modgrad_obs::SAMPLES_FILE])
         .filter_map(|f| unix_mtime(&dir.join(f)))
         .fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.max(t))));
-    let mut v = json!({
+    let head = json!({
         "run": run,
         "epoch": epoch,
         "finished": commit.finished,
         "committed": committed,
-        "keys": { "metrics": metric_keys, "arrays": array_keys },
         "name": cfg["name"],
+    });
+    let mut head = serde_json::to_vec(&head)?;
+    head.pop(); // the closing brace: the rest continues the object
+    out.extend_from_slice(&head);
+    out.extend_from_slice(b",\"keys\":");
+    out.extend_from_slice(keys.as_deref().unwrap_or(br#"{"metrics":[],"arrays":[]}"#));
+    drop(keys);
+    let mut tail = json!({
         "config": cfg["config"],
         "meta": cfg["meta"],
         "summary": sum.as_ref().map_or(Value::Null, |s| s["summary"].clone()),
@@ -455,16 +610,19 @@ pub fn manifest(run: &str, epoch: u64, commit: &crate::state::RunCommit) -> std:
     if let Some(s) = &sum {
         for k in ["elapsed_s", "end_unix"] {
             if !s[k].is_null() {
-                v[k] = s[k].clone();
+                tail[k] = s[k].clone();
             }
         }
     }
     for (big, what) in [(cfg_big, "config"), (sum_big, "summary"), (keys_big, "keys")] {
         if big {
-            v[format!("{what}_omitted")] = json!(format!("{what} is over its size cap and is not in the manifest"));
+            tail[format!("{what}_omitted")] = json!(format!("{what} is over its size cap and is not in the manifest"));
         }
     }
-    Ok(v)
+    out.push(b',');
+    let tail = serde_json::to_vec(&tail)?;
+    out.extend_from_slice(&tail[1..]);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -496,6 +654,25 @@ mod tests {
         assert_eq!(r(ByteRange::From(5, None), big), Resolved::Part { start: 5, end: 5 + MAX_RESPONSE - 1 });
         assert_eq!(r(ByteRange::Suffix(big), big), Resolved::Part { start: 0, end: MAX_RESPONSE - 1 });
         assert_eq!(r(ByteRange::From(u64::MAX - 1, None), u64::MAX), Resolved::Part { start: u64::MAX - 1, end: u64::MAX - 1 });
+    }
+
+    #[test]
+    fn keys_are_spliced_from_bytes_like_the_parsed_split() {
+        // review r14: the manifest's key lists come from the file's bytes, with the same result as a parse
+        let cases = [
+            r#"[]"#,
+            r#" [ "m:loss" , "a:w/1", "m:q\"uote\\", "x:other", "m:\u00e9\n", "a:" ] "#,
+            r#"["m:a","m:b","m:c"]"#,
+        ];
+        for c in cases {
+            let got: Value = serde_json::from_slice(&keys_object(c.as_bytes()).unwrap()).unwrap();
+            let all: Vec<String> = serde_json::from_str(c).unwrap();
+            let pick = |t: &str| all.iter().filter_map(|k| k.strip_prefix(t)).map(String::from).collect::<Vec<_>>();
+            assert_eq!(got, json!({ "metrics": pick("m:"), "arrays": pick("a:") }), "{c}");
+        }
+        for bad in [r#"["m:a""#, r#"["m:a",]"#, r#"{"m:a":1}"#, r#"["m:a"] x"#, "[\"m:a\nb\"]", r#"["m:\q"]"#, r#"["m:\u12"]"#, r#"[1]"#] {
+            assert!(keys_object(bad.as_bytes()).is_none(), "{bad}");
+        }
     }
 
     #[test]

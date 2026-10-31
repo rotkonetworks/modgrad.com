@@ -61,6 +61,7 @@ const USAGE: &str = "usage:
   modgrad-server [--root <obs dir>] [--listen 127.0.0.1:8790] [--static <dir> | --no-static]
              [--dev] [--no-anon] [--anon-expiry-days 30] [--mcp]
              [--quota-account-mb <n>] [--quota-anon-mb <n>] [--quota-runs-per-project <n>]
+             [--anon-retention-days <n> [--retention-dry-run]]
              [--h3 <udp addr> (--tls-cert <pem> --tls-key <pem> | --h3-self-signed) [--h3-advertise <port>]]
              [--ssh <tcp addr> [--ssh-idle <secs>] [--ssh-max-conns 256] [--ssh-max-per-key 8]]
              [--public-url <https://obs.example.org>]
@@ -70,16 +71,18 @@ const USAGE: &str = "usage:
 --quota-*: storage limits (default: none). An owned project counts against its owner's
   --quota-account-mb across all their projects; an unclaimed anonymous project against
   --quota-anon-mb; operator projects (token add) are not metered.
+--anon-retention-days: delete unclaimed anonymous projects with no write for that many days
+  (hourly; default: never). --retention-dry-run logs what would be deleted, deletes nothing.
 --public-url is the sign-in origin (cookies, zafu, passkeys); default: the request's Host.
 --mail: how email sign-in links go out. log (default): not sent, logged at info level.
   cmd:<path>: the message on the stdin of `<path> -t -i` (sendmail, msmtp), From --mail-from.
   jmap (built with --features jmap): env MODGRAD_JMAP_URL, MODGRAD_JMAP_USER, MODGRAD_JMAP_PASS.";
 /// flags that take a value, and flags that do not
 const VALUED: &[&str] = &[
-    "--root", "--listen", "--static", "--anon-expiry-days", "--quota-account-mb", "--quota-anon-mb", "--quota-runs-per-project", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
+    "--root", "--listen", "--static", "--anon-expiry-days", "--quota-account-mb", "--quota-anon-mb", "--quota-runs-per-project", "--anon-retention-days", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
     "--ssh", "--ssh-idle", "--ssh-max-conns", "--ssh-max-per-key", "--public-url", "--mail", "--mail-from",
 ];
-const SWITCHES: &[&str] = &["--no-static", "--dev", "--no-anon", "--mcp", "--h3-self-signed", "--json"];
+const SWITCHES: &[&str] = &["--no-static", "--dev", "--no-anon", "--mcp", "--h3-self-signed", "--json", "--retention-dry-run"];
 
 /// `--help` prints the usage; an unknown flag or a missing value is an error, not something to
 /// ignore while starting a server on the default port
@@ -199,6 +202,10 @@ async fn main() {
     #[cfg(not(feature = "ssh"))]
     if has("--ssh") {
         eprintln!("modgrad-server: built without the ssh feature; --ssh ignored");
+    }
+    if let Some(days) = flag("--anon-retention-days").map(|d| d.parse::<f64>().ok().filter(|d| *d > 0.0).unwrap_or_else(|| { eprintln!("modgrad-server: --anon-retention-days takes a positive number of days"); std::process::exit(2) })) {
+        let cfg = modgrad_obs_server::retention::RetentionConfig { anon_days: days, dry_run: has("--retention-dry-run") };
+        tokio::spawn(modgrad_obs_server::retention::run(state.clone(), root.clone(), cfg));
     }
     let app = http::router(state);
     #[cfg(feature = "h3")]

@@ -31,6 +31,7 @@ pub mod onboard;
 pub mod portal;
 pub mod quota;
 pub mod read;
+pub mod retention;
 #[cfg(feature = "ssh")]
 pub mod ssh;
 pub mod state;

@@ -589,6 +589,25 @@ impl Auth {
     }
 }
 
+impl Auth {
+    /// Drop every credential for `project` (project tokens, claims, SSH key
+    /// mappings, run tokens) without touching any account: what retention
+    /// does before it deletes an unclaimed anonymous project's data.
+    pub fn forget_project(&self, project: &str) -> Result<(), AccountError> {
+        let mut db = self.db.write().unwrap();
+        db.projects.retain(|_, p| p.project != project);
+        db.claims.retain(|_, p| p != project);
+        db.ssh_keys.retain(|_, p| p != project);
+        let gone: Vec<String> = db.runs.keys().filter(|r| project_of(r) == project).cloned().collect();
+        for r in gone {
+            if let Some(Some(h)) = db.runs.remove(&r) {
+                db.run_tokens.remove(&h);
+            }
+        }
+        self.persist(&mut db).map_err(store)
+    }
+}
+
 /// Record a use: `last_used`, a passkey's new sign count, a migrated
 /// key's missing public key line.
 fn touch(a: &mut Account, kind: &CredKind, now: f64) {

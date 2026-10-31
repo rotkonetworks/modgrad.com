@@ -279,6 +279,11 @@ pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h:
         _ => full.to_string(),
     };
     let Some((run, path)) = split_files(st, &prefixed) else {
+        // authorise first: whether a run exists is not for strangers to test (review r8)
+        match &cred {
+            None => verify_sig(Purpose::Upload, &prefixed, "", q)?,
+            Some(c) => st.auth.check(&prefixed, c).map_err(ApiError::Auth)?,
+        }
         return Err(teach(StatusCode::NOT_FOUND, format!("no run for {full:?}: PUT /api/v1/runs/<existing run>/files/<path>")));
     };
     let path = clean_path(path).map_err(|e| teach(StatusCode::BAD_REQUEST, e))?;
@@ -320,7 +325,15 @@ pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h:
 /// like every run read, or by a download URL this server signed for
 /// exactly this path ([`signed_download_url`]).
 pub async fn get_file(st: &AppState, full: &str, q: &HashMap<String, String>, h: &HeaderMap) -> Result<Response, ApiError> {
-    let Some((run, path)) = split_files(st, full) else { return Err(ApiError::NotFound) };
+    let Some((run, path)) = split_files(st, full) else {
+        // a missing run answers like a present one the caller may not read (review r8)
+        if q.contains_key("sig") {
+            verify_sig(Purpose::Download, full, "", q)?;
+        } else {
+            st.guard(h, crate::account::project_of(full))?;
+        }
+        return Err(ApiError::NotFound);
+    };
     let path = clean_path(path).map_err(|_| ApiError::NotFound)?;
     if q.contains_key("sig") {
         verify_sig(Purpose::Download, run, &path, q)?;
@@ -400,6 +413,12 @@ fn decode_png(b: &[u8]) -> Option<Tensor> {
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut r = dec.read_info().ok()?;
     let (w, h) = (r.info().width as usize, r.info().height as usize);
+    // the header's size decides the buffer: refuse it before allocating (a 69-byte PNG claiming
+    // 10^6 x 2*10^9 pixels aborted the process: review r8)
+    let (ct, _) = r.output_color_type();
+    if w.checked_mul(h).and_then(|n| n.checked_mul(ct.samples())).is_none_or(|n| n > MAX_IMAGE_ELEMS) || r.output_buffer_size() > MAX_IMAGE_ELEMS * 2 {
+        return None;
+    }
     let mut buf = vec![0u8; r.output_buffer_size()];
     let f = r.next_frame(&mut buf).ok()?;
     let c = f.color_type.samples();

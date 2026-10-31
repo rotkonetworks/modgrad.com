@@ -28,8 +28,13 @@ use std::sync::Mutex;
 
 /// The server's record of one version, beside its files.
 pub const META: &str = ".artifact.json";
-/// Largest manifest the server reads (bytes).
-const MAX_MANIFEST: u64 = 64 << 20;
+/// Largest manifest the server reads (bytes): a parse costs ~20x this in
+/// memory (review r8); 8 MiB is some 40k files.
+const MAX_MANIFEST: u64 = 8 << 20;
+/// Parsed manifests kept (a committed version's manifest does not change).
+const MANIFEST_CACHE: usize = 8;
+/// File names one listing may ask for.
+const MAX_WANTED: usize = 10_000;
 /// Most aliases one version keeps.
 const MAX_ALIASES: usize = 64;
 
@@ -158,13 +163,28 @@ pub(crate) fn commit(snap: &crate::state::Snapshot, c: &Caller, proj: &str, run_
     Ok(version)
 }
 
-fn read_manifest(dir: &Path) -> Option<Value> {
+type CachedManifest = (PathBuf, u64, Option<std::time::SystemTime>, std::sync::Arc<Value>);
+static MANIFESTS: Mutex<Vec<CachedManifest>> = Mutex::new(Vec::new());
+
+/// The parsed manifest of a version, from a small cache keyed by path,
+/// size and mtime: repeated file listings do not parse it again.
+fn read_manifest(dir: &Path) -> Option<std::sync::Arc<Value>> {
     let p = dir.join("wandb_manifest.json");
     let m = std::fs::symlink_metadata(&p).ok()?;
     if !m.is_file() || m.len() > MAX_MANIFEST {
         return None;
     }
-    serde_json::from_slice(&std::fs::read(&p).ok()?).ok()
+    let mtime = m.modified().ok();
+    if let Some(hit) = MANIFESTS.lock().unwrap().iter().find(|(q, n, t, _)| *q == p && *n == m.len() && *t == mtime) {
+        return Some(hit.3.clone());
+    }
+    let v = std::sync::Arc::new(serde_json::from_slice::<Value>(&std::fs::read(&p).ok()?).ok()?);
+    let mut c = MANIFESTS.lock().unwrap();
+    if c.len() >= MANIFEST_CACHE {
+        c.remove(0);
+    }
+    c.push((p, m.len(), mtime, v.clone()));
+    Some(v)
 }
 
 /// `<collection>[:<alias or vN>]`.
@@ -291,11 +311,12 @@ pub(crate) async fn dispatch(st: &AppState, c: &Caller, op: &str, v: &Value, bas
                 return Ok(json!({ "project": { "artifactCollection": null } }));
             };
             let dir = x.dir.clone();
-            let man = tokio::task::spawn_blocking(move || read_manifest(&dir)).await.ok().flatten().unwrap_or(json!({}));
+            let man = tokio::task::spawn_blocking(move || read_manifest(&dir)).await.ok().flatten().unwrap_or_else(|| std::sync::Arc::new(json!({})));
             // files in the manifest that the store holds under a plain path
-            let want: Vec<&str> = v.get("fileNames").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-            let contents = man["contents"].as_object().cloned().unwrap_or_default();
-            let names: Vec<(&String, &Value)> = contents.iter().filter(|(k, _)| clean_path(k).is_ok() && (want.is_empty() || want.contains(&k.as_str()))).collect();
+            let want: std::collections::HashSet<&str> = v.get("fileNames").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).take(MAX_WANTED).collect()).unwrap_or_default();
+            let empty = serde_json::Map::new();
+            let contents = man["contents"].as_object().unwrap_or(&empty);
+            let names: Vec<(&String, &Value)> = contents.iter().filter(|(k, _)| clean_path(k).is_ok() && (want.is_empty() || want.contains(k.as_str()))).collect();
             let (from, per) = (offset_of(str_var(v, "cursor")), page_size(v, "perPage", 1000));
             let mtime = iso(x.meta["committed"].as_f64().unwrap_or(0.0));
             let edges: Vec<Value> = names

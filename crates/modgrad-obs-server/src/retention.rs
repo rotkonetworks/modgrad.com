@@ -55,6 +55,11 @@ fn last_write(root: &Path, project: &str) -> f64 {
     ["runs", "boards", ".wandb-sweeps"].iter().map(|d| newest(&root.join(d).join(project))).fold(0.0, f64::max)
 }
 
+/// The mtimes of a project's top directories: a cheap "nothing new" check.
+fn dir_marks(root: &Path, project: &str) -> Vec<Option<std::time::SystemTime>> {
+    ["runs", "boards", ".wandb-sweeps"].iter().map(|d| std::fs::metadata(root.join(d).join(project)).and_then(|m| m.modified()).ok()).collect()
+}
+
 /// Unclaimed anonymous projects under `<root>/runs` idle for more than
 /// `days` at `now`: (project, idle days).
 pub fn expired(auth: &Auth, root: &Path, now: f64, days: f64) -> Vec<(String, f64)> {
@@ -91,9 +96,15 @@ pub async fn sweep(st: &AppState, root: &Path, cfg: RetentionConfig) -> usize {
             continue;
         }
         // tokens first: nothing can write to it while its data goes
-        // written to since it was listed: not idle any more
-        let still_idle = || (modgrad_obs::now_unix() - last_write(root, p)) / 86400.0 > cfg.anon_days;
-        if let Err(e) = st.auth.forget_project_if(p, still_idle) {
+        // written to since it was listed: not idle any more. The walk runs off the async workers
+        // and outside the auth lock; under the lock only three directory mtimes are compared
+        // (review r8)
+        let (r3, p3) = (root.to_path_buf(), p.clone());
+        let Ok((last, marks)) = tokio::task::spawn_blocking(move || (last_write(&r3, &p3), dir_marks(&r3, &p3))).await else { continue };
+        if (modgrad_obs::now_unix() - last) / 86400.0 <= cfg.anon_days {
+            continue;
+        }
+        if let Err(e) = st.auth.forget_project_if(p, || dir_marks(root, p) == marks) {
             tracing::warn!(project = %p, "retention: tokens: {e}");
             continue;
         }

@@ -263,6 +263,11 @@ fn histogram(o: &Map<String, Value>) -> Option<Histogram> {
 const MAX_TEXT: usize = 2000;
 
 fn flatten(prefix: &str, v: &Value, depth: usize, items: &mut Vec<(String, Item)>, texts: &mut Vec<String>) {
+    // keys and leaves bounded before anything copies a prefix (review r8); W&B rows past them
+    // lose the excess silently, as the SDK cannot be told
+    if prefix.len() > crate::v1::MAX_KEY_LEN || items.len() + texts.len() >= crate::v1::MAX_ROW_LEAVES {
+        return;
+    }
     match v {
         Value::Number(n) => {
             if let Some(x) = n.as_f64() {
@@ -288,6 +293,9 @@ fn flatten(prefix: &str, v: &Value, depth: usize, items: &mut Vec<(String, Item)
         }
         Value::Object(o) if depth < 4 => {
             for (k, x) in o {
+                if prefix.len() + 1 + k.len() > crate::v1::MAX_KEY_LEN {
+                    continue;
+                }
                 flatten(&format!("{prefix}/{k}"), x, depth + 1, items, texts);
             }
         }

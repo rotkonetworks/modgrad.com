@@ -381,16 +381,31 @@ fn range_of(q: &HashMap<String, String>) -> std::ops::Range<u64> {
     p("from", 0)..p("to", u64::MAX)
 }
 
+/// Keys one history request may ask for.
+pub const MAX_HISTORY_KEYS: usize = 256;
+/// Steps one arrays request may list.
+pub const MAX_ARRAY_STEPS: usize = 1000;
+
 /// `?keys=a,b&from=&to=&stride=`; JSON `{steps,t,columns:{k:[…]}}` or frames.
 pub(crate) async fn history(AxState(st): AxState<AppState>, Path(run): Path<String>, Query(q): Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
     st.guard(&h, &run)?;
-    let keys: Vec<String> = q.get("keys").map(|k| k.split(',').filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default();
+    // each asked key is a full column: once each, and a bounded number (review r8)
+    let mut keys: Vec<String> = Vec::new();
+    for k in q.get("keys").map(|k| k.split(',').filter(|s| !s.is_empty())).into_iter().flatten() {
+        if !keys.iter().any(|x| x == k) {
+            keys.push(k.to_string());
+        }
+    }
+    if keys.len() > MAX_HISTORY_KEYS {
+        return Err(ApiError::Bad(format!("at most {MAX_HISTORY_KEYS} keys per request")));
+    }
     let stride = q.get("stride").and_then(|s| s.parse().ok()).unwrap_or(1);
-    let asked = !keys.is_empty();
+    let asked = keys.clone();
     let ReadResponse::History(b) = read(&st, ReadRequest::History { run: run.clone(), keys, range: range_of(&q), stride }).await? else { return Err(ApiError::NotFound) };
-    // asked-for keys the run does not have: an error when none exist, else listed
-    let unknown: Vec<&str> = b.columns.iter().map(|(k, _)| k.as_str()).filter(|k| asked && !b.known.iter().any(|x| x == k)).collect();
-    if !unknown.is_empty() && unknown.len() == b.columns.len() && !b.known.is_empty() {
+    // asked-for keys the run does not have (no column is built for them): an error when none
+    // exist, else listed
+    let unknown: Vec<&str> = asked.iter().map(String::as_str).filter(|k| !b.known.iter().any(|x| x == k)).collect();
+    if !unknown.is_empty() && unknown.len() == asked.len() && !b.known.is_empty() {
         return Err(ApiError::Teach { status: StatusCode::NOT_FOUND, error: unknown_keys_message(&run, &unknown, &b.known), example: r#"curl "$OBS/api/v1/runs/my-project/my-run/history"   # no ?keys= returns every key"# });
     }
     if wants_frames(&h) {
@@ -461,7 +476,7 @@ pub(crate) async fn metric(AxState(st): AxState<AppState>, Path((run, key)): Pat
 /// `?steps=1,2&lo=&hi=&max_steps=`; frames when asked.
 pub(crate) async fn arrays(AxState(st): AxState<AppState>, Path((run, key)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
     st.guard(&h, &run)?;
-    let steps: Option<Vec<u64>> = q.get("steps").map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect());
+    let steps: Option<std::collections::HashSet<u64>> = q.get("steps").map(|s| s.split(',').filter_map(|x| x.parse().ok()).take(MAX_ARRAY_STEPS).collect());
     let index_range = match (q.get("lo").and_then(|v| v.parse().ok()), q.get("hi").and_then(|v| v.parse().ok())) {
         (None, None) => None,
         (lo, hi) => Some(lo.unwrap_or(0)..hi.unwrap_or(usize::MAX)),

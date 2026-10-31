@@ -28,7 +28,7 @@ pub enum ReadRequest {
     History { run: String, keys: Vec<String>, range: Range<u64>, stride: usize },
     /// Records of `key` at `steps` (None = all), each cut to the flat
     /// element range `index_range` (None = whole record).
-    Arrays { run: String, key: String, steps: Option<Vec<u64>>, index_range: Option<Range<usize>> },
+    Arrays { run: String, key: String, steps: Option<std::collections::HashSet<u64>>, index_range: Option<Range<usize>> },
     /// Last 200 events.
     Events(String),
     /// Text samples with `range.start <= step < range.end` (and `key`), the
@@ -154,7 +154,8 @@ fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
         ReadRequest::History { run, keys, range, stride } => {
             let rd = load(commit(snap, &run)?)?;
             let known = rd.metric_keys();
-            let keys = if keys.is_empty() { known.clone() } else { keys };
+            // only keys the run has get a column (an unknown key was a full column of NaN: review r8)
+            let keys: Vec<String> = if keys.is_empty() { known.clone() } else { keys.into_iter().filter(|k| known.contains(k)).collect() };
             // merge rows by step (later wins), as the static export does
             let mut rows: std::collections::BTreeMap<u64, (f64, std::collections::BTreeMap<&str, f64>)> = Default::default();
             for r in &rd.metrics {

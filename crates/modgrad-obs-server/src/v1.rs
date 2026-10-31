@@ -99,13 +99,29 @@ fn loose_step(v: &Value) -> Result<u64, ApiError> {
     }
 }
 
+/// Bytes in a flattened metric key (`a/b/c`). Each nested leaf copies its
+/// prefix, so without a bound a long key over many leaves costs key x
+/// leaves in memory for one row (review r8).
+pub const MAX_KEY_LEN: usize = 256;
+/// Leaves one row may flatten to.
+pub const MAX_ROW_LEAVES: usize = 10_000;
+
 /// Flatten `{"train": {"loss": 1}}` into `train/loss`; `{"histogram"}` and
 /// `{"tensor"}` objects are items, not namespaces.
 fn flatten_into(prefix: &str, v: &Value, depth: usize, items: &mut Vec<(String, Item)>, ignored: &mut Vec<String>) -> Result<(), ApiError> {
+    if prefix.len() > MAX_KEY_LEN {
+        return Err(bad(format!("a metric key is at most {MAX_KEY_LEN} bytes once flattened (a/b/c); got one of {} bytes", prefix.len())));
+    }
+    if items.len() + ignored.len() >= MAX_ROW_LEAVES {
+        return Err(bad(format!("a row flattens to at most {MAX_ROW_LEAVES} values")));
+    }
     match v {
         Value::Object(o) if o.contains_key("histogram") || o.contains_key("tensor") => items.push((prefix.to_string(), parse_item(v)?)),
         Value::Object(o) if depth < 4 => {
             for (k, x) in o {
+                if prefix.len() + 1 + k.len() > MAX_KEY_LEN {
+                    return Err(bad(format!("a metric key is at most {MAX_KEY_LEN} bytes once flattened (a/b/c)")));
+                }
                 flatten_into(&format!("{prefix}/{k}"), x, depth + 1, items, ignored)?;
             }
         }

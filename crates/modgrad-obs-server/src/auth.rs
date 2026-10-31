@@ -298,6 +298,9 @@ pub struct Session {
     /// When a credential of the account was last proven in it (None: at `created`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proven: Option<f64>,
+    /// The key of the credential proven at `proven`: what a token minted now is tied to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proven_cred: Option<String>,
     /// `last_seen` as last written to disk.
     #[serde(skip)]
     pub(crate) written: f64,

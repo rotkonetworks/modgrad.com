@@ -542,9 +542,10 @@ async fn files(st: &AppState, info: &RunInfo, v: &Value, base: &str) -> R<Value>
         Some(d) => tokio::task::spawn_blocking(move || list_files(&d)).await.unwrap_or_default(),
         None => vec![],
     };
-    let names: Vec<&str> = v.get("fileNames").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    // a set, bounded: a list scanned per file was names x files per request (review r8)
+    let names: std::collections::HashSet<&str> = v.get("fileNames").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).take(10_000).collect()).unwrap_or_default();
     let pattern = str_var(v, "pattern").filter(|p| !p.is_empty() && p.len() <= 256);
-    let picked: Vec<&(String, u64, f64)> = all.iter().filter(|(n, _, _)| if !names.is_empty() { names.contains(&n.as_str()) } else { pattern.is_none_or(|p| like(p, n)) }).collect();
+    let picked: Vec<&(String, u64, f64)> = all.iter().filter(|(n, _, _)| if !names.is_empty() { names.contains(n.as_str()) } else { pattern.is_none_or(|p| like(p, n)) }).collect();
     let (from, per) = (offset_of(str_var(v, "fileCursor")), page_size(v, "fileLimit", 50));
     let edges: Vec<Value> = picked
         .iter()

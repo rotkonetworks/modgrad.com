@@ -358,7 +358,7 @@ impl Auth {
         // whoever signed in with it is signed out (a stolen credential, removed, takes its sessions)
         let k = c.kind.key();
         // sessions with no recorded credential (older than review r6) are ended too: they may be its
-        db.sessions.retain(|_, s| !(s.account == account && (s.cred.is_none() || s.cred.as_deref() == Some(k.as_str()))));
+        db.sessions.retain(|_, s| !(s.account == account && (s.cred.is_none() || s.cred.as_deref() == Some(k.as_str()) || s.proven_cred.as_deref() == Some(k.as_str()))));
         let mut revoked = Vec::new();
         db.projects.retain(|_, p| {
             let keep = p.cred.as_deref() != Some(k.as_str());
@@ -395,7 +395,7 @@ impl Auth {
         let acct = db.accounts.get_mut(account).ok_or(AccountError::NotFound("account"))?;
         acct.auto = false;
         let ua: String = ua.chars().filter(|c| !c.is_control()).take(200).collect();
-        db.sessions.insert(hash(&cookie), Session { account: account.into(), created: now, last_seen: now, expires: now + self.portal.session_days * 86400.0, ua, cred: cred.map(CredKind::key), proven: None, written: now });
+        db.sessions.insert(hash(&cookie), Session { account: account.into(), created: now, last_seen: now, expires: now + self.portal.session_days * 86400.0, ua, cred: cred.map(CredKind::key), proven: None, proven_cred: None, written: now });
         self.persist(&mut db).map_err(store)?;
         Ok(cookie)
     }
@@ -433,14 +433,16 @@ impl Auth {
         let now = Self::now();
         let db = self.db.read().unwrap();
         let s = db.sessions.get(&hash(cookie)).filter(|s| s.expires > now)?;
-        Some((s.account.clone(), s.cred.clone(), now - s.proven.unwrap_or(s.created) < REAUTH_SECS))
+        // the credential last proven in it (else the one that opened it)
+        Some((s.account.clone(), s.proven_cred.clone().or_else(|| s.cred.clone()), now - s.proven.unwrap_or(s.created) < REAUTH_SECS))
     }
 
     /// A credential of the session's own account was just proven in it.
-    pub fn mark_proven(&self, cookie: &str) -> Result<(), AccountError> {
+    pub fn mark_proven(&self, cookie: &str, cred: &CredKind) -> Result<(), AccountError> {
         let mut db = self.db.write().unwrap();
         if let Some(s) = db.sessions.get_mut(&hash(cookie)) {
             s.proven = Some(Self::now());
+            s.proven_cred = Some(cred.key());
         }
         self.persist(&mut db).map_err(store)
     }
@@ -807,13 +809,18 @@ impl Auth {
         {
             return Err(AccountError::NameTaken);
         }
-        let a = db.accounts.get_mut(account).ok_or(AccountError::NotFound("account"))?;
+        let current = db.accounts.get(account).ok_or(AccountError::NotFound("account"))?.handle.clone();
+        // one handle let go per cooling-off period: letting go of a second would end the first
+        // one's hold (review r8) or reserve many (review r7); taking the held one back is fine
+        let holding = db.released_handles.iter().find(|(name, (by, until))| by == account && *until > now && Some(*name) != h.as_ref()).map(|(n, _)| n.clone());
+        if let (Some(_), Some(held)) = (current.as_ref().filter(|c| Some(*c) != h.as_ref()), &holding) {
+            return Err(AccountError::Forbidden(format!("you let go of {held:?} recently; a handle can be changed again once it is free (30 days), or take {held:?} back")));
+        }
+        let a = db.accounts.get_mut(account).unwrap();
         let old = std::mem::replace(&mut a.handle, h.clone());
         if let Some(o) = old
             && Some(&o) != h.as_ref()
         {
-            // one held handle per account: cycling names must not reserve them all (review r7)
-            db.released_handles.retain(|_, (by, _)| by != account);
             db.released_handles.insert(o, (account.to_string(), now + HANDLE_COOLDOWN));
         }
         if let Some(h) = &h {
@@ -1129,7 +1136,7 @@ mod tests {
         assert!(a.session_state(&c).unwrap().2);
         a.db.write().unwrap().sessions.get_mut(&hash(&c)).unwrap().created -= REAUTH_SECS + 1.0;
         assert!(!a.session_state(&c).unwrap().2);
-        a.mark_proven(&c).unwrap();
+        a.mark_proven(&c, &email("me@x.org")).unwrap();
         assert!(a.session_state(&c).unwrap().2);
         // a spending token goes with the credential that minted it
         a.sign_in(Some(&me), email("two@x.org")).unwrap();
@@ -1138,14 +1145,15 @@ mod tests {
         assert!(a.token_spends(&t));
         a.remove_cred(&me, &email("two@x.org").id()).unwrap();
         assert!(!a.token_spends(&t) && a.cred(Some(&t)).is_err());
-        // cycling handles holds only the last one let go
+        // one handle let go per cooling-off period: no cycling, and the first hold stands (r7, r8)
         let you = a.sign_in(None, email("you@x.org")).unwrap().account;
-        for h in ["hh-one", "hh-two", "hh-three"] {
-            a.set_handle(&me, Some(h)).unwrap();
-        }
-        a.set_handle(&me, None).unwrap();
-        a.set_handle(&you, Some("hh-one")).unwrap();
-        assert_eq!(a.set_handle(&you, Some("hh-three")), Err(AccountError::NameTaken));
+        a.set_handle(&me, Some("hh-one")).unwrap();
+        a.set_handle(&me, Some("hh-two")).unwrap();
+        assert!(matches!(a.set_handle(&me, Some("hh-three")), Err(AccountError::Forbidden(_))));
+        assert!(matches!(a.set_handle(&me, None), Err(AccountError::Forbidden(_))));
+        assert_eq!(a.set_handle(&you, Some("hh-one")), Err(AccountError::NameTaken));
+        a.set_handle(&me, Some("hh-one")).unwrap();
+        assert_eq!(a.set_handle(&you, Some("hh-two")), Err(AccountError::NameTaken));
     }
 
     #[test]

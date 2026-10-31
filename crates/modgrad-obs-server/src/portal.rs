@@ -44,9 +44,10 @@ pub struct Portal {
     pub mailer: Arc<dyn Mailer>,
     limits: Arc<Mutex<Limits>>,
     /// Anonymous project creation: per client address, and in total.
-    anon: Arc<Mutex<(HashMap<String, VecDeque<f64>>, VecDeque<f64>)>>,
+    anon: Arc<Mutex<(HashMap<String, VecDeque<f64>>, VecDeque<f64>, f64)>>,
     /// Other per-address sliding windows ([`Portal::allow`]), by (what, address).
-    windows: Arc<Mutex<HashMap<(&'static str, String), VecDeque<f64>>>>,
+    /// (what, client) -> (window seconds, times); plus when it was last swept
+    windows: Arc<Mutex<(HashMap<(&'static str, String), (f64, VecDeque<f64>)>, f64)>>,
     /// Open live streams per client.
     streams: Arc<Mutex<HashMap<String, usize>>>,
     /// E.g. `ssh -p 2222 modgrad.com login`; None = no SSH door.
@@ -120,11 +121,16 @@ pub const NEW_KEYS_PER_IP: (usize, f64) = (5, 3600.0);
 impl Portal {
     /// Count one `what` for `ip` if fewer than `max` happened in the last `window` seconds.
     pub fn allow(&self, what: &'static str, ip: &str, (max, window): (usize, f64), now: f64) -> bool {
-        let mut m = self.windows.lock().unwrap();
-        if m.len() > 100_000 {
-            m.retain(|_, q| q.back().is_some_and(|t| now - t < 3600.0));
+        let mut g = self.windows.lock().unwrap();
+        let (m, swept) = &mut *g;
+        // expired windows go at most once a minute (each by its own length: a day-long handle
+        // window is not dropped after an hour), not on every call once the map is big (review r8)
+        if m.len() > 10_000 && now - *swept > 60.0 {
+            m.retain(|_, (w, q)| q.back().is_some_and(|t| now - t < *w));
+            *swept = now;
         }
-        let q = m.entry((what, ip.to_string())).or_default();
+        let (w, q) = m.entry((what, ip.to_string())).or_insert_with(|| (window, VecDeque::new()));
+        *w = window;
         while q.front().is_some_and(|t| now - t >= window) {
             q.pop_front();
         }
@@ -138,14 +144,15 @@ impl Portal {
     /// Count one anonymous project for `ip`, if under both limits.
     pub fn allow_anon(&self, ip: &str, now: f64) -> bool {
         let mut g = self.anon.lock().unwrap();
-        let (by_ip, total) = &mut *g;
+        let (by_ip, total, swept) = &mut *g;
         let trim = |q: &mut VecDeque<f64>| {
             while q.front().is_some_and(|t| now - t >= 3600.0) {
                 q.pop_front();
             }
         };
         trim(total);
-        if by_ip.len() > 100_000 {
+        if by_ip.len() > 10_000 && now - *swept > 60.0 {
+            *swept = now;
             by_ip.retain(|_, q| {
                 trim(q);
                 !q.is_empty()
@@ -173,6 +180,7 @@ impl Default for Portal {
 struct Limits {
     by_address: HashMap<String, VecDeque<f64>>,
     by_ip: HashMap<String, VecDeque<f64>>,
+    swept: f64,
 }
 
 impl Limits {
@@ -183,7 +191,8 @@ impl Limits {
                 q.pop_front();
             }
         }
-        if self.by_address.len() + self.by_ip.len() > 100_000 {
+        if self.by_address.len() + self.by_ip.len() > 10_000 && now - self.swept > 60.0 {
+            self.swept = now;
             self.by_address.retain(|_, q| {
                 trim(q, per_address.1, now);
                 !q.is_empty()
@@ -515,7 +524,7 @@ fn finish(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, c
     }
     match &current {
         // a credential of this account proven again in its session: fresh for a while
-        Some((cur, c)) if !linked && *cur == account => st.auth.mark_proven(c)?,
+        Some((cur, c)) if !linked && *cur == account => st.auth.mark_proven(c, &kind)?,
         _ => {}
     }
     if linked && let Some(a) = &acct {
@@ -992,7 +1001,7 @@ async fn link_peek(AxState(st): AxState<AppState>, b: Bytes) -> PResult {
 
 /// `PATCH /api/v1/me {handle: "<handle>" | null}`: the public profile handle.
 async fn patch_me(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PResult {
-    let (account, _) = need_session(&st, &h)?;
+    let (account, _) = need_fresh(&st, &h)?;
     let v = body(&b)?;
     let Some(x) = v.get("handle") else { return Err(bad("handle is required (a string, or null to remove the profile)")) };
     let handle = match x {
@@ -1031,7 +1040,8 @@ async fn profile(AxState(st): AxState<AppState>, Path(handle): Path<String>) -> 
 }
 
 async fn patch_project(AxState(st): AxState<AppState>, Path(name): Path<String>, h: HeaderMap, b: Bytes) -> PResult {
-    let (account, _) = need_session(&st, &h)?;
+    // making a private project public is not for a stale cookie (review r8)
+    let (account, _) = need_fresh(&st, &h)?;
     let v = body(&b)?;
     if v.get("visibility").is_none() {
         return Err(bad("visibility is required"));
@@ -1062,8 +1072,9 @@ async fn mint_token(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> P
         None | Some(Value::Null) => false,
         Some(s) => s.as_bool().ok_or_else(|| bad("spend is true or false"))?,
     };
-    // a spending token takes a recent sign-in, and is revoked with the credential that minted it
-    let cred = if spend { need_fresh(&st, &h)?.1 } else { None };
+    // every token takes a recent sign-in and is revoked with the credential that minted it: a
+    // stolen cookie must not leave a long-lived read/write token behind (reviews r7, r8)
+    let cred = need_fresh(&st, &h)?.1;
     let (id, token) = st.auth.mint_token_with(&account, project, label, days, spend, cred)?;
     let base = st.base_url(&h);
     Ok(json_status(

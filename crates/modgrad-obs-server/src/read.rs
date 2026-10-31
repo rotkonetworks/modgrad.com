@@ -136,11 +136,15 @@ fn index_entry(name: &str, c: &RunCommit) -> Result<Value, ReadError> {
     if let Some((_, _, old)) = m.remove(&c.dir) {
         *bytes -= old;
     }
-    if *bytes + size > INDEX_CACHE_BYTES || m.len() >= 20_000 {
-        m.clear();
-        *bytes = 0;
-    }
+    // only an entry that will be kept makes room, and only as much as it needs (review r12:
+    // clearing everything for an entry that was then not kept made everyone rebuild)
     if size <= INDEX_CACHE_BYTES / 4 {
+        while (*bytes + size > INDEX_CACHE_BYTES || m.len() >= 20_000) && !m.is_empty() {
+            let victim = m.keys().next().cloned().unwrap();
+            if let Some((_, _, n)) = m.remove(&victim) {
+                *bytes -= n;
+            }
+        }
         m.insert(c.dir.clone(), (key, std::sync::Arc::new(entry.clone()), size));
         *bytes += size;
     }

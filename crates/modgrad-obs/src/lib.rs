@@ -158,6 +158,12 @@ pub struct Run {
 /// The run's key set (see [`Run::key_count_with`]).
 pub const KEYS_FILE: &str = ".keys.json";
 
+fn write_keys(dir: &Path, keys: &std::collections::BTreeSet<String>) -> io::Result<()> {
+    let tmp = dir.join(".keys.json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(keys)?)?;
+    std::fs::rename(tmp, dir.join(KEYS_FILE))
+}
+
 /// Every metric and array key in a run directory, from its files (a run
 /// from before [`KEYS_FILE`]).
 fn scan_keys(dir: &Path) -> std::collections::BTreeSet<String> {
@@ -519,7 +525,16 @@ impl Run {
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| v["summary"].as_object().cloned())
             .unwrap_or_default();
-        let keys = std::fs::read(dir.join(KEYS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| scan_keys(dir));
+        let keys = match std::fs::read(dir.join(KEYS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+            Some(k) => k,
+            None => {
+                // scanned once, then kept: every restart re-scanning every run was a slow start
+                // anyone could trigger (review r12)
+                let k = scan_keys(dir);
+                write_keys(dir, &k)?;
+                k
+            }
+        };
         let behind = (now_unix() - start_unix).max(0.0);
         Ok(Run {
             metrics: open_append(&dir.join("metrics.jsonl"))?,
@@ -756,16 +771,16 @@ impl Run {
         self.keys.len() + extra.len()
     }
 
-    /// Record keys a write added; persisted when the set grew.
+    /// Record keys a write is about to add; persisted when the set grew.
+    /// Call before writing the rows: a crash in between over-counts, which
+    /// is harmless, where the other order under-counted (review r12).
     pub fn add_keys(&mut self, new: &[String]) -> io::Result<()> {
         let before = self.keys.len();
         self.keys.extend(new.iter().cloned());
         if self.keys.len() == before {
             return Ok(());
         }
-        let tmp = self.dir.join(".keys.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&self.keys)?)?;
-        std::fs::rename(tmp, self.dir.join(KEYS_FILE))
+        write_keys(&self.dir, &self.keys)
     }
 
     /// Current in-memory summary.

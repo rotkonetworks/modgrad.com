@@ -207,8 +207,8 @@ impl State {
                 if total > modgrad_obs::MAX_RUN_KEYS {
                     return Err(StateError::Obs(format!("a run has at most {} distinct metric and array keys (this write would make {total}); log per-item values as one array or a table instead", modgrad_obs::MAX_RUN_KEYS)));
                 }
-                r.append_batch(&b)?;
                 r.add_keys(&new)?;
+                r.append_batch(&b)?;
                 if let Some(l) = last {
                     self.last_step.insert(run.clone(), l);
                 }

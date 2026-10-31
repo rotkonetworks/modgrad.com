@@ -60,8 +60,11 @@ pub async fn post_mcp(AxState(st): AxState<AppState>, peer: Option<axum::extract
         *n += 1;
         Held(client.clone())
     };
-    let Ok(Ok(_slot)) = tokio::time::timeout(MCP_TIMEOUT, SLOTS.acquire()).await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+    let Ok(Ok(slot)) = tokio::time::timeout(MCP_TIMEOUT, SLOTS.acquire()).await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
     let work = tokio::task::spawn_blocking(move || {
+        // the slot and the client's count go with the work, not the response: a request that
+        // times out still holds them until its work ends (review r12)
+        let (_slot, _mine) = (slot, _mine);
         let server = Server::new(Box::new(RemoteStore::new(&internal, token)));
         // URLs in tool output (board links, the store description) name the
         // loopback address; show the caller the address it used instead

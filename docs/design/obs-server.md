@@ -187,7 +187,10 @@ root; `GET /api/v1` (`v1_api.txt`) lists the routes. In short:
   key and owning the key's project (kept public, so existing links work);
   the v1 original is kept as `.obs-auth.json.v1`. A document from a newer
   server is refused, not rewritten. `Meta::snapshot` (`VACUUM INTO`) makes
-  a consistent copy for backups.
+  a consistent copy for backups. Rollback to a server older than this
+  store: it sees no `.obs-auth.json` and starts empty, so rename
+  `.obs-auth.json.migrated` back first (changes made since the import are
+  then lost).
 - An account holds credentials of four kinds (`ssh`, `email`, `zafu`,
   `passkey`). Linking rule: signed in + unknown credential -> added;
   credential of another account -> 409 `cred_taken`; signed out + unknown ->

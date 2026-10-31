@@ -41,6 +41,7 @@ export function validBoard(j: unknown): Board {
       ? pv.thresholds.filter((t) => t && num(t.value) !== null).slice(0, 8).map((t) => ({ value: t.value, label: String(t.label || '').slice(0, 40) }))
       : [];
     v.size = pv.size === 'wide' || pv.size === 'tall' ? pv.size : 'normal';
+    v.kind = pv.kind === 'stat' || pv.kind === 'table' ? pv.kind : 'graph';
     panels.push({ id: typeof p.id === 'string' && /^[A-Za-z0-9-]+$/.test(p.id) ? p.id : uid(), title: String(p.title || ''), q, view: v });
   }
   const lineage = validLineage((j as { lineage?: unknown }).lineage);

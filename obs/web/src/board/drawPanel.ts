@@ -84,6 +84,12 @@ export function drawPanel(c: DrawCtx): DrawOut {
   const isStep = meta.x_label === 'step';
   const fc = meta.forecast && isStep ? meta.forecast : null;
   const el = host.closest('.bpanel') as HTMLElement | null;
+  if (p.view.kind === 'stat' || p.view.kind === 'table') {
+    el?.classList.toggle('wide', p.view.size === 'wide' && !c.focusOpen);
+    el?.classList.remove('tall');
+    drawNumbers(p, host, traces.filter((t) => !hiddenTrace(p, t)), meta.x_label);
+    return out;
+  }
   // colours
   let colour = (i: number) => PALETTE[i % PALETTE.length];
   let key: Dt.ByColours | null = null;
@@ -475,5 +481,70 @@ function handle(e: SVGElement, api: OverlayApi, onMove: (pt: DOMPoint) => number
     const mv = (m: PointerEvent) => { if (m.pointerId !== ev.pointerId) return; moved = true; val = onMove(api.local(m)); };
     const up = (m: PointerEvent) => { if (m.pointerId !== ev.pointerId) return; document.removeEventListener('pointermove', mv); document.removeEventListener('pointerup', up); if (moved && val !== null) onEnd(val); };
     document.addEventListener('pointermove', mv); document.addEventListener('pointerup', up);
+  });
+}
+
+/** a series' numbers on the (smoothed) values it plots: last, first, min, max, mean, and where */
+function seriesStats(t: Trace) {
+  let last = NaN, lastX = NaN, first = NaN, min = Infinity, max = -Infinity, sum = 0, n = 0;
+  for (let i = 0; i < t.ys.length; i++) {
+    const v = t.ys[i];
+    if (!Number.isFinite(v)) continue;
+    if (!n) first = v;
+    last = v; lastX = t.xs[i];
+    min = Math.min(min, v); max = Math.max(max, v); sum += v; n++;
+  }
+  return { last, lastX, first, min, max, mean: n ? sum / n : NaN, n };
+}
+
+/** a 120 x 28 sparkline of a trace */
+function spark(parent: Element, t: Trace, color: string): void {
+  const W = 120, H = 28, P = 2;
+  let lo = Infinity, hi = -Infinity, x0 = Infinity, x1 = -Infinity;
+  for (let i = 0; i < t.ys.length; i++) if (Number.isFinite(t.ys[i])) { lo = Math.min(lo, t.ys[i]); hi = Math.max(hi, t.ys[i]); x0 = Math.min(x0, t.xs[i]); x1 = Math.max(x1, t.xs[i]); }
+  if (!Number.isFinite(lo)) return;
+  const pts: string[] = [];
+  const stride = Math.max(1, Math.floor(t.ys.length / 240));
+  for (let i = 0; i < t.ys.length; i += stride) if (Number.isFinite(t.ys[i])) pts.push(`${(P + ((t.xs[i] - x0) / (x1 - x0 || 1)) * (W - 2 * P)).toFixed(1)},${(H - P - ((t.ys[i] - lo) / (hi - lo || 1)) * (H - 2 * P)).toFixed(1)}`);
+  const svg = svgEl('svg', { class: 'nspark', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'trend' }, parent);
+  svgEl('polyline', { points: pts.join(' '), style: `fill:none;stroke:var(${color});stroke-width:1.3` }, svg);
+}
+
+/** stat and table panels: the same series as numbers instead of lines */
+function drawNumbers(p: Panel, host: HTMLElement, traces: Trace[], xlabel: string): void {
+  if (!traces.length) { h('div', { class: 'bempty' }, host, 'every series of this panel is hidden'); return; }
+  const thr = (p.view.thresholds || []).slice().sort((a, b) => a.value - b.value);
+  // a value past a threshold says so (which side is "past" is the panel's call: shown, not judged)
+  const mark = (v: number) => { const crossed = thr.filter((t) => v <= t.value); return crossed.length ? `≤ ${crossed[0].label || fmt(crossed[0].value)}` : ''; };
+  const xname = xlabel === 'time' ? 'time' : xlabel;
+  if (p.view.kind === 'stat') {
+    const grid = h('div', { class: 'nstats' }, host);
+    traces.forEach((t, i) => {
+      const s = seriesStats(t), color = PALETTE[i % PALETTE.length];
+      const card = h('div', { class: 'nstat' }, grid);
+      card.style.setProperty('--nc', `var(${color})`);
+      h('div', { class: 'nlabel', title: t.label }, card, t.label);
+      h('div', { class: 'nvalue' }, card, fmt(s.last));
+      const d = s.last - s.first;
+      h('div', { class: 'nsub' }, card, `${d >= 0 ? '+' : ''}${fmt(d)} since start · min ${fmt(s.min)} · ${xname} ${xlabel === 'time' ? fmtTime(s.lastX) : fmtStep(s.lastX)}`);
+      const m = mark(s.last);
+      if (m) h('div', { class: 'nmark' }, card, m);
+      spark(card, t, color);
+    });
+    return;
+  }
+  const tbl = h('table', { class: 'ntable' }, host);
+  const head = h('tr', {}, h('thead', {}, tbl));
+  for (const c of ['series', 'last', 'min', 'max', 'mean', xname, 'points', '']) h('th', {}, head, c);
+  const body = h('tbody', {}, tbl);
+  traces.forEach((t, i) => {
+    const s = seriesStats(t), tr = h('tr', {}, body);
+    const name = h('td', { class: 'nname', title: t.label }, tr);
+    h('span', { class: 'sw-line', style: `border-top-color: var(${PALETTE[i % PALETTE.length]})` }, name);
+    name.append(' ' + t.label);
+    for (const v of [s.last, s.min, s.max, s.mean]) h('td', { class: 'num' }, tr, fmt(v));
+    h('td', { class: 'num' }, tr, xlabel === 'time' ? fmtTime(s.lastX) : fmtStep(s.lastX));
+    h('td', { class: 'num' }, tr, String(s.n));
+    h('td', { class: 'nmark' }, tr, mark(s.last));
   });
 }

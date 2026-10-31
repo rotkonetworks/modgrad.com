@@ -498,3 +498,17 @@ details.rprereg summary { cursor: pointer; color: var(--muted); font-size: 12px;
 .bview.viewonly .bpanel .bbar .bt { cursor: default; }
 .bview.viewonly .bpanel.selp { border-color: transparent; }
 .btool.vbar { justify-content: flex-end; }
+/* stat and table panels (drawNumbers) */
+.nstats { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; padding: 6px 4px; }
+.nstat { border-left: 3px solid var(--nc, var(--c1)); padding: 2px 8px; min-width: 0; }
+.nstat .nlabel { font: 11px var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nstat .nvalue { font: 600 26px/1.15 var(--mono); }
+.nstat .nsub { font: 10px var(--mono); color: var(--muted); }
+.nstat .nmark, table.ntable td.nmark { font: 10px var(--mono); color: var(--c3); }
+.nstat svg.nspark { display: block; width: 100%; max-width: 160px; height: 28px; margin-top: 2px; }
+table.ntable { width: 100%; border-collapse: collapse; font-size: 12px; margin: 4px 0; }
+table.ntable th { font: 600 10px var(--mono); color: var(--muted); text-align: right; border-bottom: 1px solid var(--rule); padding: 1px 4px; }
+table.ntable th:first-child { text-align: left; }
+table.ntable td { padding: 1px 4px; border-bottom: 1px solid var(--rule); }
+table.ntable td.num { font-family: var(--mono); text-align: right; white-space: nowrap; }
+table.ntable td.nname { overflow-wrap: anywhere; }

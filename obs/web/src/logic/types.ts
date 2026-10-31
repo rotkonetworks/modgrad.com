@@ -42,12 +42,15 @@ export interface ForecastView {
 /** a horizontal reference line (a bar, a target, a ceiling) */
 export interface Threshold { value: number; label: string }
 export type PanelSize = 'normal' | 'wide' | 'tall';
+/** how a panel shows its series: a line graph, big current numbers, or a table */
+export type PanelKind = 'graph' | 'stat' | 'table';
 export interface PanelView {
   follow: boolean; hidden: string[]; solo: string | null; y2: string | null; fc: ForecastView; samplesK?: number;
   /** fixed y bounds (null = automatic), in data units */
   ymin?: number | null; ymax?: number | null;
   thresholds?: Threshold[];
   size?: PanelSize;
+  kind?: PanelKind;
 }
 export interface Panel { id: string; title: string; q: string; view: PanelView }
 /** where a run started, set in the browser (Runs view) for runs that never declared it; the

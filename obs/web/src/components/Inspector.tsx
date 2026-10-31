@@ -5,7 +5,7 @@ import { runsVersion } from '@/stores/runs';
 import {
   board, selPanel, findPanel, titleOf, parseQ, setStage, setQuery, renamePanel, showAll, openFocus, deletePanel, panelRuns, setInspector, setPanelView,
 } from '@/stores/board';
-import type { PanelSize } from '@/logic/types';
+import type { PanelKind, PanelSize } from '@/logic/types';
 
 /** a number field that commits on change; empty = automatic (null) */
 function NumField(props: { label: string; title: string; value: number | null | undefined; onSet: (v: number | null) => void }) {
@@ -90,6 +90,8 @@ export default function Inspector() {
                 <NumField label="y max" title="fixed upper bound of the y axis (empty: automatic)" value={p().view.ymax} onSet={(v) => { const m = model(); if (m) setPanelView(m, 'y max', (pv) => { pv.ymax = v; }); }} />
               </div>
               <div class="row">
+                <Sel label="show as" title="a line graph, big current numbers (stat), or a table of last/min/max/mean" value={p().view.kind || 'graph'} options={[['graph', 'graph'], ['stat', 'stat'], ['table', 'table']]}
+                  onChange={(v) => { const m = model(); if (m) setPanelView(m, 'panel type', (pv) => { pv.kind = v as PanelKind; }); }} />
                 <Sel label="size" title="panel size on the board" value={p().view.size || 'normal'} options={[['normal', 'normal'], ['wide', 'full width'], ['tall', 'tall']]}
                   onChange={(v) => { const m = model(); if (m) setPanelView(m, 'panel size', (pv) => { pv.size = v as PanelSize; }); }} />
               </div>

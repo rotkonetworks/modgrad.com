@@ -589,15 +589,18 @@ async fn me(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
         .into_iter()
         .map(|(name, o)| {
             let (runs, last) = project_stats(&st, &name);
-            json!({ "name": name, "visibility": o.visibility.as_str(), "runs": runs, "last_unix": last, "anon": name.starts_with(crate::auth::ANON_PREFIX), "expires": Value::Null, "created": o.created })
+            json!({ "name": name, "visibility": o.visibility.as_str(), "runs": runs, "last_unix": last, "anon": name.starts_with(crate::auth::ANON_PREFIX), "expires": Value::Null, "created": o.created, "bytes": st.auth.quota.project_bytes(&name) })
         })
         .collect();
+    let (used, limit) = st.auth.quota.usage(&st.auth, &crate::quota::Payer::Account(account.clone()));
     let mut r = axum::Json(json!({
         "account": { "id": a.id, "created": a.created },
         "creds": creds,
         "projects": projects,
         "sessions": st.auth.sessions_json(&account, Some(&c)),
         "tokens": st.auth.tokens_json(&account),
+        // storage against the account's limit ([`crate::quota`]); limit null = unlimited
+        "usage": { "bytes": used, "limit_bytes": limit },
     }))
     .into_response();
     r.headers_mut().insert(header::SET_COOKIE, session_cookie(&st, &c));

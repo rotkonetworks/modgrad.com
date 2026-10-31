@@ -195,7 +195,8 @@ Accounts (sign in on the web)
                                    A bearer, when sent, decides; the cookie is not a fallback.
 
   Signed in (else 401 {"code": "signed_out"}):
-  GET    /api/v1/me                {account, creds, projects, sessions, tokens}
+  GET    /api/v1/me                {account, creds, projects (each with "bytes"), sessions, tokens,
+                                   usage: {bytes, limit_bytes (null = unlimited)}}
   DELETE /api/v1/me                {"confirm": "<account id>"}: account, sessions, tokens, project data
   POST   /api/v1/me/projects       {"name", "visibility"?: "private"|"public"} -> 201; 409 name_taken; 400 bad_name
                                    name: 3-40 of a-z 0-9 '-', not anon-…, not reserved

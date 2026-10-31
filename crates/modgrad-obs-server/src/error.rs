@@ -40,6 +40,8 @@ pub enum ReadError {
     Io(Arc<std::io::Error>),
     #[error("read task failed: {0}")]
     Join(String),
+    #[error("this read is {cells} values (keys x rows), over {cap}; ask for fewer keys (?keys=a,b), a step range (?from=&to=) or a stride (?stride=)")]
+    TooLarge { cells: usize, cap: usize },
 }
 
 impl From<std::io::Error> for ReadError {

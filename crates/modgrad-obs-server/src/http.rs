@@ -135,6 +135,7 @@ impl IntoResponse for ApiError {
             ApiError::Auth(e @ AuthError::Quota(_)) => (StatusCode::PAYLOAD_TOO_LARGE, e.to_string(), EX_START),
             ApiError::Auth(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), EX_LOG),
             ApiError::Read(e @ (ReadError::UnknownRun(_) | ReadError::UnknownKey { .. })) => (StatusCode::NOT_FOUND, e.to_string(), EX_READ),
+            ApiError::Read(e @ ReadError::TooLarge { .. }) => (StatusCode::PAYLOAD_TOO_LARGE, e.to_string(), EX_READ),
             ApiError::Read(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), EX_READ),
             ApiError::Ingest(e @ IngestError::State(S::UnknownRun(_))) => (StatusCode::NOT_FOUND, e.to_string(), EX_LOG),
             ApiError::Ingest(e @ IngestError::State(S::InvalidRunName(_) | S::Obs(_))) => (StatusCode::BAD_REQUEST, e.to_string(), EX_LOG),
@@ -462,7 +463,8 @@ pub(crate) async fn metric(AxState(st): AxState<AppState>, Path((run, key)): Pat
     let ReadResponse::History(full) = read(&st, ReadRequest::History { run: run.clone(), keys: vec![key.clone()], range: range_of(&q), stride: 1 }).await? else { return Err(ApiError::NotFound) };
     let n = full.steps.len();
     let stride = q.get("max_points").and_then(|m| m.parse::<usize>().ok()).filter(|&m| m > 0).map(|m| n.div_ceil(m)).unwrap_or(1).max(1);
-    let col = &full.columns[0].1;
+    // an unknown key has no column (review r8): a 404, not a panic (review r10)
+    let Some((_, col)) = full.columns.first() else { return Err(ApiError::Read(ReadError::UnknownKey { run, key })) };
     let pick: Vec<usize> = (0..n).filter(|i| i % stride == 0 || i + 1 == n).collect();
     ok_json(json!({
         "key": key,

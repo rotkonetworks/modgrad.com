@@ -189,6 +189,10 @@ impl State {
                         Record::Sample { step, t, sample } => b.push_sample(if *step == AUTO_STEP { last.unwrap_or(0) } else { *step }, t.unwrap_or(now), sample),
                     }
                 }
+                let have = r.summary_map().len();
+                if have + r.new_metric_keys(&b) > modgrad_obs::MAX_RUN_KEYS {
+                    return Err(StateError::Obs(format!("a run has at most {} distinct metric keys (it has {have}); log per-item values as an array or a table instead", modgrad_obs::MAX_RUN_KEYS)));
+                }
                 r.append_batch(&b)?;
                 if let Some(l) = last {
                     self.last_step.insert(run.clone(), l);

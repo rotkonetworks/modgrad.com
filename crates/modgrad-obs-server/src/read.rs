@@ -130,6 +130,9 @@ fn index_entry(name: &str, c: &RunCommit) -> Result<Value, ReadError> {
     Ok(entry)
 }
 
+/// Values one history read may build (keys x rows).
+pub const MAX_HISTORY_CELLS: usize = 4_000_000;
+
 fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
     match req {
         ReadRequest::ListRuns { filter, only } => {
@@ -155,7 +158,13 @@ fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
             let rd = load(commit(snap, &run)?)?;
             let known = rd.metric_keys();
             // only keys the run has get a column (an unknown key was a full column of NaN: review r8)
-            let keys: Vec<String> = if keys.is_empty() { known.clone() } else { keys.into_iter().filter(|k| known.contains(k)).collect() };
+            // de-duplicated and capped here, so every caller (v1, the W&B door, MCP) gets it (review r10)
+            let mut seen = std::collections::HashSet::new();
+            let keys: Vec<String> = if keys.is_empty() {
+                known.clone()
+            } else {
+                keys.into_iter().filter(|k| known.contains(k) && seen.insert(k.clone())).take(crate::http::MAX_HISTORY_KEYS).collect()
+            };
             // merge rows by step (later wins), as the static export does
             let mut rows: std::collections::BTreeMap<u64, (f64, std::collections::BTreeMap<&str, f64>)> = Default::default();
             for r in &rd.metrics {
@@ -174,6 +183,11 @@ fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
             let n = rows.len();
             let stride = stride.max(1);
             let pick: Vec<usize> = (0..n).filter(|i| i % stride == 0 || i + 1 == n).collect();
+            // the columns are keys x rows: refused before they are built
+            let cells = pick.len().saturating_mul(keys.len().max(1));
+            if cells > MAX_HISTORY_CELLS {
+                return Err(ReadError::TooLarge { cells, cap: MAX_HISTORY_CELLS });
+            }
             let mut b = HistoryBlock { steps: Vec::new(), t: Vec::new(), columns: keys.iter().map(|k| (k.clone(), Vec::new())).collect(), known };
             for i in pick {
                 let (s, (t, m)) = &rows[i];

@@ -79,6 +79,12 @@ impl From<io::Error> for ObsError {
     }
 }
 
+/// Distinct metric keys one run may have. Readers build a column per key
+/// over the run's rows, so keys x rows is what a read costs; a run that
+/// adds a new key on every row made a 214 KB write cost 4.7 GB to read
+/// (review r10).
+pub const MAX_RUN_KEYS: usize = 4096;
+
 /// Provenance written into `config.json` under `meta`.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Meta {
@@ -706,6 +712,12 @@ impl Run {
     /// `log` tool) that append a few rows and exit.
     pub fn flush_summary(&self) -> io::Result<()> {
         self.write_summary(None)
+    }
+
+    /// Metric keys `b` would add to this run (not yet in its summary).
+    pub fn new_metric_keys(&self, b: &Batch) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        b.last.iter().filter(|(k, _)| !self.summary.contains_key(k) && seen.insert(k.as_str())).count()
     }
 
     /// Current in-memory summary.

@@ -135,6 +135,9 @@ fn canonical_tool(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Requests one JSON-RPC batch may hold.
+pub const MAX_BATCH: usize = 64;
+
 pub struct Server {
     pub store: Box<dyn Store>,
 }
@@ -167,6 +170,11 @@ impl Server {
     /// Handle one JSON-RPC message; `None` for notifications.
     pub fn handle(&self, msg: &Value) -> Option<Value> {
         if let Value::Array(batch) = msg {
+            // a batch is bounded: each entry is a full answer (review r10: 36,000 tools/list in
+            // one 2 MB body made 188 MB of output)
+            if batch.len() > MAX_BATCH {
+                return Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": format!("a batch holds at most {MAX_BATCH} requests")}}));
+            }
             let out: Vec<Value> = batch.iter().filter_map(|m| self.handle(m)).collect();
             return (!out.is_empty()).then_some(Value::Array(out));
         }

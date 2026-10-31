@@ -190,12 +190,21 @@ pub fn build_run(rd: &RunData, rel: &str, source: &str) -> (Value, Vec<(String, 
     let mut files: Vec<(String, Value)> = Vec::new();
     let rows = merged(rd);
     let keys = rd.metric_keys();
+    // every series in one pass over the merged rows: per-key scans were keys x rows (review r10)
+    let mut series: BTreeMap<&str, (Vec<u64>, Vec<Value>)> = keys.iter().map(|k| (k.as_str(), (Vec::new(), Vec::new()))).collect();
+    for (s, r) in &rows {
+        for (k, v) in r {
+            if let Some((st, va)) = series.get_mut(k.as_str()) {
+                st.push(*s);
+                va.push(jnum(*v));
+            }
+        }
+    }
     let mut metric_files = Map::new();
-    for k in &keys {
-        let v = metric_json(rd, k, 0..u64::MAX, 1);
+    for (k, (st, va)) in series {
         let file = format!("metrics/{}.json", key_file(k));
-        metric_files.insert(k.clone(), json!({ "file": file, "n": v["step"].as_array().map_or(0, |a| a.len()) }));
-        files.push((file, v));
+        metric_files.insert(k.to_string(), json!({ "file": file, "n": st.len() }));
+        files.push((file, json!({ "key": k, "step": st, "value": va })));
     }
     let has_small = rows.len() > SMALL_THRESHOLD;
     if has_small {
@@ -205,10 +214,17 @@ pub fn build_run(rd: &RunData, rel: &str, source: &str) -> (Value, Vec<(String, 
         let mut cols: BTreeMap<&str, Vec<Value>> = keys.iter().map(|k| (k.as_str(), Vec::new())).collect();
         for ch in all.chunks(block) {
             steps.push(*ch.last().unwrap().0);
-            for k in &keys {
-                let vals: Vec<f64> = ch.iter().filter_map(|(_, r)| r.get(k)).copied().filter(|v| v.is_finite()).collect();
-                let v = if vals.is_empty() { f64::NAN } else { vals.iter().sum::<f64>() / vals.len() as f64 };
-                cols.get_mut(k.as_str()).unwrap().push(jnum(v));
+            // sums over the values present in the chunk, not every key over every row
+            let mut acc: BTreeMap<&str, (f64, usize)> = BTreeMap::new();
+            for (_, r) in ch {
+                for (k, v) in r.iter().filter(|(_, v)| v.is_finite()) {
+                    let e = acc.entry(k.as_str()).or_insert((0.0, 0));
+                    e.0 += v;
+                    e.1 += 1;
+                }
+            }
+            for (k, col) in cols.iter_mut() {
+                col.push(jnum(acc.get(k).map_or(f64::NAN, |(s, n)| s / *n as f64)));
             }
         }
         files.push(("metrics.small.json".into(), json!({ "step": steps, "keys": cols, "block": block })));

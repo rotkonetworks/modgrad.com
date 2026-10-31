@@ -33,6 +33,9 @@ pub async fn post_mcp(AxState(st): AxState<AppState>, peer: Option<axum::extract
     // the tool calls below reach this server over loopback: they carry the caller's address so
     // each agent has its own per-client limits (review r4b: all agents shared 127.0.0.1's)
     let client = crate::portal::client_ip(peer.map(|c| c.0), &h);
+    // a few at a time: each holds a blocking thread and its whole answer (review r10)
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let Ok(_slot) = SLOTS.acquire().await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
     let reply = tokio::task::spawn_blocking(move || {
         let server = Server::new(Box::new(RemoteStore::new(&internal, token)));
         // URLs in tool output (board links, the store description) name the

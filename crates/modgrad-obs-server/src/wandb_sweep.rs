@@ -39,8 +39,32 @@ const MAX_NEST: usize = 32;
 /// Most runs a sweep query lists.
 const MAX_LIST: usize = 1000;
 
-/// Sweep files are read-modify-written: one at a time.
-static LOCK: Mutex<()> = Mutex::new(());
+/// A sweep's file is read-modify-written: one writer per sweep (other
+/// sweeps, and other tenants, are not held up).
+fn sweep_lock(proj: &str, id: &str) -> std::sync::Arc<Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, std::sync::Arc<Mutex<()>>>>> = std::sync::OnceLock::new();
+    let mut m = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > 10_000 {
+        m.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
+    }
+    m.entry(format!("{proj}/{id}")).or_default().clone()
+}
+
+/// Runs a sweep has handed out: a counter in its file (older files kept
+/// the list there) plus an append-only `<id>.handed.jsonl` of
+/// `{run, i, at}`. A run's parameters are `params(search, i)`, so they are
+/// never stored.
+fn handed_count(s: &Value) -> usize {
+    s["handed_n"].as_u64().map(|n| n as usize).or_else(|| s["handed"].as_array().map(Vec::len)).unwrap_or(0)
+}
+
+fn handed_runs(dir: &std::path::Path, id: &str, s: &Value) -> Vec<String> {
+    let mut out: Vec<String> = s["handed"].as_array().map(|a| a.iter().filter_map(|h| h["run"].as_str().map(String::from)).collect()).unwrap_or_default();
+    if let Ok(t) = std::fs::read_to_string(dir.join(format!("{id}.handed.jsonl"))) {
+        out.extend(t.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|h| h["run"].as_str().map(String::from)));
+    }
+    out
+}
 
 fn bad(msg: impl Into<String>) -> axum::response::Response {
     gql_err(StatusCode::BAD_REQUEST, format!("modgrad-obs: {}", msg.into()))
@@ -331,11 +355,12 @@ async fn upsert(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
     let (desc, display) = (v.get("description").cloned().filter(Value::is_string), v.get("displayName").cloned().filter(Value::is_string));
     let p2 = proj.clone();
     let id = tokio::task::spawn_blocking(move || -> Result<String, axum::response::Response> {
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         match existing {
             Some(full) => {
                 let id = full.strip_prefix(&format!("{p2}/")).unwrap_or(&full);
                 let id = id_of(id).ok_or_else(|| bad("unknown sweep id"))?;
+                let lock = sweep_lock(&p2, &id);
+                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let mut s = load(&dir, &id).ok_or_else(|| gql_err(StatusCode::NOT_FOUND, "modgrad-obs: no such sweep in this project"))?;
                 if let Some(st) = state {
                     s["state"] = json!(st);
@@ -356,7 +381,7 @@ async fn upsert(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
                 let id = new_id();
                 let now = modgrad_obs::now_unix();
                 let s = json!({ "id": id, "project": p2, "config_yaml": yaml, "config": j, "state": state.unwrap_or_else(|| "RUNNING".into()),
-                    "description": desc, "display_name": display, "created": now, "updated": now, "handed": [], "agents": 0 });
+                    "description": desc, "display_name": display, "created": now, "updated": now, "handed_n": 0, "agents": 0 });
                 save(&dir, &id, &s).map_err(bad)?;
                 Ok(id)
             }
@@ -386,8 +411,10 @@ async fn create_agent(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
     let sweep = id_of(str_var(v, "sweep").unwrap_or("")).ok_or_else(|| bad("CreateAgent needs the sweep id"))?;
     let dir = sweeps_dir(st, &proj);
     let s2 = sweep.clone();
+    let p2 = proj.clone();
     let n = tokio::task::spawn_blocking(move || -> Result<u64, axum::response::Response> {
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = sweep_lock(&p2, &s2);
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = load(&dir, &s2).ok_or_else(|| gql_err(StatusCode::NOT_FOUND, "modgrad-obs: no such sweep in this project"))?;
         let n = s["agents"].as_u64().unwrap_or(0) + 1;
         s["agents"] = json!(n);
@@ -406,7 +433,8 @@ async fn heartbeat(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
     let busy = str_var(v, "runState").and_then(|s| serde_json::from_str::<Value>(s).ok()).and_then(|r| r.as_object().map(|m| m.values().any(|x| x.as_bool() == Some(true)))).unwrap_or(false);
     let dir = sweeps_dir(st, &proj);
     let cmds = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, axum::response::Response> {
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = sweep_lock(&proj, &sweep);
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = load(&dir, &sweep).ok_or_else(|| gql_err(StatusCode::NOT_FOUND, "modgrad-obs: the sweep is gone"))?;
         let state = s["state"].as_str().unwrap_or("RUNNING").to_string();
         if matches!(state.as_str(), "CANCELED" | "FINISHED") {
@@ -416,7 +444,7 @@ async fn heartbeat(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
             return Ok(vec![]);
         }
         let search = search_of(&s["config"]).map_err(bad)?;
-        let handed = s["handed"].as_array().map_or(0, Vec::len);
+        let handed = handed_count(&s);
         if handed >= search.cap {
             s["state"] = json!("FINISHED");
             save(&dir, &sweep, &s).map_err(bad)?;
@@ -424,9 +452,13 @@ async fn heartbeat(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
         }
         let p = params(&search, handed);
         let run_id = new_id();
-        if let Some(h) = s["handed"].as_array_mut() {
-            h.push(json!({ "run": run_id, "params": p, "at": modgrad_obs::now_unix() }));
+        // the run first (append-only), then the counter that says it was handed out
+        {
+            use std::io::Write;
+            let line = json!({ "run": run_id, "i": handed, "at": modgrad_obs::now_unix() }).to_string() + "\n";
+            std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{sweep}.handed.jsonl"))).and_then(|mut f| f.write_all(line.as_bytes())).map_err(|e| bad(e.to_string()))?;
         }
+        s["handed_n"] = json!(handed + 1);
         s["updated"] = json!(modgrad_obs::now_unix());
         save(&dir, &sweep, &s).map_err(bad)?;
         let args: Map<String, Value> = p.into_iter().map(|(k, v)| (k, json!({ "value": v }))).collect();
@@ -443,15 +475,15 @@ async fn sweep_query(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
     let Some(sweep) = str_var(v, "sweep").or_else(|| str_var(v, "name")).and_then(id_of) else { return Err(bad("the query needs the sweep id")) };
     let dir = sweeps_dir(st, &proj);
     let s2 = sweep.clone();
-    let Some(s) = tokio::task::spawn_blocking(move || load(&dir, &s2)).await.ok().flatten() else {
+    let Some((s, handed)) = tokio::task::spawn_blocking(move || load(&dir, &s2).map(|s| { let h = handed_runs(&dir, &s2, &s); (s, h) })).await.ok().flatten() else {
         return Ok(json!({ "project": { "sweep": null } }));
     };
-    // the sweep's runs: the project's runs that carry its id
+    // the sweep's runs: the runs it handed out that exist (and still carry its id);
+    // only those are read, not every run of the project
     let snap = st.read.snapshot();
-    let prefix = format!("{proj}/");
-    let picks: Vec<(String, PathBuf, bool)> = snap.runs.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, rc)| (k.clone(), rc.dir.clone(), rc.finished)).collect();
+    let picks: Vec<(String, PathBuf, bool)> = handed.iter().rev().filter_map(|r| { let id = format!("{proj}/{r}"); snap.runs.get(&id).map(|rc| (id, rc.dir.clone(), rc.finished)) }).take(MAX_LIST).collect();
     let sw = sweep.clone();
-    let infos = tokio::task::spawn_blocking(move || picks.iter().map(|(id, d, f)| load_info(id, d, *f)).filter(|i| i.extra.get("sweep_id").and_then(Value::as_str) == Some(sw.as_str())).take(MAX_LIST).collect::<Vec<_>>()).await.unwrap_or_default();
+    let infos = tokio::task::spawn_blocking(move || picks.iter().map(|(id, d, f)| load_info(id, d, *f)).filter(|i| i.extra.get("sweep_id").and_then(Value::as_str) == Some(sw.as_str())).collect::<Vec<_>>()).await.unwrap_or_default();
     let edges: Vec<Value> = infos
         .iter()
         .map(|i| {

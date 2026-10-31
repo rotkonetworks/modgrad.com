@@ -1460,6 +1460,8 @@ dependencies = [
  "h3-quinn",
  "http-body-util",
  "modgrad-obs",
+ "modgrad-obs-format",
+ "modgrad-obs-store",
  "png",
  "proptest",
  "quinn",
@@ -1480,6 +1482,16 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "yaml-rust2",
+]
+
+[[package]]
+name = "modgrad-obs-store"
+version = "0.1.0"
+dependencies = [
+ "modgrad-obs-analysis",
+ "modgrad-obs-format",
+ "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]

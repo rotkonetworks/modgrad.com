@@ -1,0 +1,19 @@
+[package]
+name = "modgrad-obs-store"
+version = "0.1.0"
+edition = "2024"
+description = "The browser's RunStore: ingests the committed bytes of a run (modgrad-obs-format), keeps wanted metric keys as f32 columns, array records as metadata until a key is opened, and answers chart requests with the analysis kernels; compiled to wasm for the dashboard's worker"
+license = "MIT"
+
+# The wasm artifact is built with `cargo rustc --crate-type cdylib --features
+# wasm` (scripts/build_obs_wasm.sh); the plain rlib is ordinary Rust.
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+modgrad-obs-format = { path = "../modgrad-obs-format" }
+modgrad-obs-analysis = { path = "../modgrad-obs-analysis" }
+serde_json = "1"
+wasm-bindgen = { version = "0.2.126", optional = true }

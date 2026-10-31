@@ -58,5 +58,8 @@ russh = { version = "=0.64.1", optional = true, default-features = false, featur
 modgrad-obs = { path = "../modgrad-obs", features = ["h3"] }
 rcgen = "0.13.2"
 tower-test = "0.4"
+# the browser RunStore must give the columns the history endpoint gives
+modgrad-obs-store = { path = "../modgrad-obs-store" }
+modgrad-obs-format = { path = "../modgrad-obs-format" }
 proptest = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "test-util"] }

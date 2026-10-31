@@ -47,6 +47,16 @@ pub enum LiveKind {
     Samples,
     /// The run's summary changed (`data.finished` says whether it ended).
     Summary,
+    /// Offsets, not rows (design `obs-client-side.md` §3.3): `data` =
+    /// `{stream, committed, finished}`, `stream` one of `metrics`, `arrays`,
+    /// `events`, `samples` and `committed` its new committed byte length
+    /// (the `X-Obs-Committed` of `GET .../raw/<stream>`). Sent when a stream
+    /// grows, when a run appears with data, and (for every stream) when the
+    /// run finishes. A few hundred bytes whatever the write, so it does not
+    /// feed the ring-amplification class of review r9; the client fetches
+    /// the new range itself. Sent alongside the older kinds until the
+    /// dashboard has moved.
+    Committed,
     /// Too much changed to ship; refetch `data.run` (or everything if absent).
     Resync,
 }
@@ -59,6 +69,7 @@ impl LiveKind {
             LiveKind::Events => "events",
             LiveKind::Samples => "samples",
             LiveKind::Summary => "summary",
+            LiveKind::Committed => "committed",
             LiveKind::Resync => "resync",
         }
     }
@@ -88,6 +99,8 @@ struct Seen {
     deferred: bool,
     /// Bytes of `samples.jsonl` read (always ends at a line end) and the lines in them.
     samples: (u64, u64),
+    /// Committed lengths last announced as [`LiveKind::Committed`] (metrics, arrays, events, samples).
+    announced: [u64; 4],
     /// The earliest an array append alone may rebuild this run's entry again (unix seconds).
     entry_at: f64,
 }
@@ -170,7 +183,7 @@ impl Live {
         let mut seen: HashMap<String, Seen> = first
             .runs
             .iter()
-            .map(|(k, c)| (k.clone(), Seen { committed: c.committed, finished: c.finished, summary_mtime: mtime(&c.dir.join("summary.json")), config_mtime: mtime(&c.dir.join("config.json")), samples: samples_extent(&c.dir), entry_at: 0.0, deferred: false }))
+            .map(|(k, c)| (k.clone(), Seen { committed: c.committed, finished: c.finished, summary_mtime: mtime(&c.dir.join("summary.json")), config_mtime: mtime(&c.dir.join("config.json")), samples: samples_extent(&c.dir), announced: [c.committed[0], c.committed[1], c.committed[2], samples_extent(&c.dir).0], entry_at: 0.0, deferred: false }))
             .collect();
         let reader = live.clone();
         tokio::spawn(async move {
@@ -231,7 +244,7 @@ impl Live {
         };
         for (run, c) in &snap.runs {
             let fresh = !seen.contains_key(run);
-            let prev = seen.get(run).copied().unwrap_or(Seen { committed: [0; 3], finished: false, summary_mtime: None, config_mtime: None, samples: (0, 0), entry_at: 0.0, deferred: false });
+            let prev = seen.get(run).copied().unwrap_or(Seen { committed: [0; 3], finished: false, summary_mtime: None, config_mtime: None, samples: (0, 0), announced: [0; 4], entry_at: 0.0, deferred: false });
             let cm = mtime(&c.dir.join("config.json"));
             // the entry carries config, the arrays index and last_step: re-send
             // it when config changes after the first rows or arrays land; for array appends
@@ -308,12 +321,20 @@ impl Live {
             if resync {
                 out.push(msg(LiveKind::Resync, run, json!({})));
             }
+            // offsets only: one small message per stream that grew (all of them on finish)
+            let now_committed = [c.committed[0], c.committed[1], c.committed[2], samples.0];
+            let finish_flip = !fresh && c.finished != prev.finished;
+            for (i, stream) in crate::raw::STREAMS.iter().enumerate() {
+                if now_committed[i] != prev.announced[i] || finish_flip {
+                    out.push(msg(LiveKind::Committed, run, json!({ "stream": stream, "committed": now_committed[i], "finished": c.finished })));
+                }
+            }
             let sm = mtime(&c.dir.join("summary.json"));
             if !fresh && (c.finished != prev.finished || sm != prev.summary_mtime) {
                 let summary = std::fs::read(c.dir.join("summary.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
                 out.push(msg(LiveKind::Summary, run, json!({ "finished": c.finished, "summary": summary })));
             }
-            seen.insert(run.clone(), Seen { committed: [c.committed[0], arrays_seen, c.committed[2]], finished: c.finished, summary_mtime: sm, config_mtime: cm_seen, samples, entry_at, deferred });
+            seen.insert(run.clone(), Seen { committed: [c.committed[0], arrays_seen, c.committed[2]], finished: c.finished, summary_mtime: sm, config_mtime: cm_seen, samples, announced: now_committed, entry_at, deferred });
         }
         out
     }

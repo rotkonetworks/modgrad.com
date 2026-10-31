@@ -656,8 +656,11 @@ async fn get_dispatch(st: AxState<AppState>, peer: Option<axum::extract::Connect
     if crate::files::split_files(&st.0, &path).is_some() {
         return crate::files::get_file(&st.0, &path, &q.0, &h).await;
     }
-    let Some((run, action)) = split_action(&path, &["stream", "history", "config", "summary", "events", "samples"]) else {
-        return Err(ApiError::Teach { status: StatusCode::NOT_FOUND, error: format!("no GET endpoint /api/v1/runs/{path}; the run reads are .../history, .../config, .../summary, .../events, .../samples and .../stream"), example: r#"curl "$OBS/api/v1/runs/my-project/my-run/history?keys=loss&from=0""# });
+    if let Some((run, stream, url)) = crate::raw::split_raw(&path) {
+        return if url { crate::raw::get_raw_url(&st.0, run, stream, &h).await } else { crate::raw::get_raw(&st.0, run, stream, &q.0, &h).await };
+    }
+    let Some((run, action)) = split_action(&path, &["stream", "history", "config", "summary", "events", "samples", "manifest"]) else {
+        return Err(ApiError::Teach { status: StatusCode::NOT_FOUND, error: format!("no GET endpoint /api/v1/runs/{path}; the run reads are .../history, .../config, .../summary, .../events, .../samples, .../manifest, .../raw/<stream> and .../stream"), example: r#"curl "$OBS/api/v1/runs/my-project/my-run/history?keys=loss&from=0""# });
     };
     let run = Path(run.to_string());
     match action {
@@ -666,6 +669,7 @@ async fn get_dispatch(st: AxState<AppState>, peer: Option<axum::extract::Connect
             let slot = stream_slot(&st.0, peer, &h)?;
             Ok(sse(&st.0, Filter::Runs(vec![run.0]), &h, slot))
         }
+        "manifest" => crate::raw::get_manifest(&st.0, &run.0, &h).await,
         "history" => hh::history(st, run, q, h).await,
         "config" => hh::config(st, run, h).await,
         "summary" => hh::summary(st, run, h).await,

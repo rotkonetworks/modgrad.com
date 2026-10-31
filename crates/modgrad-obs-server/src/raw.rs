@@ -1,0 +1,472 @@
+//! Committed bytes, not parsed rows (design `docs/design/obs-client-side.md`
+//! §3.1 and §3.2): the two routes the browser reader is built on.
+//!
+//! * `GET /api/v1/runs/<run>/manifest`: small facts the server wrote itself
+//!   (`config.json`, `summary.json`, `.keys.json`, the committed offsets, the
+//!   finished flag, the project's epoch). **No JSONL is read** (invariant 1);
+//!   the only bytes of a data file that are looked at are the last few of
+//!   `samples.jsonl`, to find its last newline (see below).
+//! * `GET /api/v1/runs/<run>/raw/<stream>`, `stream` in
+//!   `metrics | arrays | events | samples`: the stream's bytes, one `Range`
+//!   at a time.
+//!
+//! Invariants of the raw route:
+//!
+//! * **Committed only** (invariant 2). The served range is clipped to the
+//!   committed length of the stream as of the request's snapshot, so the
+//!   reader never sees a torn line. `metrics`, `arrays` and `events` use
+//!   [`modgrad_obs::Run::committed`] as published in the snapshot.
+//!   `samples.jsonl` is *not* tracked in the snapshot (it lives outside
+//!   [`modgrad_obs::JSONL_FILES`]), so its committed length is **the file
+//!   length at request time, backed off to the last newline**: a crash can
+//!   leave a torn final sample that is only repaired by the next sample write.
+//! * **Same access rule** (invariant 3). `AppState::guard`, like every run
+//!   read, or a signed URL bound to (run, stream) and the project's epoch
+//!   ([`crate::files::signed_raw_url`]). The guard runs before the run is
+//!   looked up, so a missing run answers like one the caller may not read.
+//! * **O(1) memory**: the file is streamed in [`CHUNK`]-sized reads (one
+//!   `spawn_blocking` `pread` per chunk); no response holds more than a chunk,
+//!   whatever the run's size. One response carries at most
+//!   [`MAX_RESPONSE`] bytes; the client pages.
+//! * `ETag: "<epoch>-<stream>-<committed>"` names the stream's bytes
+//!   `[0, committed)`. Streams are append-only, so equal committed means
+//!   equal bytes; the epoch changes on visibility change, claim, token
+//!   revocation and deletion, so cached responses die with them.
+//!
+//! Range handling (single `bytes=` range; anything else is a 400 that
+//! teaches, stricter than RFC 9110 which would ignore it):
+//! `a-b`, `a-`, `-n`. The range is clipped to `committed`, then to
+//! [`MAX_RESPONSE`] bytes from its start (the response says what it holds in
+//! `Content-Range`; continue at `end + 1`). A first byte at or past
+//! `committed` is a 416 with `Content-Range: bytes */<committed>` and
+//! `X-Obs-Committed`. Without `Range`, a stream of at most [`MAX_RESPONSE`]
+//! bytes is a 200; a larger one is refused with 413 (never a truncated 200).
+
+use crate::files::{Purpose, epoch, verify_sig};
+use crate::http::{ApiError, AppState};
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+/// Most bytes one raw response carries.
+pub const MAX_RESPONSE: u64 = 8 << 20;
+/// Bytes read from the file per step of a streamed response.
+pub const CHUNK: usize = 128 << 10;
+/// The streams `raw/<stream>` serves, in manifest order.
+pub const STREAMS: [&str; 4] = ["metrics", "arrays", "events", "samples"];
+/// Most bytes of `config.json` / `summary.json` / `.keys.json` a manifest
+/// reads (config and summary merges are capped at 64 KiB at ingest, review
+/// r10; a file past this is left out of the manifest and said so).
+pub const MAX_META_FILE: u64 = 256 << 10;
+pub const MAX_KEYS_FILE: u64 = 4 << 20;
+
+const EX_RAW: &str = r#"curl "$OBS/api/v1/runs/my-project/my-run/raw/metrics" -H "Range: bytes=0-1048575" -H "Authorization: Bearer $MODGRAD_TOKEN""#;
+
+fn teach(status: StatusCode, error: impl Into<String>) -> ApiError {
+    ApiError::Teach { status, error: error.into(), example: EX_RAW }
+}
+
+/// `<run>/raw/<stream>` (or `<run>/raw/<stream>/url`) of a path under
+/// `/api/v1/runs/`: `(run, stream, is_url)`. Purely syntactic; the stream
+/// name is validated by the handler.
+pub fn split_raw(path: &str) -> Option<(&str, &str, bool)> {
+    let p = path.trim_matches('/');
+    let (head, last) = p.rsplit_once('/')?;
+    let (head, stream, url) = if last == "url" {
+        let (h2, s) = head.rsplit_once('/')?;
+        (h2, s, true)
+    } else {
+        (head, last, false)
+    };
+    let (run, kw) = head.rsplit_once('/')?;
+    (kw == "raw" && !run.is_empty()).then_some((run, stream, url))
+}
+
+// ----------------------------------------------------------------- committed
+
+/// The committed byte length of `stream` of the run at `dir`, as of `commit`.
+/// `samples`: the file length now, backed off to the last newline (module
+/// docs). Reads at most the final blocks of the file, scanning for `\n`.
+fn committed_of(commit: &crate::state::RunCommit, stream: &str) -> std::io::Result<u64> {
+    match stream {
+        "metrics" => Ok(commit.committed[0]),
+        "arrays" => Ok(commit.committed[1]),
+        "events" => Ok(commit.committed[2]),
+        _ => last_newline_end(&commit.dir.join(modgrad_obs::SAMPLES_FILE)),
+    }
+}
+
+/// Offset just past the last `\n` of `path` (0 when none or no file).
+pub fn last_newline_end(path: &Path) -> std::io::Result<u64> {
+    let f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut end = f.metadata()?.len();
+    let mut buf = [0u8; 8192];
+    while end > 0 {
+        let start = end.saturating_sub(buf.len() as u64);
+        let n = (end - start) as usize;
+        f.read_exact_at(&mut buf[..n], start)?;
+        if let Some(i) = buf[..n].iter().rposition(|&b| b == b'\n') {
+            return Ok(start + i as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+// --------------------------------------------------------------------- range
+
+/// A parsed `Range: bytes=…` header.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ByteRange {
+    /// `a-b` / `a-`: first byte, optional last byte (inclusive).
+    From(u64, Option<u64>),
+    /// `-n`: the last n bytes.
+    Suffix(u64),
+}
+
+/// What a range resolves to against a committed length.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Resolved {
+    /// Serve bytes `start..=end`.
+    Part { start: u64, end: u64 },
+    /// 416.
+    Unsatisfiable,
+}
+
+fn num(s: &str) -> Option<u64> {
+    // an all-digit value too big for u64 is a position past any file
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().unwrap_or(u64::MAX))
+}
+
+/// Parse a `Range` header value: one `bytes=` range, nothing else.
+pub fn parse_range(v: &str) -> Result<ByteRange, String> {
+    let spec = v.trim().strip_prefix("bytes=").ok_or("only the bytes unit is served: Range: bytes=<first>-<last>")?;
+    if spec.contains(',') {
+        return Err("one range per request: a multi-range Range is not served".into());
+    }
+    let bad = || format!("cannot read {v:?}: use bytes=<first>-<last>, bytes=<first>- or bytes=-<count>");
+    let (a, b) = spec.trim().split_once('-').ok_or_else(bad)?;
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() {
+        return num(b).map(ByteRange::Suffix).ok_or_else(bad);
+    }
+    let first = num(a).ok_or_else(bad)?;
+    if b.is_empty() {
+        return Ok(ByteRange::From(first, None));
+    }
+    let last = num(b).ok_or_else(bad)?;
+    if last < first {
+        return Err(bad());
+    }
+    Ok(ByteRange::From(first, Some(last)))
+}
+
+/// Clip `r` to `committed` bytes and to [`MAX_RESPONSE`] from its start.
+pub fn resolve(r: ByteRange, committed: u64) -> Resolved {
+    if committed == 0 {
+        return Resolved::Unsatisfiable;
+    }
+    let (start, end) = match r {
+        ByteRange::From(a, _) if a >= committed => return Resolved::Unsatisfiable,
+        ByteRange::From(a, b) => (a, b.unwrap_or(u64::MAX).min(committed - 1)),
+        ByteRange::Suffix(0) => return Resolved::Unsatisfiable,
+        ByteRange::Suffix(n) => (committed.saturating_sub(n), committed - 1),
+    };
+    Resolved::Part { start, end: end.min(start.saturating_add(MAX_RESPONSE - 1)) }
+}
+
+/// `If-None-Match` against `etag` (weak validators compare equal; `*` matches).
+fn none_match(h: &HeaderMap, etag: &str) -> bool {
+    h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(',').map(str::trim).any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == etag))
+}
+
+// ------------------------------------------------------------------- handler
+
+/// The access check shared by the raw routes: a valid signature for exactly
+/// (run, stream) at the project's current epoch, or the guard every run read
+/// goes through.
+fn authorize(st: &AppState, h: &HeaderMap, q: &HashMap<String, String>, run: &str, stream: &str) -> Result<(), ApiError> {
+    if q.contains_key("sig") {
+        verify_sig(Purpose::Raw, run, stream, q)
+    } else {
+        st.guard(h, run)
+    }
+}
+
+fn set(r: &mut Response, k: header::HeaderName, v: &str) {
+    if let Ok(v) = HeaderValue::from_str(v) {
+        r.headers_mut().insert(k, v);
+    }
+}
+
+/// `Cache-Control`: a public project's bytes revalidate on every use; any
+/// other is for the requesting browser only.
+fn cache_policy(st: &AppState, h: &HeaderMap, run: &str) -> &'static str {
+    match crate::portal::access(st, h, crate::account::project_of(run)) {
+        crate::account::Access::Open => "public, max-age=0, must-revalidate",
+        _ => "private",
+    }
+}
+
+/// `len` bytes of `file` from `start`, in [`CHUNK`]-sized pieces: the only
+/// buffer a response ever holds. A file that comes up short (replaced under
+/// us) aborts the response: a Content-Length lie is worse than a reset.
+fn pages(file: Option<File>, start: u64, len: u64) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
+    async_stream::try_stream! {
+        let Some(file) = file else { return };
+        let file = std::sync::Arc::new(file);
+        let (mut at, stop) = (start, start + len);
+        while at < stop {
+            let n = (stop - at).min(CHUNK as u64) as usize;
+            let (f, from) = (file.clone(), at);
+            let buf = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                let mut b = vec![0u8; n];
+                f.read_exact_at(&mut b, from)?;
+                Ok(b)
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            at += n as u64;
+            yield Bytes::from(buf);
+        }
+    }
+}
+
+/// `GET /api/v1/runs/<run>/raw/<stream>`.
+pub async fn get_raw(st: &AppState, run: &str, stream: &str, q: &HashMap<String, String>, h: &HeaderMap) -> Result<Response, ApiError> {
+    authorize(st, h, q, run, stream)?;
+    let Some(&stream) = STREAMS.iter().find(|s| **s == stream) else {
+        return Err(teach(StatusCode::NOT_FOUND, format!("no raw stream {stream:?}: one of {}", STREAMS.join(", "))));
+    };
+    let commit = st.read.snapshot().runs.get(run).cloned().ok_or(ApiError::NotFound)?;
+    let committed = committed_of(&commit, stream).map_err(|e| ApiError::Bad(format!("cannot read {stream}: {e}")))?;
+    let etag = format!("\"{}-{stream}-{committed}\"", epoch(crate::account::project_of(run)));
+    let cache = cache_policy(st, h, run);
+    let finish = |mut r: Response| {
+        set(&mut r, header::ETAG, &etag);
+        set(&mut r, header::CACHE_CONTROL, cache);
+        set(&mut r, header::ACCEPT_RANGES, "bytes");
+        set(&mut r, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+        set(&mut r, header::HeaderName::from_static("x-obs-committed"), &committed.to_string());
+        r
+    };
+    if none_match(h, &etag) {
+        return Ok(finish(StatusCode::NOT_MODIFIED.into_response()));
+    }
+    // If-Range: a stale validator means the client's idea of the bytes is old; send the
+    // representation, not a slice of the new one
+    let range_hdr = h.get(header::RANGE).and_then(|v| v.to_str().ok()).filter(|_| h.get(header::IF_RANGE).and_then(|v| v.to_str().ok()).is_none_or(|v| v.trim() == etag));
+    let (status, start, end) = match range_hdr {
+        Some(v) => {
+            let r = parse_range(v).map_err(|e| teach(StatusCode::BAD_REQUEST, e))?;
+            match resolve(r, committed) {
+                Resolved::Part { start, end } => (StatusCode::PARTIAL_CONTENT, start, end),
+                Resolved::Unsatisfiable => {
+                    let mut r = teach(StatusCode::RANGE_NOT_SATISFIABLE, format!("{v:?} starts at or past the committed length {committed}; the stream is {committed} bytes"))
+                        .into_response();
+                    set(&mut r, header::CONTENT_RANGE, &format!("bytes */{committed}"));
+                    return Ok(finish(r));
+                }
+            }
+        }
+        None if committed <= MAX_RESPONSE => (StatusCode::OK, 0, committed.saturating_sub(1)),
+        None => {
+            let mut r = teach(StatusCode::PAYLOAD_TOO_LARGE, format!("the stream is {committed} bytes; a response carries at most {MAX_RESPONSE}: send Range: bytes=0-{}", MAX_RESPONSE - 1)).into_response();
+            r = finish(r);
+            return Ok(r);
+        }
+    };
+    let len = if committed == 0 { 0 } else { end - start + 1 };
+    let path = commit.dir.join(match stream {
+        "samples" => modgrad_obs::SAMPLES_FILE,
+        s => modgrad_obs::JSONL_FILES[STREAMS.iter().position(|x| *x == s).unwrap_or(0)],
+    });
+    let file = if len == 0 { None } else { Some(std::fs::File::open(&path).map_err(|e| ApiError::Bad(format!("cannot read {stream}: {e}")))?) };
+    let body = Body::from_stream(pages(file, start, len));
+    let mut r = Response::new(body);
+    *r.status_mut() = status;
+    set(&mut r, header::CONTENT_TYPE, "application/x-ndjson");
+    set(&mut r, header::CONTENT_LENGTH, &len.to_string());
+    if status == StatusCode::PARTIAL_CONTENT {
+        set(&mut r, header::CONTENT_RANGE, &format!("bytes {start}-{end}/{committed}"));
+    }
+    Ok(finish(r))
+}
+
+/// `GET /api/v1/runs/<run>/raw/<stream>/url`: a URL that reads `stream`
+/// with no credential until it expires or the project's epoch moves. Guarded
+/// like the read itself (a signed URL does not mint more signed URLs).
+pub async fn get_raw_url(st: &AppState, run: &str, stream: &str, h: &HeaderMap) -> Result<Response, ApiError> {
+    st.guard(h, run)?;
+    if !STREAMS.contains(&stream) {
+        return Err(teach(StatusCode::NOT_FOUND, format!("no raw stream {stream:?}: one of {}", STREAMS.join(", "))));
+    }
+    if !st.read.snapshot().runs.contains_key(run) {
+        return Err(ApiError::NotFound);
+    }
+    let mut r = axum::Json(json!({
+        "url": crate::files::signed_raw_url(&st.base_url(h), run, stream),
+        "expires_unix": (modgrad_obs::now_unix() + crate::files::DOWNLOAD_TTL).floor(),
+    }))
+    .into_response();
+    set(&mut r, header::CACHE_CONTROL, "no-store");
+    Ok(r)
+}
+
+// ------------------------------------------------------------------ manifest
+
+/// A small JSON file, or `None` when absent, unparsable or over `cap`.
+fn small_json(path: &Path, cap: u64) -> (Option<Value>, bool) {
+    let Ok(f) = File::open(path) else { return (None, false) };
+    let mut buf = Vec::new();
+    if f.take(cap + 1).read_to_end(&mut buf).is_err() {
+        return (None, false);
+    }
+    if buf.len() as u64 > cap {
+        return (None, true);
+    }
+    (serde_json::from_slice(&buf).ok(), false)
+}
+
+fn unix_mtime(p: &Path) -> Option<f64> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok().map(crate::live::unix_of)
+}
+
+/// `GET /api/v1/runs/<run>/manifest`.
+pub async fn get_manifest(st: &AppState, run: &str, h: &HeaderMap) -> Result<Response, ApiError> {
+    st.guard(h, run)?;
+    let commit = st.read.snapshot().runs.get(run).cloned().ok_or(ApiError::NotFound)?;
+    let (run2, epoch) = (run.to_string(), epoch(crate::account::project_of(run)));
+    let v = tokio::task::spawn_blocking(move || manifest(&run2, epoch, &commit))
+        .await
+        .map_err(|e| ApiError::Bad(e.to_string()))?
+        .map_err(|e| ApiError::Bad(format!("cannot read the run: {e}")))?;
+    let mut r = axum::Json(v).into_response();
+    set(&mut r, header::CACHE_CONTROL, cache_policy(st, h, run));
+    Ok(r)
+}
+
+/// The manifest of one run (module docs). Nothing here parses a JSONL file.
+pub fn manifest(run: &str, epoch: u64, commit: &crate::state::RunCommit) -> std::io::Result<Value> {
+    let dir = &commit.dir;
+    let (cfg, cfg_big) = small_json(&dir.join("config.json"), MAX_META_FILE);
+    let (sum, sum_big) = small_json(&dir.join("summary.json"), MAX_META_FILE);
+    let (keys, keys_big) = small_json(&dir.join(modgrad_obs::KEYS_FILE), MAX_KEYS_FILE);
+    let (mut metric_keys, mut array_keys) = (Vec::new(), Vec::new());
+    for k in keys.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        match k.split_once(':') {
+            Some(("m", k)) => metric_keys.push(k),
+            Some(("a", k)) => array_keys.push(k),
+            _ => {}
+        }
+    }
+    let mut committed = serde_json::Map::new();
+    for s in STREAMS {
+        committed.insert(s.into(), json!(committed_of(commit, s)?));
+    }
+    let cfg = cfg.unwrap_or(Value::Null);
+    let updated = std::iter::once("summary.json")
+        .chain(modgrad_obs::JSONL_FILES)
+        .chain([modgrad_obs::SAMPLES_FILE])
+        .filter_map(|f| unix_mtime(&dir.join(f)))
+        .fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.max(t))));
+    let mut v = json!({
+        "run": run,
+        "epoch": epoch,
+        "finished": commit.finished,
+        "committed": committed,
+        "keys": { "metrics": metric_keys, "arrays": array_keys },
+        "name": cfg["name"],
+        "config": cfg["config"],
+        "meta": cfg["meta"],
+        "summary": sum.as_ref().map_or(Value::Null, |s| s["summary"].clone()),
+        "start_unix": cfg["meta"]["start_unix"],
+        "updated": updated,
+    });
+    if let Some(s) = &sum {
+        for k in ["elapsed_s", "end_unix"] {
+            if !s[k].is_null() {
+                v[k] = s[k].clone();
+            }
+        }
+    }
+    for (big, what) in [(cfg_big, "config"), (sum_big, "summary"), (keys_big, "keys")] {
+        if big {
+            v[format!("{what}_omitted")] = json!(format!("{what} is over its size cap and is not in the manifest"));
+        }
+    }
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_headers_parse() {
+        assert_eq!(parse_range("bytes=0-99"), Ok(ByteRange::From(0, Some(99))));
+        assert_eq!(parse_range("bytes=5-"), Ok(ByteRange::From(5, None)));
+        assert_eq!(parse_range("bytes=-7"), Ok(ByteRange::Suffix(7)));
+        assert_eq!(parse_range("bytes=99999999999999999999999-"), Ok(ByteRange::From(u64::MAX, None)));
+        for bad in ["bytes=", "bytes=-", "bytes=a-b", "bytes=9-3", "bytes=0-1,5-6", "items=0-1", "0-1", "bytes=1", "bytes=--1", "bytes=-1-2"] {
+            assert!(parse_range(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ranges_clip_to_committed_and_to_the_page() {
+        let r = |r, c| resolve(r, c);
+        assert_eq!(r(ByteRange::From(0, Some(9)), 100), Resolved::Part { start: 0, end: 9 });
+        assert_eq!(r(ByteRange::From(90, Some(500)), 100), Resolved::Part { start: 90, end: 99 });
+        assert_eq!(r(ByteRange::From(100, None), 100), Resolved::Unsatisfiable);
+        assert_eq!(r(ByteRange::From(0, None), 0), Resolved::Unsatisfiable);
+        assert_eq!(r(ByteRange::Suffix(10), 100), Resolved::Part { start: 90, end: 99 });
+        assert_eq!(r(ByteRange::Suffix(1000), 100), Resolved::Part { start: 0, end: 99 });
+        assert_eq!(r(ByteRange::Suffix(0), 100), Resolved::Unsatisfiable);
+        let big = 3 * MAX_RESPONSE;
+        assert_eq!(r(ByteRange::From(5, None), big), Resolved::Part { start: 5, end: 5 + MAX_RESPONSE - 1 });
+        assert_eq!(r(ByteRange::Suffix(big), big), Resolved::Part { start: 0, end: MAX_RESPONSE - 1 });
+        assert_eq!(r(ByteRange::From(u64::MAX - 1, None), u64::MAX), Resolved::Part { start: u64::MAX - 1, end: u64::MAX - 1 });
+    }
+
+    #[test]
+    fn raw_paths_split() {
+        assert_eq!(split_raw("p/r/raw/metrics"), Some(("p/r", "metrics", false)));
+        assert_eq!(split_raw("p/r/raw/metrics/url"), Some(("p/r", "metrics", true)));
+        assert_eq!(split_raw("p/r/raw/"), None);
+        assert_eq!(split_raw("raw/metrics"), None);
+        assert_eq!(split_raw("p/r/history"), None);
+    }
+
+    #[test]
+    fn samples_commit_stops_at_the_last_newline() {
+        let d = std::env::temp_dir().join(format!("obs-raw-nl-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("s.jsonl");
+        assert_eq!(last_newline_end(&p).unwrap(), 0);
+        std::fs::write(&p, b"").unwrap();
+        assert_eq!(last_newline_end(&p).unwrap(), 0);
+        std::fs::write(&p, b"{\"a\":1}\n{\"b\":2").unwrap();
+        assert_eq!(last_newline_end(&p).unwrap(), 8);
+        std::fs::write(&p, b"no newline at all").unwrap();
+        assert_eq!(last_newline_end(&p).unwrap(), 0);
+        // a tail longer than the scan block
+        let mut b = b"x\n".to_vec();
+        b.extend(std::iter::repeat_n(b'y', 30_000));
+        std::fs::write(&p, &b).unwrap();
+        assert_eq!(last_newline_end(&p).unwrap(), 2);
+        b.push(b'\n');
+        std::fs::write(&p, &b).unwrap();
+        assert_eq!(last_newline_end(&p).unwrap(), b.len() as u64);
+    }
+}

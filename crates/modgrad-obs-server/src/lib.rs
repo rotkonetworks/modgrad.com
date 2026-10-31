@@ -30,6 +30,7 @@ pub mod meta;
 pub mod onboard;
 pub mod portal;
 pub mod quota;
+pub mod raw;
 pub mod read;
 pub mod retention;
 #[cfg(feature = "ssh")]

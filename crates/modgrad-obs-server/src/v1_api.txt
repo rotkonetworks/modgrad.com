@@ -117,6 +117,21 @@ Read
       Samples are read from samples.jsonl directly (outside the snapshot the
       metric reads use), so they may be slightly newer than other reads; a torn
       last line is never returned. New ones also arrive over the SSE stream.
+  GET /api/v1/runs/<id>/manifest                  small server-written facts, no data parsed:
+                                                  {"run", "epoch", "finished", "committed": {"metrics", "arrays", "events",
+                                                   "samples"} (byte lengths), "keys": {"metrics": [...], "arrays": [...]},
+                                                   "name", "config", "meta", "summary", "start_unix", "updated"}
+  GET /api/v1/runs/<id>/raw/<stream>              the committed bytes of metrics | arrays | events | samples (NDJSON, the
+                                                  files' own lines), one range at a time:
+      Range: bytes=a-b | a- | -n (one range). Clipped to the committed length (never a torn line) and to
+      8 MiB per response (206 + Content-Range; continue at end+1). A first byte at or past the committed
+      length is 416 (Content-Range: bytes */<committed>). Without Range: 200 when the stream is at most
+      8 MiB, else 413. Headers: X-Obs-Committed, ETag "<epoch>-<stream>-<committed>" (If-None-Match -> 304;
+      the epoch changes with visibility, claim, token revocation, delete), Cache-Control.
+      samples is not tracked in the metric snapshot: its committed length is the file length at the
+      request, backed off to the last newline.
+  GET /api/v1/runs/<id>/raw/<stream>/url          {"url", "expires_unix"}: the same read with no credential for an hour,
+                                                  until the project's visibility or tokens change
   GET /api/runs/<id %2F-encoded>/metrics/<key>?max_points=N   {"step": [...], "value": [...]}
   GET /api/v1/boards/<name>                       a saved board ({"panels": [{"query"}]}); opens as <server>/#board=<name>
 
@@ -239,6 +254,8 @@ Live (Server-Sent Events)
     events   {"events": [{"step", "t", "text"}]}
     samples  {"samples": [{"step", "t", "key", "prompt", "completion", ...}], "n": total}
     summary  {"finished", "summary"}
+    committed {"stream", "committed", "finished"}  offsets only: stream (metrics|arrays|events|samples) is now
+                                                 `committed` bytes long; fetch the new range from .../raw/<stream>
     resync   {}                                  you fell behind: refetch
 
 Naming conventions the dashboard understands

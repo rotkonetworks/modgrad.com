@@ -733,3 +733,82 @@ async fn foreign_email_link_does_not_link() {
     assert_eq!(c, StatusCode::OK, "{v}");
     assert_ne!(v["account"]["id"].as_str(), Some(victim.as_str()));
 }
+
+/// GET returning the body bytes (the `call` helper parses JSON).
+async fn raw(t: &T, uri: String, r: Req<'_>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut b = Request::builder().method("GET").uri(uri).header("host", "obs.test");
+    if let Some(c) = r.cookie {
+        b = b.header("cookie", format!("mg_session={c}"));
+    }
+    let resp = t.app.clone().oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+    let (code, h) = (resp.status(), resp.headers().clone());
+    (code, h, to_bytes(resp.into_body(), 1 << 24).await.unwrap().to_vec())
+}
+
+/// The raw byte routes obey the same rule as every run read, and a signed URL for one stream
+/// dies with the project's epoch (design `obs-client-side.md` invariant 3).
+#[tokio::test]
+async fn raw_routes_follow_the_read_guard_and_signed_urls_follow_the_epoch() {
+    let t = app("raw");
+    let (cookie, _) = signed_in(&t, "me@x.org").await;
+    let (other, _) = signed_in(&t, "you@x.org").await;
+    call(&t, "POST", "/api/v1/me/projects", as_cookie(Some(&cookie)), json!({ "name": "secret-lab" })).await;
+    let (_, _, tk) = call(&t, "POST", "/api/v1/me/tokens", as_cookie(Some(&cookie)), json!({ "project": "secret-lab", "label": "ci" })).await;
+    let token = tk["token"].as_str().unwrap().to_string();
+    for s in 0..3 {
+        let (c, _, _) = call(&t, "POST", "/api/v1/runs/r1/log", Req { token: Some(&token), ..Default::default() }, json!({ "step": s, "loss": 0.5 })).await;
+        assert_eq!(c, StatusCode::OK);
+    }
+    let on_disk = std::fs::read(t.root.join("runs/secret-lab/r1/metrics.jsonl")).unwrap();
+
+    // exactly as history: signed out 401, someone else 403, owner or token 200
+    for uri in ["/api/v1/runs/secret-lab/r1/raw/metrics", "/api/v1/runs/secret-lab/r1/raw/samples", "/api/v1/runs/secret-lab/r1/manifest", "/api/v1/runs/secret-lab/r1/raw/metrics/url"] {
+        let (c, _, e) = call(&t, "GET", uri, Req::default(), Value::Null).await;
+        assert_eq!((c, e["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("signed_out")), "{uri}: {e}");
+        assert_eq!(call(&t, "GET", uri, as_cookie(Some(&other)), Value::Null).await.0, StatusCode::FORBIDDEN, "{uri}");
+        assert_eq!(call(&t, "GET", uri, as_cookie(Some(&cookie)), Value::Null).await.0, StatusCode::OK, "{uri}");
+        assert_eq!(call(&t, "GET", uri, Req { token: Some(&token), ..Default::default() }, Value::Null).await.0, StatusCode::OK, "{uri}");
+    }
+    // a run that does not exist answers like one the caller may not read
+    let (c, _, _) = call(&t, "GET", "/api/v1/runs/secret-lab/nope/raw/metrics", Req::default(), Value::Null).await;
+    assert_eq!(c, StatusCode::UNAUTHORIZED);
+    // a private project's bytes are for the requesting browser only
+    let (c, h, body) = raw(&t, "/api/v1/runs/secret-lab/r1/raw/metrics".into(), as_cookie(Some(&cookie))).await;
+    assert_eq!((c, body.as_slice()), (StatusCode::OK, on_disk.as_slice()));
+    assert_eq!(h["cache-control"], "private");
+    let etag_private = h["etag"].to_str().unwrap().to_string();
+
+    // a signed URL: no credential, bound to this stream
+    let (_, _, u) = call(&t, "GET", "/api/v1/runs/secret-lab/r1/raw/metrics/url", as_cookie(Some(&cookie)), Value::Null).await;
+    let url = u["url"].as_str().unwrap().strip_prefix("http://obs.test").unwrap().to_string();
+    assert!(url.starts_with("/api/v1/runs/secret-lab/r1/raw/metrics?exp="), "{url}");
+    let (c, _, body) = raw(&t, url.clone(), Req::default()).await;
+    assert_eq!((c, body.as_slice()), (StatusCode::OK, on_disk.as_slice()), "signed URL");
+    // ... and not for another stream, another run, a download of a file, or with a tampered tail
+    let other_stream = url.replace("/raw/metrics?", "/raw/events?");
+    assert_eq!(raw(&t, other_stream, Req::default()).await.0, StatusCode::FORBIDDEN);
+    let other_run = url.replace("/r1/raw", "/r2/raw");
+    assert_eq!(raw(&t, other_run, Req::default()).await.0, StatusCode::FORBIDDEN);
+    let tampered = format!("{}0", &url[..url.len() - 1]);
+    assert_eq!(raw(&t, tampered, Req::default()).await.0, StatusCode::FORBIDDEN);
+    // a signed URL does not mint more of them
+    let (c, _, _) = call(&t, "GET", &url.replace("/raw/metrics?", "/raw/metrics/url?"), Req::default(), Value::Null).await;
+    assert_eq!(c, StatusCode::UNAUTHORIZED);
+
+    // a visibility change bumps the epoch: the URL dies, and so does the cached ETag
+    let (c, _, _) = call(&t, "PATCH", "/api/v1/me/projects/secret-lab", as_cookie(Some(&cookie)), json!({ "visibility": "public" })).await;
+    assert_eq!(c, StatusCode::OK);
+    let (c, _, e) = raw(&t, url.clone(), Req::default()).await;
+    assert_eq!(c, StatusCode::FORBIDDEN, "{}", String::from_utf8_lossy(&e));
+    let (c, h, _) = raw(&t, "/api/v1/runs/secret-lab/r1/raw/metrics".into(), Req::default()).await;
+    assert_eq!(c, StatusCode::OK, "public now: readable without a credential");
+    assert_ne!(h["etag"].to_str().unwrap(), etag_private, "the epoch is in the tag");
+    assert!(h["cache-control"].to_str().unwrap().starts_with("public"), "{:?}", h["cache-control"]);
+    // back to private: signed out again, and a URL signed while public does not outlive that
+    let (_, _, u2) = call(&t, "GET", "/api/v1/runs/secret-lab/r1/raw/metrics/url", Req::default(), Value::Null).await;
+    let url2 = u2["url"].as_str().unwrap().strip_prefix("http://obs.test").unwrap().to_string();
+    assert_eq!(raw(&t, url2.clone(), Req::default()).await.0, StatusCode::OK);
+    call(&t, "PATCH", "/api/v1/me/projects/secret-lab", as_cookie(Some(&cookie)), json!({ "visibility": "private" })).await;
+    assert_eq!(raw(&t, url2, Req::default()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(raw(&t, "/api/v1/runs/secret-lab/r1/raw/metrics".into(), Req::default()).await.0, StatusCode::UNAUTHORIZED);
+}

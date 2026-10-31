@@ -151,12 +151,16 @@ fn key() -> &'static ring::hmac::Key {
 pub enum Purpose {
     Upload,
     Download,
+    /// A ranged read of one raw stream (`.../raw/<stream>`, see [`crate::raw`]);
+    /// the signed "path" is the stream name.
+    Raw,
 }
 
 fn sig_msg(purpose: Purpose, run: &str, path: &str, exp: u64) -> Vec<u8> {
     let p = match purpose {
         Purpose::Upload => "modgrad-upload",
         Purpose::Download => "modgrad-download",
+        Purpose::Raw => "modgrad-raw",
     };
     // the project's epoch: bumped when a token of it is revoked, it is claimed, made private or
     // deleted, which voids every URL signed before (review r3b: they outlived those)
@@ -207,14 +211,32 @@ pub fn signed_download_url(base: &str, run: &str, path: &str) -> String {
     sign(base, Purpose::Download, run, path, DOWNLOAD_TTL)
 }
 
-fn sign(base: &str, purpose: Purpose, run: &str, path: &str, ttl: f64) -> String {
-    let exp = (modgrad_obs::now_unix() + ttl) as u64;
-    let tag = ring::hmac::sign(key(), &sig_msg(purpose, run, path, exp));
-    format!("{base}/api/v1/runs/{}/files/{}?exp={exp}&sig={}", encode_path(run), encode_path(path), hex(tag.as_ref()))
+/// A URL that lets its holder GET ranges of one raw stream of `run`
+/// (`metrics`, `arrays`, `events`, `samples`) for [`DOWNLOAD_TTL`] seconds,
+/// with no other credential. Bound to (run, stream) and to the project's
+/// epoch ([`bump_epoch`]): a visibility change, claim, token revocation or
+/// delete voids it (design `obs-client-side.md` invariant 3).
+pub fn signed_raw_url(base: &str, run: &str, stream: &str) -> String {
+    format!("{base}/api/v1/runs/{}/raw/{stream}?{}", encode_path(run), sig_query(Purpose::Raw, run, stream, DOWNLOAD_TTL))
 }
 
-fn verify_sig(purpose: Purpose, run: &str, path: &str, q: &HashMap<String, String>) -> Result<(), ApiError> {
-    let what = if purpose == Purpose::Upload { "upload" } else { "download" };
+/// `exp=<unix>&sig=<hex>` for `path` of `run`.
+fn sig_query(purpose: Purpose, run: &str, path: &str, ttl: f64) -> String {
+    let exp = (modgrad_obs::now_unix() + ttl) as u64;
+    let tag = ring::hmac::sign(key(), &sig_msg(purpose, run, path, exp));
+    format!("exp={exp}&sig={}", hex(tag.as_ref()))
+}
+
+fn sign(base: &str, purpose: Purpose, run: &str, path: &str, ttl: f64) -> String {
+    format!("{base}/api/v1/runs/{}/files/{}?{}", encode_path(run), encode_path(path), sig_query(purpose, run, path, ttl))
+}
+
+pub(crate) fn verify_sig(purpose: Purpose, run: &str, path: &str, q: &HashMap<String, String>) -> Result<(), ApiError> {
+    let what = match purpose {
+        Purpose::Upload => "upload",
+        Purpose::Download => "download",
+        Purpose::Raw => "raw-range",
+    };
     let denied = || ApiError::Auth(crate::AuthError::Forbidden(format!("this {what} URL is not valid for this path, or it expired")));
     let exp: u64 = q.get("exp").and_then(|e| e.parse().ok()).ok_or_else(denied)?;
     if (exp as f64) < modgrad_obs::now_unix() {

@@ -324,10 +324,12 @@ pub(crate) fn exists(st: &AppState, id: &str) -> bool {
     st.read.snapshot().runs.contains_key(id)
 }
 
-/// History rows of a run as W&B lines (`_step`, `_runtime`, finite values).
-async fn history_rows(st: &AppState, id: &str) -> Vec<Value> {
-    let Some(ReadResponse::History(b)) = read(st, ReadRequest::History { run: id.to_string(), keys: vec![], range: 0..u64::MAX, stride: 1 }).await else { return vec![] };
-    (0..b.steps.len())
+/// A run's history length, and its last `tail` rows as W&B lines (`_step`,
+/// `_runtime`, finite values); only those rows are built.
+async fn history_tail(st: &AppState, id: &str, tail: usize) -> (usize, Vec<Value>) {
+    let Some(ReadResponse::History(b)) = read(st, ReadRequest::History { run: id.to_string(), keys: vec![], range: 0..u64::MAX, stride: 1 }).await else { return (0, vec![]) };
+    let n = b.steps.len();
+    let rows = (n.saturating_sub(tail)..n)
         .map(|i| {
             let mut m = Map::new();
             m.insert("_step".into(), json!(b.steps[i]));
@@ -341,7 +343,8 @@ async fn history_rows(st: &AppState, id: &str) -> Vec<Value> {
             }
             Value::Object(m)
         })
-        .collect()
+        .collect();
+    (n, rows)
 }
 
 /// What the run's `config.json` says: (config, meta.extra).
@@ -359,18 +362,18 @@ pub(crate) fn project_json(proj: &str, entity: &str) -> Value {
 async fn bucket(st: &AppState, id: &str, proj: &str, entity: &str, resume: bool) -> Value {
     let (config, extra) = stored(st, id).await;
     let name = id.rsplit('/').next().unwrap_or(id);
-    let rows = history_rows(st, id).await;
+    let (lines, rows) = history_tail(st, id, if resume { RESUME_TAIL } else { 0 }).await;
     let mut b = json!({
         "id": b64id("Run", id), "name": name, "displayName": extra.get("display_name").cloned().unwrap_or(json!(name)),
         "description": extra.get("notes").cloned().unwrap_or(Value::Null), "config": wrap_config(&config), "sweepName": null,
-        "project": project_json(proj, entity), "historyLineCount": rows.len(),
+        "project": project_json(proj, entity), "historyLineCount": lines,
     });
     if resume {
         let summary = match read(st, ReadRequest::Summary(id.to_string())).await {
             Some(ReadResponse::Summary(Some(s))) => s.get("summary").cloned().unwrap_or(json!({})),
             _ => json!({}),
         };
-        let mut tail: Vec<String> = rows[rows.len().saturating_sub(RESUME_TAIL)..].iter().map(Value::to_string).collect();
+        let mut tail: Vec<String> = rows.iter().map(Value::to_string).collect();
         // a step holding only arrays (a histogram, an image) is a logged step
         // too: the SDK resumes after the last `_step` it sees
         let last_row = rows.last().and_then(|r| r["_step"].as_u64());

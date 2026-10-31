@@ -37,6 +37,8 @@ const MAX_SPECS: usize = 16;
 pub const MAX_CELLS: usize = 2_000_000;
 /// Most runs one project listing looks at.
 const MAX_SCAN: usize = 20_000;
+/// Runs per page when each node also carries `historyKeys`.
+const HEAVY_PAGE: usize = 50;
 /// Filter limits: nesting depth and total nodes.
 const MAX_FILTER_DEPTH: usize = 8;
 const MAX_FILTER_NODES: usize = 256;
@@ -191,14 +193,48 @@ async fn one_run(st: &AppState, id: &str) -> Option<RunInfo> {
     tokio::task::spawn_blocking(move || load_info(&id, &rc.dir, rc.finished)).await.ok()
 }
 
-/// Rows of a run's history as W&B rows (`_step`, `_runtime`, finite values).
-async fn rows(st: &AppState, id: &str, range: std::ops::Range<u64>) -> Vec<Map<String, Value>> {
-    let Some(ReadResponse::History(b)) = read(st, ReadRequest::History { run: id.to_string(), keys: vec![], range, stride: 1 }).await else { return vec![] };
-    (0..b.steps.len())
+/// Which rows of a history to return.
+#[derive(Clone, Copy)]
+enum Pick {
+    All,
+    /// `n` rows spread evenly, first and last kept (W&B's `samples`).
+    Sample(usize),
+    /// The first `n` rows (a page).
+    First(usize),
+}
+
+/// The run's history, columnar (`keys` empty = every key).
+async fn block(st: &AppState, id: &str, keys: &[String], range: std::ops::Range<u64>) -> Option<crate::read::HistoryBlock> {
+    let keys: Vec<String> = keys.iter().filter(|k| !k.starts_with('_')).cloned().collect();
+    match read(st, ReadRequest::History { run: id.to_string(), keys, range, stride: 1 }).await {
+        Some(ReadResponse::History(b)) => Some(b),
+        _ => None,
+    }
+}
+
+/// Rows of a run's history as W&B rows (`_step`, `_runtime`, finite values):
+/// rows in `range` holding every key in `keys` (besides `_step`), cut to
+/// those keys, then `pick`ed. Rows are chosen on the columnar block and only
+/// those are built, after the [`MAX_CELLS`] check, so a request costs what
+/// it returns, not the whole history as JSON.
+async fn rows(st: &AppState, id: &str, range: std::ops::Range<u64>, keys: &[String], pick: Pick) -> Result<Vec<Map<String, Value>>, axum::response::Response> {
+    let Some(b) = block(st, id, keys, range).await else { return Ok(vec![]) };
+    let need: Vec<&Vec<f64>> = b.columns.iter().filter(|(k, _)| keys.contains(k)).map(|(_, c)| c).collect();
+    let mut idx: Vec<usize> = (0..b.steps.len()).filter(|&i| need.iter().all(|c| c[i].is_finite())).collect();
+    idx = match pick {
+        Pick::All => idx,
+        Pick::Sample(n) => sample(&idx, n),
+        Pick::First(n) => idx.into_iter().take(n).collect(),
+    };
+    if idx.len().saturating_mul(b.columns.len() + 2) > MAX_CELLS {
+        return Err(too_big());
+    }
+    Ok(idx
+        .into_iter()
         .map(|i| {
             let mut m = Map::new();
             m.insert("_step".into(), json!(b.steps[i]));
-            if b.t[i].is_finite() {
+            if b.t[i].is_finite() && (keys.is_empty() || keys.iter().any(|k| k == "_runtime")) {
                 m.insert("_runtime".into(), json!(b.t[i]));
             }
             for (k, col) in &b.columns {
@@ -208,19 +244,28 @@ async fn rows(st: &AppState, id: &str, range: std::ops::Range<u64>) -> Vec<Map<S
             }
             m
         })
-        .collect()
+        .collect())
 }
 
-/// `historyKeys`: `{lastStep, keys: {k: {typeCounts: [{type, count}]}}}`.
+/// `historyKeys`: `{lastStep, keys: {k: {typeCounts: [{type, count}]}}}`,
+/// counted on the columnar block (no rows are built).
 async fn history_keys(st: &AppState, info: &RunInfo) -> Value {
-    let rows = rows(st, &info.id, 0..u64::MAX).await;
+    let b = block(st, &info.id, &[], 0..u64::MAX).await;
     let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
-    for r in &rows {
-        for k in r.keys() {
-            *counts.entry(k.clone()).or_default() += 1;
+    if let Some(b) = &b {
+        counts.insert("_step".into(), b.steps.len());
+        let rt = b.t.iter().filter(|t| t.is_finite()).count();
+        if rt > 0 {
+            counts.insert("_runtime".into(), rt);
+        }
+        for (k, col) in &b.columns {
+            let n = col.iter().filter(|v| v.is_finite()).count();
+            if n > 0 {
+                counts.insert(k.clone(), n);
+            }
         }
     }
-    let last = rows.last().and_then(|r| r["_step"].as_u64()).into_iter().chain(info.last_step).max();
+    let last = b.as_ref().and_then(|b| b.steps.last().copied()).into_iter().chain(info.last_step).max();
     let keys: Map<String, Value> = counts.into_iter().map(|(k, n)| (k, json!({ "typeCounts": [{ "type": "number", "count": n }] }))).collect();
     json!({ "lastStep": last.map_or(json!(-1), |l| json!(l)), "keys": keys })
 }
@@ -288,7 +333,22 @@ fn regex_of(pat: &Value, opts: Option<&Value>) -> Result<regex::Regex, String> {
         return Err(format!("the pattern is over {MAX_REGEX} bytes"));
     }
     let ci = opts.and_then(Value::as_str).is_some_and(|o| o.contains('i'));
-    regex::RegexBuilder::new(p).case_insensitive(ci).size_limit(1 << 20).dfa_size_limit(1 << 20).nest_limit(32).build().map_err(|e| e.to_string())
+    // compiled once per thread and pattern: a filter is matched against every run
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<(String, bool), regex::Regex>> = Default::default();
+    }
+    if let Some(re) = CACHE.with(|c| c.borrow().get(&(p.to_string(), ci)).cloned()) {
+        return Ok(re);
+    }
+    let re = regex::RegexBuilder::new(p).case_insensitive(ci).size_limit(1 << 20).dfa_size_limit(1 << 20).nest_limit(32).build().map_err(|e| e.to_string())?;
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 64 {
+            c.clear();
+        }
+        c.insert((p.to_string(), ci), re.clone());
+    });
+    Ok(re)
 }
 
 /// `a.b.c` in `doc` (a W&B field path; `summary_metrics.x` etc.).
@@ -416,11 +476,14 @@ async fn runs(st: &AppState, c: &Caller, v: &Value, q: &str) -> R<Value> {
         _ => json!({}),
     };
     check_filter(&filter, 0, &mut 0).map_err(|e| gql_err(StatusCode::BAD_REQUEST, format!("modgrad-obs: {e}")))?;
-    let mut infos: Vec<(RunInfo, Value)> = project_runs(st, c, &proj).await.into_iter().map(|i| { let d = i.doc(); (i, d) }).filter(|(_, d)| matches(d, &filter)).collect();
+    // filtering is CPU over up to MAX_SCAN runs: off the async workers
+    let all = project_runs(st, c, &proj).await;
+    let mut infos: Vec<(RunInfo, Value)> = tokio::task::spawn_blocking(move || all.into_iter().map(|i| { let d = i.doc(); (i, d) }).filter(|(_, d)| matches(d, &filter)).collect()).await.unwrap_or_default();
     order(&mut infos, str_var(v, "order").unwrap_or("+created_at"));
-    let (from, per) = (offset_of(str_var(v, "cursor")), page_size(v, "perPage", 50));
-    let total = infos.len();
     let heavy = q.contains("historyKeys");
+    // historyKeys reads each run's whole history: a smaller page
+    let (from, per) = (offset_of(str_var(v, "cursor")), page_size(v, "perPage", 50).min(if heavy { HEAVY_PAGE } else { MAX_PAGE }));
+    let total = infos.len();
     let mut edges = Vec::new();
     for (i, (info, _)) in infos.iter().enumerate().skip(from).take(per) {
         edges.push(json!({ "node": node(st, info, &proj, &entity, heavy).await, "cursor": cursor(i + 1) }));
@@ -467,10 +530,6 @@ fn with_keys(rows: Vec<Map<String, Value>>, keys: &[String]) -> Vec<Map<String, 
         .filter(|r| keys.iter().filter(|k| k.as_str() != "_step").all(|k| r.contains_key(k)))
         .map(|r| r.into_iter().filter(|(k, _)| k == "_step" || keys.contains(k)).collect())
         .collect()
-}
-
-fn cells(rows: &[Map<String, Value>]) -> usize {
-    rows.iter().map(Map::len).sum()
 }
 
 fn too_big() -> axum::response::Response {
@@ -568,7 +627,7 @@ pub(crate) async fn dispatch(st: &AppState, c: &Caller, op: &str, v: &Value, q: 
                 if q.contains("events(samples") {
                     return Ok(json!({ "events": [] }));
                 }
-                let r = sample(&rows(st, &i.id, 0..u64::MAX).await, n);
+                let r = rows(st, &i.id, 0..u64::MAX, &[], Pick::Sample(n)).await?;
                 Ok(json!({ "history": r.into_iter().map(|m| Value::Object(m).to_string()).collect::<Vec<_>>() }))
             })
             .await
@@ -586,18 +645,15 @@ pub(crate) async fn dispatch(st: &AppState, c: &Caller, op: &str, v: &Value, q: 
                 return Some(Err(gql_err(StatusCode::BAD_REQUEST, format!("modgrad-obs: at most {MAX_SPECS} history specs"))));
             }
             wrap_run(st, c, v, async |i, _, _| {
-                let all = rows(st, &i.id, 0..u64::MAX).await;
-                let out: Vec<Value> = specs
-                    .iter()
-                    .map(|s| {
-                        let keys: Vec<String> = s.get("keys").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
-                        let n = samples_of(s, "samples");
-                        // a spec's step range is inclusive (wandb-core asks minStep..=lastStep)
-                        let (lo, hi) = (s.get("minStep").and_then(Value::as_u64).unwrap_or(0), s.get("maxStep").and_then(Value::as_u64).unwrap_or(u64::MAX));
-                        let inr: Vec<Map<String, Value>> = all.iter().filter(|r| r["_step"].as_u64().is_some_and(|x| (lo..=hi).contains(&x))).cloned().collect();
-                        json!(sample(&with_keys(inr, &keys), n))
-                    })
-                    .collect();
+                let mut out: Vec<Value> = Vec::with_capacity(specs.len());
+                for s in &specs {
+                    let keys: Vec<String> = s.get("keys").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
+                    let n = samples_of(s, "samples");
+                    // a spec's step range is inclusive (wandb-core asks minStep..=lastStep)
+                    let (lo, hi) = (s.get("minStep").and_then(Value::as_u64).unwrap_or(0), s.get("maxStep").and_then(Value::as_u64).unwrap_or(u64::MAX));
+                    let r = rows(st, &i.id, lo..hi.saturating_add(1), &keys, Pick::Sample(n)).await?;
+                    out.push(json!(with_keys(r, &keys)));
+                }
                 Ok(json!({ "sampledHistory": out }))
             })
             .await
@@ -605,10 +661,7 @@ pub(crate) async fn dispatch(st: &AppState, c: &Caller, op: &str, v: &Value, q: 
         "RunParquetHistory" => {
             let keys: Vec<String> = v.get("liveKeys").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
             wrap_run(st, c, v, async |i, _, _| {
-                let r = with_keys(rows(st, &i.id, 0..u64::MAX).await, &keys);
-                if cells(&r) > MAX_CELLS {
-                    return Err(too_big());
-                }
+                let r = with_keys(rows(st, &i.id, 0..u64::MAX, &keys, Pick::All).await?, &keys);
                 Ok(json!({ "parquetHistory": { "parquetUrls": [], "liveData": r } }))
             })
             .await
@@ -617,7 +670,7 @@ pub(crate) async fn dispatch(st: &AppState, c: &Caller, op: &str, v: &Value, q: 
             let (lo, hi) = (v.get("minStep").and_then(Value::as_u64).unwrap_or(0), v.get("maxStep").and_then(Value::as_u64).unwrap_or(u64::MAX));
             let n = samples_of(v, "pageSize");
             wrap_run(st, c, v, async |i, _, _| {
-                let r: Vec<String> = rows(st, &i.id, lo..hi).await.into_iter().take(n).map(|m| Value::Object(m).to_string()).collect();
+                let r: Vec<String> = rows(st, &i.id, lo..hi, &[], Pick::First(n)).await?.into_iter().map(|m| Value::Object(m).to_string()).collect();
                 Ok(json!({ "history": r }))
             })
             .await

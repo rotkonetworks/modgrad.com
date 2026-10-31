@@ -516,3 +516,4 @@ table.ntable td.nname { overflow-wrap: anywhere; }
 .bvars { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin: 2px 0 6px; font: 11px var(--mono); }
 .bvars .bvar { display: inline-flex; gap: 4px; align-items: center; }
 .bvars select { font: 11px var(--mono); max-width: 220px; }
+.portal.profile h2 { text-transform: none; font-size: 16px; letter-spacing: 0; }

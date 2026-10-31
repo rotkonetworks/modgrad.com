@@ -7,7 +7,8 @@ import { detectZafu, zafuSign, type ZafuHandle } from '@/logic/zafu';
 
 // ------------------------------------------------------------------ wire types
 export type CredKind = 'ssh' | 'email' | 'zafu' | 'passkey' | (string & {});
-export interface AccountSummary { id: string; created: number; /** the email, else the first credential's label */ label?: string | null }
+export interface AccountSummary { id: string; created: number; /** the email, else the first credential's label */ label?: string | null; handle?: string | null }
+export interface Profile { handle: string; since: number; projects: { name: string; runs: number; last_unix: number | null; created: number }[] }
 export interface Methods { email: boolean; zafu: boolean; passkey: boolean; ssh: { command: string } | null; account: AccountSummary | null }
 export interface Cred { kind: CredKind; id: string; label: string; added: number; last_used: number | null }
 export interface Project { name: string; visibility: 'private' | 'public'; runs: number; last_unix: number | null; anon: boolean; expires?: number | null }
@@ -136,6 +137,8 @@ export const api = {
   removeCred: (id: string) => call<void>('DELETE', 'me/creds/' + encodeURIComponent(id)),
   revokeSession: (id: string) => call<void>('DELETE', 'me/sessions/' + encodeURIComponent(id)),
   deleteAccount: (confirm: string) => call<void>('DELETE', 'me', { confirm }),
+  setHandle: (handle: string | null) => call<{ handle: string | null }>('PATCH', 'me', { handle }),
+  profile: (handle: string) => call<Profile>('GET', 'u/' + encodeURIComponent(handle)),
 };
 
 // ------------------------------------------------------------------ composite flows

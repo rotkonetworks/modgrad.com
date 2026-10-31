@@ -5,22 +5,25 @@
 //   board=<name>    a shared board file (boards/<name>.json, written by the MCP make_board tool)
 //   view=<tab>      samples | evals | cross | arrays | chase | research | runs (board is the default)
 //   panel=<id>      focus view of one panel (the legacy form #panel-<id> is accepted too)
+//   view=profile&u=<handle>  an account's public profile (its public projects)
 import { createSignal } from 'solid-js';
 
 export const BOARD_NAME = /^[A-Za-z0-9._~-]+$/;
 const PANEL_ID = /^[A-Za-z0-9-]+$/;
 
-export interface HashState { run: string | null; project: string | null; isNew: boolean; board: string | null; view: string | null; panel: string | null }
+export interface HashState { run: string | null; project: string | null; isNew: boolean; board: string | null; view: string | null; panel: string | null; user: string | null }
+const HANDLE = /^[a-z0-9-]{3,32}$/;
 export function parseHash(h = location.hash): HashState {
   const raw = h.replace(/^#/, '');
   const legacy = raw.match(/^panel-([A-Za-z0-9-]+)$/);
-  if (legacy) return { run: null, project: null, isNew: false, board: null, view: null, panel: legacy[1] };
+  if (legacy) return { run: null, project: null, isNew: false, board: null, view: null, panel: legacy[1], user: null };
   const p = new URLSearchParams(raw);
   const board = p.get('board'), panel = p.get('panel');
   return {
     run: p.get('run'), project: p.get('project'), isNew: p.has('new'),
     board: board && BOARD_NAME.test(board) ? board : null,
     view: p.get('view'), panel: panel && PANEL_ID.test(panel) ? panel : null,
+    user: (() => { const u = (p.get('u') || '').toLowerCase(); return HANDLE.test(u) ? u : null; })(),
   };
 }
 function format(s: HashState): string {
@@ -31,6 +34,7 @@ function format(s: HashState): string {
   if (s.board) parts.push('board=' + s.board);
   if (s.view && s.view !== 'board') parts.push('view=' + s.view);
   if (s.panel) parts.push('panel=' + s.panel);
+  if (s.user) parts.push('u=' + s.user);
   return parts.length ? '#' + parts.join('&') : '';
 }
 const [hash, setHashSig] = createSignal<HashState>(parseHash());

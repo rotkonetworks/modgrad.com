@@ -1,5 +1,5 @@
 import { createMemo, createSignal, For, Show } from 'solid-js';
-import { api, projectNameProblem, type Cred, type MintedToken } from '@/logic/account';
+import { api, ApiError, projectNameProblem, type Cred, type MintedToken } from '@/logic/account';
 import { webauthn } from '@/logic/account';
 import { me, meError, refreshMe, signOut, goLogin, heldAnonTokens } from '@/stores/account';
 import { showToast } from '@/stores/ui';
@@ -27,6 +27,7 @@ export default function AccountView() {
           <h2>Account</h2>
           <p class="note"><span class="mono acct">{m().account.id}</span> created <When unix={m().account.created} /></p>
           <Credentials />
+          <PublicProfile />
           <Projects />
           <Tokens />
           <Sessions />
@@ -34,6 +35,42 @@ export default function AccountView() {
         </>
       )}</Show>
     </section>
+  );
+}
+
+/** the account's public handle: a profile page listing its public projects */
+function PublicProfile() {
+  const [val, setVal] = createSignal('');
+  const [msg, setMsg] = createSignal('');
+  const cur = () => me()!.account.handle || null;
+  const save = async (h: string | null) => {
+    setMsg('');
+    try {
+      await api.setHandle(h);
+      await refreshMe();
+      showToast(h ? `your profile is @${h.toLowerCase()}` : 'public profile removed');
+    } catch (e) {
+      const code = e instanceof ApiError ? e.code : '';
+      setMsg(code === 'name_taken' ? 'That handle is taken.' : code === 'bad_name' ? 'A handle is 3 to 32 lowercase letters, digits and single hyphens (some names are reserved).' : String((e as Error).message || e));
+    }
+  };
+  return (
+    <>
+      <h3>Public profile</h3>
+      <p class="note">A handle gives this account a public page listing its <b>public</b> projects; private projects never appear there.</p>
+      <Show when={cur()} fallback={
+        <div class="prow">
+          <label>handle <input value={val()} placeholder="your-handle" aria-label="public handle" onInput={(e) => setVal(e.currentTarget.value)} onKeyDown={(e) => { if (e.key === 'Enter' && val().trim()) void save(val().trim()); }} /></label>
+          <button type="button" disabled={!val().trim()} title="claim this handle for a public profile" aria-label="set the public handle" onClick={() => void save(val().trim())}>set</button>
+        </div>
+      }>{(h) => (
+        <div class="prow">
+          <a href={location.pathname + location.search + '#view=profile&u=' + h()} title="open your public profile">@{h()}</a>
+          <button type="button" title="remove the handle (the profile page goes away; projects are unchanged)" aria-label="remove the public handle" onClick={() => void save(null)}>remove</button>
+        </div>
+      )}</Show>
+      <Show when={msg()}><div class="err" role="alert">{msg()}</div></Show>
+    </>
   );
 }
 

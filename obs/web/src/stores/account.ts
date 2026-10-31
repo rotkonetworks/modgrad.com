@@ -9,8 +9,9 @@ import { api, onSignedOut, useLayers, ApiError, type Me, type Methods, type Sign
 import { hash, setHash } from '@/lib/hash';
 import { showToast } from '@/stores/ui';
 
-export type PortalView = 'login' | 'account';
-export const portalView = (): PortalView | null => { const v = hash().view; return v === 'login' || v === 'account' ? v : null; };
+export type PortalView = 'login' | 'account' | 'profile';
+export const portalView = (): PortalView | null => { const v = hash().view; return v === 'login' || v === 'account' || (v === 'profile' && hash().user) ? (v as PortalView) : null; };
+export const goProfile = (handle: string): void => setHash({ view: 'profile', user: handle, panel: null, project: null, run: null });
 export const goLogin = (): void => setHash({ view: 'login', panel: null });
 export const goAccount = (): void => setHash({ view: 'account', panel: null });
 

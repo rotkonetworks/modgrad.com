@@ -829,6 +829,11 @@ async fn delete_me(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PR
     // the account stays and the caller hears it, instead of the data outliving its owner and
     // reading as open (review r4b); runs, files, boards and W&B sweeps all go
     let root = st.read.snapshot().root.clone();
+    // writers first: a job still logging with a project token must not recreate a run after its
+    // data is deleted (review r5: one survived, readable by anyone once the project was unowned)
+    for (p, _) in st.auth.projects_of(&account) {
+        st.auth.revoke_project_writers(&p)?;
+    }
     for (p, _) in st.auth.projects_of(&account) {
         use tower::ServiceExt;
         if let Err(e) = st.ingest.clone().oneshot(crate::ingest::IngestRequest::DeleteProject { project: p.clone() }).await {

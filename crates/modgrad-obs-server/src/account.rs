@@ -257,6 +257,26 @@ impl Auth {
         Ok(id)
     }
 
+    /// Revoke every token that writes to `project` (project, claim and run
+    /// tokens), leaving ownership alone: the first step of deleting it, so no
+    /// running job can write back what is being deleted (review r5).
+    pub fn revoke_project_writers(&self, project: &str) -> Result<(), AccountError> {
+        let mut db = self.db.write().unwrap();
+        db.projects.retain(|_, p| p.project != project);
+        db.claims.retain(|_, p| p != project);
+        // SSH keys too: an open connection checks its route before each write
+        db.ssh_keys.retain(|_, p| p != project);
+        let gone: Vec<String> = db.runs.keys().filter(|r| project_of(r) == project).cloned().collect();
+        for r in gone {
+            if let Some(Some(h)) = db.runs.remove(&r) {
+                db.run_tokens.remove(&h);
+            }
+        }
+        self.persist(&mut db).map_err(store)?;
+        crate::files::bump_epoch(project);
+        Ok(())
+    }
+
     /// Is a credential with this key (its id) on any account?
     pub fn cred_registered(&self, kind: &CredKind) -> bool {
         self.db.read().unwrap().holder(&kind.key()).is_some()

@@ -895,6 +895,18 @@ impl Service<AuthedRequest> for Authed {
                 IngestRequest::Meta { extra, .. } => Some(crate::quota::check_merge("metadata update", extra)?),
                 _ => None,
             };
+            // a merge rewrites its whole file: the file itself is capped too, not only each call
+            // (review r3b: repeated finishes with new summary keys grew summary.json without end)
+            if let (Some(n), Some(rc)) = (merged, read.snapshot().runs.get(&id)) {
+                let file = match &req {
+                    IngestRequest::Config { .. } | IngestRequest::Meta { .. } => "config.json",
+                    _ => "summary.json",
+                };
+                let have = std::fs::metadata(rc.dir.join(file)).map_or(0, |m| m.len());
+                if have + n as u64 > crate::quota::MAX_MERGED_FILE {
+                    return Err(Box::new(AuthError::Quota(format!("this run's {file} would pass {} KiB; log large or many values as metrics instead", crate::quota::MAX_MERGED_FILE >> 10))) as BoxError);
+                }
+            }
             // storage limits: every write but Finish (a full client can still end its run)
             let p = crate::account::project_of(&id).to_string();
             if !matches!(req, IngestRequest::Finish { .. }) && !auth.quota.cfg.is_off() {

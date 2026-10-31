@@ -69,6 +69,9 @@ pub fn approx_bytes(req: &crate::ingest::IngestRequest) -> u64 {
     }
 }
 
+/// Largest a run's merged files (config.json, summary.json) may grow.
+pub const MAX_MERGED_FILE: u64 = 1 << 20;
+
 /// Refuse a merge-style payload over [`MAX_MERGE`].
 pub fn check_merge(what: &str, v: &serde_json::Value) -> Result<usize, AuthError> {
     let n = serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX);

@@ -45,7 +45,30 @@ use tower::ServiceExt;
 /// Largest GraphQL body (bytes, after gzip).
 pub const MAX_GQL: usize = 4 << 20;
 /// Largest file_stream body (bytes, after gzip).
-pub const MAX_STREAM: usize = 32 << 20;
+pub const MAX_STREAM: usize = 16 << 20;
+/// Bodies over this many bytes are parsed a few at a time: a JSON tree costs
+/// 10-30x its text, and a small gzip body inflates (review r9).
+pub const BIG_BODY: usize = 1 << 20;
+/// How many big bodies may be parsed at once, across all clients.
+pub static BIG_PARSE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// A `file_stream` body: only what is used, typed, so the rest is skipped
+/// without building a tree and non-string lines are refused early.
+#[derive(serde::Deserialize)]
+struct StreamBody {
+    #[serde(default)]
+    files: std::collections::HashMap<String, StreamFile>,
+    #[serde(default)]
+    complete: Option<bool>,
+    #[serde(default)]
+    exitcode: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+struct StreamFile {
+    #[serde(default)]
+    content: Vec<String>,
+}
 /// History lines a resume sees.
 const RESUME_TAIL: usize = 10;
 
@@ -681,6 +704,7 @@ async fn graphql(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> R
         Ok(b) => b,
         Err(r) => return r,
     };
+    let _permit = if b.len() > BIG_BODY { BIG_PARSE.acquire().await.ok() } else { None };
     let Ok(q) = serde_json::from_slice::<Value>(&b) else { return gql_err(StatusCode::BAD_REQUEST, "the body is not a GraphQL JSON request") };
     let op = op_name(&q);
     let v = q.get("variables").cloned().filter(Value::is_object).unwrap_or(json!({}));
@@ -731,9 +755,11 @@ async fn file_stream(AxState(st): AxState<AppState>, Path((_entity, project, run
     let res: R<Response> = async {
         let c = caller(&st, &h)?;
         let b = body_of(&h, &body, MAX_STREAM)?;
-        let q: Value = serde_json::from_slice(&b).map_err(|_| gql_err(StatusCode::BAD_REQUEST, "file_stream: the body is not JSON"))?;
+        let _permit = if b.len() > BIG_BODY { Some(BIG_PARSE.acquire().await.map_err(|_| gql_err(StatusCode::SERVICE_UNAVAILABLE, "shutting down"))?) } else { None };
         let (_, id) = run_id(&st, &c, Some(&project), &run)?;
-        let lines = |f: &str| -> Vec<String> { q.pointer(&format!("/files/{f}/content")).and_then(Value::as_array).map(|a| a.iter().filter_map(|l| l.as_str().map(String::from)).collect()).unwrap_or_default() };
+        let q: StreamBody = serde_json::from_slice(&b).map_err(|_| gql_err(StatusCode::BAD_REQUEST, "file_stream: the body is not a file_stream JSON object (files: {name: {offset, content: [lines]}})"))?;
+        drop(b);
+        let lines = |f: &str| -> &[String] { q.files.get(f).map_or(&[], |x| x.content.as_slice()) };
         let records: Vec<Record> = lines("wandb-history.jsonl").iter().flat_map(|l| history_records(l)).collect();
         if !records.is_empty() {
             send(&st, &c, IngestRequest::Rows { run: id.clone(), records }).await?;
@@ -741,8 +767,8 @@ async fn file_stream(AxState(st): AxState<AppState>, Path((_entity, project, run
         if let Some(s) = lines("wandb-summary.json").last().and_then(|l| lenient(l)).map(|s| clean_summary(&s)).filter(|s| !s.is_empty()) {
             send(&st, &c, IngestRequest::Summary { run: id.clone(), summary: Value::Object(s) }).await?;
         }
-        if q.get("complete").and_then(Value::as_bool) == Some(true) {
-            let summary = match q.get("exitcode").and_then(Value::as_i64) {
+        if q.complete == Some(true) {
+            let summary = match q.exitcode {
                 Some(code) => json!({ "exit_code": code }),
                 None => Value::Null,
             };

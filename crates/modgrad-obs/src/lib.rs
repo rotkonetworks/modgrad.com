@@ -266,12 +266,19 @@ pub fn metric_line(step: u64, t: f64, kv: &[(&str, f64)]) -> Result<String, ObsE
     Ok(Value::Object(m).to_string())
 }
 
+/// Elements of a shape, or None when the product overflows `usize`: a
+/// wrapping product let a huge declared shape pass as a small one and
+/// abort the server later (review r9).
+pub fn shape_len(shape: &[usize]) -> Option<usize> {
+    shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))
+}
+
 /// One array line (`kind`: tensor, trajectory, points, volume, histogram).
 /// Validates shape, the size cap, labels and histogram edges.
 #[allow(clippy::too_many_arguments)]
 pub fn array_line(step: u64, t: f64, key: &str, kind: &str, shape: &[usize], data: &[f32], labels: Option<&[f32]>, edges: Option<&[f64]>) -> Result<String, ObsError> {
     let mismatch = || ObsError::ShapeMismatch { key: key.into(), shape: shape.to_vec(), len: data.len() };
-    if shape.iter().product::<usize>() != data.len() {
+    if shape_len(shape) != Some(data.len()) {
         return Err(mismatch());
     }
     let cap = if kind == "histogram" { MAX_HISTOGRAM_BINS } else { MAX_ARRAY_ELEMS };
@@ -945,7 +952,7 @@ fn num(v: &Value) -> f64 {
 pub fn array_record(v: &Value) -> Option<ArrayRecord> {
     let shape: Vec<usize> = v.get("shape")?.as_array()?.iter().map(|x| x.as_u64().map(|u| u as usize)).collect::<Option<_>>()?;
     let data = decode_f32(v.get("b64")?.as_str()?)?;
-    if shape.iter().product::<usize>() != data.len() {
+    if shape_len(&shape) != Some(data.len()) {
         return None;
     }
     Some(ArrayRecord {

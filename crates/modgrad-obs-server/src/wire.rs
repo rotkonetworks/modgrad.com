@@ -57,7 +57,8 @@ pub fn decode(buf: &[u8]) -> Option<(Value, Vec<Frame>)> {
     let mut frames = Vec::new();
     for f in header["frames"].as_array()? {
         let shape: Vec<usize> = serde_json::from_value(f["shape"].clone()).ok()?;
-        let n: usize = shape.iter().product();
+        let n = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
+        n.checked_mul(8)?;
         let data = match f["dtype"].as_str()? {
             "f32" => {
                 let b = buf.get(pos..pos + 4 * n)?;

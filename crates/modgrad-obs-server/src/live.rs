@@ -26,8 +26,13 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
 
-/// Larger deltas are not shipped; subscribers get `Resync` for that run.
-pub const MAX_DELTA_BYTES: u64 = 4 << 20;
+/// Larger deltas are not shipped; subscribers get `Resync` for that run and
+/// fetch it. Every message sits in one ring shared by all tenants until the
+/// slowest subscriber reads it, and a stalled reader never does, so messages
+/// stay small (review r9: 4 MiB deltas x the ring pinned a gigabyte).
+pub const MAX_DELTA_BYTES: u64 = 64 << 10;
+/// Messages the shared ring holds.
+const RING: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveKind {
@@ -154,7 +159,7 @@ pub fn unix_of(t: std::time::SystemTime) -> f64 {
 impl Live {
     /// Spawn the diff task (needs a tokio runtime).
     pub fn spawn(read: ReadState) -> Live {
-        let (tx, _) = broadcast::channel(1024);
+        let (tx, _) = broadcast::channel(RING);
         let live = Live { tx: tx.clone(), read: read.clone() };
         let mut rx = read.subscribe();
         let first = rx.borrow_and_update().clone();

@@ -310,6 +310,8 @@ pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h:
     st.auth.quota.note(&project, grow);
     drop(_held);
     // W&B media become data as well as files
+    // a table is parsed into a JSON tree: a few at a time when big (review r9)
+    let _permit = if body.len() > crate::wandb::BIG_BODY && path.ends_with(".json") { crate::wandb::BIG_PARSE.acquire().await.ok() } else { None };
     if let Some(rec) = media_record(&path, &body) {
         // a decoded image or table is written as data too: check and count it like any write
         let req = IngestRequest::Rows { run: run.clone(), records: vec![rec] };
@@ -371,6 +373,32 @@ fn media_key_step(rel: &str, suffix: &str) -> Option<(String, u64)> {
     let mut it = stem.rsplitn(3, '_');
     let (_hash, step, key) = (it.next()?, it.next()?, it.next()?);
     Some((key.to_string(), step.parse().ok()?)).filter(|(k, _)| !k.is_empty())
+}
+
+/// Remove upload temp files (`.<name>.tmp<pid>-<seq>`) left under the runs'
+/// `files/` by a crash: they count against quotas and file caps (review r9).
+/// Run once at startup; this process's own temp files are left alone, so it
+/// may run beside uploads. Returns how many went.
+pub fn sweep_temp_files(root: &std::path::Path) -> usize {
+    fn stale(n: &str) -> bool {
+        let Some(i) = n.rfind(".tmp") else { return false };
+        let tail = &n[i + 4..];
+        n.starts_with('.')
+            && tail.split_once('-').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit()) && a.parse::<u32>().ok() != Some(std::process::id()))
+    }
+    let mut gone = 0;
+    let mut stack = vec![root.join("runs")];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else if ft.is_file() && stale(&e.file_name().to_string_lossy()) && std::fs::remove_file(e.path()).is_ok() {
+                gone += 1;
+            }
+        }
+    }
+    gone
 }
 
 /// A wandb media upload as a record: `media/table/<key>_<step>_<h>.table.json`

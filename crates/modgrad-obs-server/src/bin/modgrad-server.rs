@@ -224,6 +224,15 @@ async fn main() {
         let cfg = modgrad_obs_server::retention::RetentionConfig { anon_days: days, dry_run: has("--retention-dry-run") };
         tokio::spawn(modgrad_obs_server::retention::run(state.clone(), root.clone(), cfg));
     }
+    {
+        let r = root.clone();
+        tokio::task::spawn_blocking(move || {
+            let n = modgrad_obs_server::files::sweep_temp_files(&r);
+            if n > 0 {
+                eprintln!("modgrad-server: removed {n} upload temp files left by a crash");
+            }
+        });
+    }
     let app = http::router(state);
     #[cfg(feature = "h3")]
     let (app, quic) = match h3_listener(&args, &root, &listen) {

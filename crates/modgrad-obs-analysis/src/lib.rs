@@ -109,9 +109,10 @@ pub fn downsample_series(steps: &[f64], vals: &[f64], max_points: usize) -> (Vec
 /// (the last odd element is kept as its own bin). Mean-pooling, not
 /// striding, keeps sparse spikes visible at reduced amplitude.
 pub fn downsample(shape: &[usize], data: &[f32], max_elems: usize) -> (Vec<usize>, Vec<f32>) {
-    assert_eq!(shape.iter().product::<usize>(), data.len(), "shape/data mismatch");
     let max_elems = max_elems.max(1);
-    let mut shape = shape.to_vec();
+    // a shape that does not describe the data (or overflows) is pooled as one flat axis
+    let ok = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) == Some(data.len());
+    let mut shape = if ok { shape.to_vec() } else { vec![data.len()] };
     let mut data = data.to_vec();
     while data.len() > max_elems {
         let (ax, &len) = shape.iter().enumerate().max_by_key(|&(_, l)| *l).unwrap();

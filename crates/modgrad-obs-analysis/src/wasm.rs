@@ -137,14 +137,15 @@ pub fn downsample(shape: &[u32], data: &[f32], max_elems: usize) -> Vec<f32> {
 #[wasm_bindgen]
 pub fn downsample_shape(shape: &[u32], max_elems: usize) -> Vec<u32> {
     let mut s: Vec<usize> = shape.iter().map(|&x| x as usize).collect();
-    let mut n: usize = s.iter().product();
+    let prod = |s: &[usize]| s.iter().try_fold(1usize, |n, &d| n.checked_mul(d)).unwrap_or(usize::MAX);
+    let mut n = prod(&s);
     while n > max_elems.max(1) {
         let (ax, &len) = s.iter().enumerate().max_by_key(|&(_, l)| *l).unwrap();
         if len <= 1 {
             break;
         }
         s[ax] = len.div_ceil(2);
-        n = s.iter().product();
+        n = prod(&s);
     }
     s.into_iter().map(|x| x as u32).collect()
 }

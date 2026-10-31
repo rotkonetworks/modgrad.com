@@ -492,7 +492,7 @@ pub(crate) async fn arrays(AxState(st): AxState<AppState>, Path((run, key)): Pat
         }
     }
     if wants_frames(&h) {
-        let frames: Vec<Frame> = blocks.iter().map(|b| Frame { name: format!("{key}@{}", b.step), shape: if b.offset == 0 && b.data.len() == b.shape.iter().product::<usize>() { b.shape.clone() } else { vec![b.data.len()] }, data: FrameData::F32(b.data.clone()) }).collect();
+        let frames: Vec<Frame> = blocks.iter().map(|b| Frame { name: format!("{key}@{}", b.step), shape: if b.offset == 0 && modgrad_obs::shape_len(&b.shape) == Some(b.data.len()) { b.shape.clone() } else { vec![b.data.len()] }, data: FrameData::F32(b.data.clone()) }).collect();
         let meta = json!({ "run": run, "key": key, "kind": blocks.first().map(|b| b.kind.clone()), "steps": blocks.iter().map(|b| b.step).collect::<Vec<_>>(), "offsets": blocks.iter().map(|b| b.offset).collect::<Vec<_>>(), "shapes": blocks.iter().map(|b| b.shape.clone()).collect::<Vec<_>>() });
         return Ok(frames_response(wire::encode(&frames, meta)));
     }

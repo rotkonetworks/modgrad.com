@@ -213,9 +213,10 @@ impl Store for LocalStore {
 ///
 /// | store call          | HTTP                                              |
 /// |---------------------|---------------------------------------------------|
-/// | `run_names`, `info` | `GET /api/index` (cached ~2 s; token scopes it)   |
+/// | `run_names`         | `GET /api/index` (cached ~2 s; token scopes it)   |
+/// | `info`              | `GET /api/index?id=<run>`: that run's entry only  |
 /// | `load`, `load_keys` | `GET /api/v1/runs/<id>/history?keys=&stride=` + `/config`, `/summary`, `/events`; `load` asks for at most 32 of the run's keys |
-/// | `metric_keys`       | the run's index entry (`GET /api/index?filter=<id>`)  |
+/// | `metric_keys`       | `GET /api/v1/runs/<id>/manifest` (its key lists)  |
 /// | `append`            | `POST /api/v1/runs/<id>/log` (auto-creates)       |
 /// | `save_board`        | `PUT /api/v1/boards/<name>`                       |
 ///
@@ -232,7 +233,7 @@ pub struct RemoteStore {
     /// Server base URL, e.g. `http://127.0.0.1:8790` (no trailing slash).
     pub url: String,
     pub token: Option<String>,
-    index: Mutex<Option<(Instant, Vec<Value>)>>,
+    index: Mutex<Option<(Instant, Vec<Entry>)>>,
     /// The token's project, as reported by `/api/index`.
     project: Mutex<Option<String>>,
 }
@@ -258,13 +259,20 @@ impl RemoteStore {
     }
 
     fn req(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        self.req_raw(method, path, body).map(|r| r.json())
+    }
+
+    /// As [`RemoteStore::req`] but the answer's bytes, for a caller that parses what it needs
+    /// into a struct instead of a `Value` tree (review r14: an 8 MiB listing parsed as `Value`
+    /// three times per call was an OOM with 8 calls).
+    fn req_raw(&self, method: &str, path: &str, body: Option<&Value>) -> Result<net::Resp, String> {
         let url = format!("{}{path}", self.url);
         let bytes = body.map(|b| serde_json::to_vec(b).unwrap_or_default());
         let r = net::request(method, &url, self.token.as_deref(), bytes.as_deref(), "application/json", TIMEOUT).map_err(|e| {
             format!("Cannot reach the obs server at {} ({e}). Check that it is running (modgrad-server --root obs --dev), or restart this tool in local mode: modgrad mcp --dir ./obs", self.url)
         })?;
         if r.ok() {
-            return Ok(r.json());
+            return Ok(r);
         }
         let msg = r.error_text();
         Err(match r.status {
@@ -277,21 +285,26 @@ impl RemoteStore {
         })
     }
 
-    /// Index entries (`{id, last_step, metrics, finished, last_t, meta}`).
-    fn index(&self) -> Result<Vec<Value>, String> {
+    /// The project's index entries, parsed into [`Entry`] (only the fields this store reads).
+    fn index(&self) -> Result<Vec<Entry>, String> {
         let mut g = self.index.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, v)) = g.as_ref()
             && at.elapsed() < INDEX_TTL
         {
             return Ok(v.clone());
         }
-        let v = self.req("GET", "/api/index", None)?;
-        let runs = v.get("runs").and_then(|r| r.as_array()).cloned().unwrap_or_default();
-        if let Some(p) = v.get("project").and_then(|p| p.as_str()) {
-            *self.project.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.to_string());
+        let a: Answer = self.typed("GET", "/api/index")?;
+        if let Some(p) = a.project {
+            *self.project.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
         }
-        *g = Some((Instant::now(), runs.clone()));
-        Ok(runs)
+        *g = Some((Instant::now(), a.runs.clone()));
+        Ok(a.runs)
+    }
+
+    /// A GET parsed straight into `T` (no `Value`).
+    fn typed<T: serde::de::DeserializeOwned>(&self, method: &str, path: &str) -> Result<T, String> {
+        let r = self.req_raw(method, path, None)?;
+        serde_json::from_slice(&r.body).map_err(|e| format!("obs server {} sent an answer to {path} that cannot be read: {e}", self.url))
     }
 
     /// One run's config, summary, newest events and history (cut to `keys` and thinned by
@@ -324,22 +337,81 @@ impl RemoteStore {
         *self.index.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    fn entry(&self, name: &str) -> Result<Value, String> {
-        // a cached listing when there is one; else only the runs whose id contains the name, not
-        // every run of the project parsed here (review r13)
-        let cached = self.index.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(at, _)| at.elapsed() < INDEX_TTL).map(|(_, v)| v.clone());
-        let runs = match cached {
-            Some(v) => v,
-            None => {
-                let v = self.req("GET", &format!("/api/index?filter={}", pct(name)), None)?;
-                if let Some(p) = v.get("project").and_then(|p| p.as_str()) {
-                    *self.project.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.to_string());
-                }
-                v.get("runs").and_then(|r| r.as_array()).cloned().unwrap_or_default()
-            }
-        };
-        runs.into_iter().find(|e| e["id"].as_str() == Some(name)).ok_or_else(|| format!("run {name} does not exist on {}", self.describe()))
+    /// The index entry of the run called exactly `name` (review r14: it was found by a substring
+    /// filter and an 8 MiB listing parsed as `Value`; now the cached listing if there is one, else
+    /// `GET /api/index?id=<name>`, which answers with that run's entry alone).
+    fn entry(&self, name: &str) -> Result<Entry, String> {
+        let cached = self.index.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(at, _)| at.elapsed() < INDEX_TTL).and_then(|(_, v)| v.iter().find(|e| e.id.as_deref() == Some(name)).cloned());
+        if let Some(e) = cached {
+            return Ok(e);
+        }
+        let a: Answer = self.typed("GET", &format!("/api/index?id={}", pct(name)))?;
+        if let Some(p) = a.project {
+            *self.project.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+        }
+        // a server that does not know `id=` lists the project: the exact id is picked out of that
+        a.runs.into_iter().find(|e| e.id.as_deref() == Some(name)).ok_or_else(|| format!("run {name} does not exist on {}", self.describe()))
     }
+}
+
+/// The part of an index answer this store reads (typed: the rest is skipped, never built).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct Entry {
+    id: Option<String>,
+    last_step: Option<u64>,
+    last_t: Option<f64>,
+    finished: Option<bool>,
+    n_rows: Option<u64>,
+    meta: Option<EntryMeta>,
+    metrics: Option<KeyCount>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct EntryMeta {
+    start_unix: Option<f64>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct Answer {
+    #[serde(default)]
+    runs: Vec<Entry>,
+    project: Option<String>,
+}
+
+/// How many entries a JSON object has, without keeping them.
+#[derive(Debug, Clone, Copy, Default)]
+struct KeyCount(usize);
+
+impl<'de> serde::Deserialize<'de> for KeyCount {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = KeyCount;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<KeyCount, A::Error> {
+                let mut n = 0;
+                while m.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {
+                    n += 1;
+                }
+                Ok(KeyCount(n))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// A manifest's metric key list, nothing else.
+#[derive(Debug, serde::Deserialize)]
+struct ManifestKeys {
+    keys: ManifestKeyLists,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ManifestKeyLists {
+    #[serde(default)]
+    metrics: Vec<String>,
 }
 
 /// `{"steps", "t", "columns": {key: [...]}}` into metric rows; `null`
@@ -377,46 +449,38 @@ impl Store for RemoteStore {
     }
 
     fn run_names(&self) -> Result<Vec<String>, String> {
-        let mut v: Vec<String> = self.index()?.iter().filter_map(|e| e["id"].as_str().map(String::from)).collect();
+        let mut v: Vec<String> = self.index()?.into_iter().filter_map(|e| e.id).collect();
         v.sort();
         Ok(v)
     }
 
     fn info(&self, name: &str) -> Result<RunInfo, String> {
         let e = self.entry(name)?;
-        let start = e["meta"]["start_unix"].as_f64();
-        let last_t = e["last_t"].as_f64();
-        let age_s = match (start, last_t) {
+        let age_s = match (e.meta.as_ref().and_then(|m| m.start_unix), e.last_t) {
             (Some(s), Some(t)) => Some((now_unix() - (s + t)).max(0.0)),
             _ => None,
         };
-        Ok(RunInfo {
-            name: name.to_string(),
-            last_step: e["last_step"].as_u64(),
-            n_metrics: e["metrics"].as_object().map(|m| m.len()).unwrap_or(0),
-            finished: e["finished"].as_bool().unwrap_or(false),
-            age_s,
-        })
+        Ok(RunInfo { name: name.to_string(), last_step: e.last_step, n_metrics: e.metrics.map_or(0, |m| m.0), finished: e.finished.unwrap_or(false), age_s })
     }
 
+    /// From the run's manifest, resolved by its exact id (review r14).
     fn metric_keys(&self, name: &str) -> Result<Vec<String>, String> {
-        let e = self.entry(name)?;
-        Ok(e["metrics"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default())
+        let m: ManifestKeys = self.typed("GET", &format!("/api/v1/runs/{name}/manifest")).map_err(|e| if e.contains("answered 404") { format!("run {name} does not exist on {}", self.describe()) } else { e })?;
+        Ok(m.keys.metrics)
     }
 
-    /// The keyless history is the last resort: only when the run's keys cannot be learned.
-    /// Otherwise at most [`LOAD_KEYS`] keys are asked for.
+    /// At most [`LOAD_KEYS`] keys. A run whose keys cannot be learned is an error, never a
+    /// keyless (every column, unthinned) history (review r14).
     fn load(&self, name: &str) -> Result<RunData, String> {
-        match self.metric_keys(name) {
-            Ok(keys) => self.load_keys(name, &keys.into_iter().take(LOAD_KEYS).collect::<Vec<_>>()),
-            Err(_) => self.fetch(name, &[], 1),
-        }
+        let keys = self.metric_keys(name)?;
+        self.load_keys(name, &keys.into_iter().take(LOAD_KEYS).collect::<Vec<_>>())
     }
 
     fn load_keys(&self, name: &str, keys: &[String]) -> Result<RunData, String> {
         // the server's answer is parsed in this process: ask for at most REMOTE_CELLS values,
-        // spread evenly over the run (a stride keeps the last row)
-        let rows = self.entry(name).ok().and_then(|e| e["n_rows"].as_u64()).unwrap_or(0) as usize;
+        // spread evenly over the run (a stride keeps the last row). Without the run's row count
+        // the size of the answer is unknown, so the read is refused, not made with stride 1.
+        let rows = self.entry(name)?.n_rows.ok_or_else(|| format!("cannot tell how many rows run {name} has on {}, so a read of it cannot be bounded; refusing. Ask for a window instead (the history route takes ?from=&to=&stride=)", self.describe()))? as usize;
         let stride = (rows.saturating_mul(keys.len().max(1))).div_ceil(REMOTE_CELLS).max(1);
         self.fetch(name, keys, stride)
     }

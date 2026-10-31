@@ -414,7 +414,15 @@ pub(crate) async fn index(AxState(st): AxState<AppState>, Query(q): Query<HashMa
     // loaded; a listing across projects is capped (review r3b: it parsed every run on the server)
     let filter = q.get("filter").cloned().or_else(|| project.as_ref().map(|p| format!("{p}/")));
     let snap = st.read.snapshot();
-    let mut ids = scope.ids(&st, filter.as_deref());
+    // `?id=<run>`: that run's entry alone (an exact id, not a substring filter; review r14: a
+    // caller that wanted one entry got every run whose id contains its name)
+    let mut ids = match q.get("id") {
+        Some(id) => {
+            let known = st.read.snapshot().runs.contains_key(id.as_str());
+            if known && (scope.keeps(&st, id) || st.guard(&h, id).is_ok()) { vec![id.clone()] } else { Vec::new() }
+        }
+        None => scope.ids(&st, filter.as_deref()),
+    };
     let total = ids.len();
     let cap = if project.is_some() { MAX_INDEX_PROJECT } else { MAX_INDEX_ALL };
     if ids.len() > cap {

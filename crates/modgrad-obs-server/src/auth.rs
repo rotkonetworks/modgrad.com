@@ -897,6 +897,7 @@ impl Service<AuthedRequest> for Authed {
             let merged = match &req {
                 IngestRequest::Finish { summary, .. } | IngestRequest::Summary { summary, .. } => Some(crate::quota::check_merge("summary", summary)?),
                 IngestRequest::Config { config, .. } => Some(crate::quota::check_merge("config update", config)?),
+                IngestRequest::CreateRun { config, .. } => Some(crate::quota::check_merge("run config", config)?),
                 IngestRequest::Meta { extra, .. } => Some(crate::quota::check_merge("metadata update", extra)?),
                 _ => None,
             };

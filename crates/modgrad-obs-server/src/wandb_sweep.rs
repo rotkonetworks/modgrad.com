@@ -319,7 +319,7 @@ fn load(dir: &std::path::Path, id: &str) -> Option<Value> {
 fn save(dir: &std::path::Path, id: &str, v: &Value) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!(".{id}.tmp{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?).and_then(|_| std::fs::rename(&tmp, dir.join(format!("{id}.json")))).map_err(|e| e.to_string())
+    std::fs::write(&tmp, serde_json::to_vec(v).map_err(|e| e.to_string())?).and_then(|_| std::fs::rename(&tmp, dir.join(format!("{id}.json")))).map_err(|e| e.to_string())
 }
 
 fn project_info(proj: &str, entity: &str) -> Value {

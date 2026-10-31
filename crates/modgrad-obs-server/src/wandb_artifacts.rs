@@ -66,7 +66,7 @@ fn read_meta(p: &Path) -> Option<Value> {
 
 fn write_meta(p: &Path, v: &Value) -> std::io::Result<()> {
     let tmp = p.with_file_name(format!(".artifact.json.tmp{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(v)?)?;
+    std::fs::write(&tmp, serde_json::to_vec(v)?)?;
     std::fs::rename(&tmp, p)
 }
 

@@ -706,6 +706,9 @@ async fn put_board(AxState(st): AxState<AppState>, Path(name): Path<String>, h: 
     if !b.is_object() {
         return Err(teach(StatusCode::BAD_REQUEST, format!("a board body is a JSON object, got {}", if b.is_null() { "nothing".into() } else { b.to_string().chars().take(80).collect::<String>() })));
     }
+    if crate::quota::depth(&b) > crate::quota::MAX_DEPTH {
+        return Err(teach(StatusCode::BAD_REQUEST, format!("a board nests at most {} levels", crate::quota::MAX_DEPTH)));
+    }
     let path = dir.join(format!("{id}.json"));
     // boards count against the project's storage, and a project holds a bounded number
     if let Some((project, _)) = id.split_once('/') {
@@ -722,7 +725,7 @@ async fn put_board(AxState(st): AxState<AppState>, Path(name): Path<String>, h: 
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap_or(&dir))?;
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&b).unwrap_or_default())?;
+        std::fs::write(&tmp, serde_json::to_vec(&b).unwrap_or_default())?;
         std::fs::rename(&tmp, &path)
     };
     write().map_err(|e| ApiError::Bad(format!("cannot store board {id}: {e}")))?;

@@ -444,7 +444,7 @@ impl Run {
         std::fs::create_dir_all(dir)?;
         let cfg = json!({ "name": name, "config": config, "meta": meta });
         let tmp = dir.join("config.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg)?)?;
+        std::fs::write(&tmp, serde_json::to_vec(&cfg)?)?;
         std::fs::rename(tmp, dir.join("config.json"))?;
         for f in JSONL_FILES {
             repair_tail(&dir.join(f))?;
@@ -546,7 +546,7 @@ impl Run {
             c.insert(k.clone(), v.clone());
         }
         let tmp = self.dir.join("config.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg)?)?;
+        std::fs::write(&tmp, serde_json::to_vec(&cfg)?)?;
         std::fs::rename(tmp, path)
     }
 
@@ -572,7 +572,7 @@ impl Run {
             }
         }
         let tmp = self.dir.join("config.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg)?)?;
+        std::fs::write(&tmp, serde_json::to_vec(&cfg)?)?;
         std::fs::rename(tmp, path)
     }
 
@@ -714,7 +714,7 @@ impl Run {
             v["finished"] = json!(true);
         }
         let tmp = self.dir.join("summary.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
+        std::fs::write(&tmp, serde_json::to_vec(&v)?)?;
         std::fs::rename(tmp, self.dir.join("summary.json"))
     }
 

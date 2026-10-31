@@ -72,8 +72,24 @@ pub fn approx_bytes(req: &crate::ingest::IngestRequest) -> u64 {
 /// Largest a run's merged files (config.json, summary.json) may grow.
 pub const MAX_MERGED_FILE: u64 = 1 << 20;
 
-/// Refuse a merge-style payload over [`MAX_MERGE`].
+/// Deepest nesting a stored JSON value (config, summary, board, sweep) may have.
+pub const MAX_DEPTH: usize = 32;
+
+pub(crate) fn depth(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Array(a) => 1 + a.iter().map(depth).max().unwrap_or(0),
+        serde_json::Value::Object(o) => 1 + o.values().map(depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Refuse a merge-style payload over [`MAX_MERGE`] or nested deeper than
+/// [`MAX_DEPTH`] (review r5: deep nesting written pretty-printed took ~100x
+/// its charged size; files are written compact now, depth is bounded too).
 pub fn check_merge(what: &str, v: &serde_json::Value) -> Result<usize, AuthError> {
+    if depth(v) > MAX_DEPTH {
+        return Err(AuthError::Quota(format!("a {what} nests at most {MAX_DEPTH} levels")));
+    }
     let n = serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX);
     if n > MAX_MERGE {
         return Err(AuthError::Quota(format!("a {what} is at most {} KiB per call ({} KiB sent); log large values as metrics, arrays or files", MAX_MERGE >> 10, n >> 10)));

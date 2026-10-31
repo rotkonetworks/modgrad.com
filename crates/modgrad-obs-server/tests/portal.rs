@@ -157,8 +157,12 @@ async fn email_magic_link() {
     assert_eq!((c, e["code"].as_str()), (StatusCode::GONE, Some("token_expired")));
     let (c, _, e) = call(&t, "POST", "/api/v1/auth/email", Req::default(), json!({ "email": "not an address" })).await;
     assert_eq!((c, e["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_email")));
-    // nothing secret on disk
-    let store = std::fs::read_to_string(t.root.join(".obs-auth.json")).unwrap();
+    // nothing secret on disk (the metadata store and its WAL)
+    let mut store = String::new();
+    for f in [".obs-meta.sqlite", ".obs-meta.sqlite-wal"] {
+        store.push_str(&String::from_utf8_lossy(&std::fs::read(t.root.join(f)).unwrap_or_default()));
+    }
+    assert!(store.contains("me@example.org"), "the store holds the account");
     assert!(!store.contains(&cookie) && !store.contains(&tok));
 }
 

@@ -18,6 +18,8 @@ jmap = ["dep:ureq"]
 modgrad-obs = { path = "../modgrad-obs", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# the metadata store (meta.rs); bundled: no system libsqlite3 needed
+rusqlite = { version = "0.32", features = ["bundled"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
 tower = { version = "0.5", features = ["buffer", "limit", "load-shed", "timeout", "util"] }

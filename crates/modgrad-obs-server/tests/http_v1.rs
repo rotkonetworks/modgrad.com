@@ -126,9 +126,11 @@ async fn errors_teach_and_auth_is_enforced() {
     // legacy tokenless write routes are not mounted outside dev mode
     let (c, _) = send(&app, "POST", "/api/runs", None, r#"{"name": "x"}"#).await;
     assert!(c == StatusCode::NOT_FOUND || c == StatusCode::METHOD_NOT_ALLOWED, "{c}");
-    // the token store is never served
-    let (c, _) = send(&app, "GET", "/.obs-auth.json", None, "").await;
-    assert_eq!(c, StatusCode::NOT_FOUND);
+    // the token store is never served (the metadata store, or a JSON store before or after its import)
+    for p in ["/.obs-meta.sqlite", "/.obs-meta.sqlite-wal", "/.obs-auth.json", "/.obs-auth.json.migrated"] {
+        let (c, _) = send(&app, "GET", p, None, "").await;
+        assert_eq!(c, StatusCode::NOT_FOUND, "{p}");
+    }
     let (c, t) = send(&app, "GET", "/api/v1", None, "").await;
     assert_eq!(c, StatusCode::OK);
     assert!(t.as_str().unwrap().contains("POST /api/v1/runs/<id>/log"));

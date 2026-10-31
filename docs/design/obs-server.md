@@ -177,11 +177,17 @@ HTTP maps them to 400, 404, 503 and 504.
 The contract shared with the web UI is `docs/design/portal-spec.md` at the repository
 root; `GET /api/v1` (`v1_api.txt`) lists the routes. In short:
 
-- `.obs-auth.json` is schema v2 (`"version": 2`). A v1 file (no version)
-  opens and is migrated once: every SSH key becomes an *auto* account
-  holding that key and owning the key's project (kept public, so existing
-  links work). The v1 original is kept as `.obs-auth.json.v1`. A file from
-  a newer server is refused, not rewritten.
+- The store lives in `<root>/.obs-meta.sqlite` (SQLite, WAL, mode 0600;
+  `meta.rs`): the sections of the schema-v2 document (`version`, `runs`,
+  `projects`, `accounts`, `owned`, `sessions`, ...) as `(table, key, json)`
+  rows, written as row diffs in one transaction per change. An empty store
+  imports `<root>/.obs-auth.json` once (the earlier whole-file store) and
+  renames it `.obs-auth.json.migrated`. A v1 document (no version) is
+  migrated on import: every SSH key becomes an *auto* account holding that
+  key and owning the key's project (kept public, so existing links work);
+  the v1 original is kept as `.obs-auth.json.v1`. A document from a newer
+  server is refused, not rewritten. `Meta::snapshot` (`VACUUM INTO`) makes
+  a consistent copy for backups.
 - An account holds credentials of four kinds (`ssh`, `email`, `zafu`,
   `passkey`). Linking rule: signed in + unknown credential -> added;
   credential of another account -> 409 `cred_taken`; signed out + unknown ->

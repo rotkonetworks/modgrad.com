@@ -50,7 +50,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
@@ -351,7 +351,8 @@ impl Db {
 #[derive(Clone)]
 pub struct Auth {
     pub(crate) db: Arc<RwLock<Db>>,
-    path: Option<PathBuf>,
+    /// Where the store persists ([`crate::meta`]); None = memory only (tests).
+    meta: Option<Arc<crate::meta::Meta>>,
     pub cfg: AuthConfig,
     pub portal: PortalConfig,
 }
@@ -499,32 +500,49 @@ fn migrate_v1(db: &mut Db, now: f64) -> io::Result<()> {
 impl Auth {
     /// In-memory store (tests).
     pub fn memory(cfg: AuthConfig) -> Auth {
-        Auth { db: Arc::default(), path: None, cfg, portal: PortalConfig::default() }
+        Auth { db: Arc::default(), meta: None, cfg, portal: PortalConfig::default() }
     }
 
-    /// Load `<root>/.obs-auth.json` (missing = empty). A v1 file is
-    /// migrated and rewritten as v2 (the original is kept next to it as
-    /// `.obs-auth.json.v1`).
+    /// Open the store at `<root>/.obs-meta.sqlite` ([`crate::meta`]). An
+    /// empty store imports `<root>/.obs-auth.json` if there is one (any
+    /// schema version; a v1 file is migrated to v2 and also kept as
+    /// `.obs-auth.json.v1`), then renames that file to
+    /// `.obs-auth.json.migrated`: it is kept, never read again.
     pub fn open(root: &Path, cfg: AuthConfig) -> io::Result<Auth> {
-        let path = root.join(AUTH_FILE);
-        let (db, version) = match std::fs::read(&path) {
-            Ok(b) => {
-                let v: Value = serde_json::from_slice(&b)?;
+        let meta = crate::meta::Meta::open(root)?;
+        let json_path = root.join(AUTH_FILE);
+        let (db, version, imported) = match meta.load()? {
+            Some(v) => {
                 let (db, version) = load(&v)?;
-                if version < SCHEMA_VERSION {
-                    write_private(&path.with_extension("json.v1"), &b)?;
-                }
-                (db, version)
+                (db, version, false)
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (Db::default(), SCHEMA_VERSION),
-            Err(e) => return Err(e),
+            None => match std::fs::read(&json_path) {
+                Ok(b) => {
+                    let v: Value = serde_json::from_slice(&b)?;
+                    let (db, version) = load(&v)?;
+                    if version < SCHEMA_VERSION {
+                        write_private(&json_path.with_extension("json.v1"), &b)?;
+                    }
+                    (db, version, true)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (Db::default(), SCHEMA_VERSION, false),
+                Err(e) => return Err(e),
+            },
         };
-        let a = Auth { db: Arc::new(RwLock::new(db)), path: Some(path), cfg, portal: PortalConfig::default() };
-        if version < SCHEMA_VERSION {
+        let a = Auth { db: Arc::new(RwLock::new(db)), meta: Some(Arc::new(meta)), cfg, portal: PortalConfig::default() };
+        if version < SCHEMA_VERSION || imported {
             let mut db = a.db.write().unwrap();
             a.persist(&mut db)?;
         }
+        if imported {
+            std::fs::rename(&json_path, json_path.with_extension("json.migrated"))?;
+        }
         Ok(a)
+    }
+
+    /// The metadata store, when this `Auth` persists (backups, tests).
+    pub fn meta(&self) -> Option<&crate::meta::Meta> {
+        self.meta.as_deref()
     }
 
     /// Replace the sign-in lifetimes and limits (tests shorten them).
@@ -542,10 +560,10 @@ impl Auth {
         self.cfg.anon_projects
     }
 
-    /// Prune, then write the whole store (tmp + rename, mode 0600).
+    /// Prune, then write what changed to the metadata store.
     pub(crate) fn persist(&self, db: &mut Db) -> io::Result<()> {
         db.prune(modgrad_obs::now_unix());
-        let Some(path) = &self.path else { return Ok(()) };
+        let Some(meta) = &self.meta else { return Ok(()) };
         let v = json!({
             "version": SCHEMA_VERSION,
             "runs": db.runs,
@@ -558,9 +576,7 @@ impl Auth {
             "email_tokens": db.email_tokens,
             "ssh_tokens": db.ssh_tokens,
         });
-        let tmp = path.with_extension("json.tmp");
-        write_private(&tmp, &serde_json::to_vec_pretty(&v)?)?;
-        std::fs::rename(tmp, path)
+        meta.save(&v)
     }
 
     /// Provision a (non-expiring) project token; returns the plaintext.
@@ -936,14 +952,19 @@ mod tests {
         let pt = a.add_project_token("p").unwrap();
         let rt = a.register_run("p/r", false).unwrap().unwrap();
         let anon = a.new_anon_project().unwrap();
-        let text = std::fs::read_to_string(dir.join(AUTH_FILE)).unwrap();
+        // every file the store writes (the database, its WAL)
+        let mut text = String::new();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            text.push_str(&String::from_utf8_lossy(&std::fs::read(e.unwrap().path()).unwrap()));
+        }
+        assert!(text.contains("p/r"), "the store was written");
         for secret in [&pt, &rt, &anon.token, &anon.claim] {
             assert!(!text.contains(secret.as_str()));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(dir.join(AUTH_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(dir.join(crate::meta::META_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let b = Auth::open(&dir, cfg(false)).unwrap();
         assert_eq!(b.cred(Some(&rt)).unwrap(), Cred::Run("p/r".into()));
@@ -984,21 +1005,31 @@ mod tests {
             assert_eq!(o.visibility, Visibility::Public, "migrated projects read as before");
             assert_eq!(a.ssh_key_project(fp).unwrap(), (project.to_string(), false));
         }
-        // rewritten as v2, the v1 original kept; reopening does not migrate twice
-        let text: Value = serde_json::from_slice(&std::fs::read(dir.join(AUTH_FILE)).unwrap()).unwrap();
-        assert_eq!(text["version"], SCHEMA_VERSION);
-        assert_eq!(text["accounts"].as_object().unwrap().len(), 2);
+        // imported into the metadata store as v2; the v1 original kept, the
+        // JSON file renamed away; reopening does not migrate twice
+        let doc = a.meta().unwrap().load().unwrap().unwrap();
+        assert_eq!(doc["version"], SCHEMA_VERSION);
+        assert_eq!(doc["accounts"].as_object().unwrap().len(), 2);
+        assert!(dir.join(".obs-auth.json.v1").exists() && dir.join(".obs-auth.json.migrated").exists() && !dir.join(AUTH_FILE).exists());
         assert!(dir.join(".obs-auth.json.v1").is_file());
         let b = Auth::open(&dir, cfg(false)).unwrap();
+        assert_eq!(b.meta().unwrap().load().unwrap().unwrap()["accounts"].as_object().unwrap().len(), 2, "no second migration");
+        assert_eq!(b.cred(Some(pt)).unwrap(), Cred::Project("anon-1".into()));
         assert_eq!(b.owned("anon-1"), a.owned("anon-1"));
         assert_eq!(b.db.read().unwrap().accounts.len(), 2);
         // the line of a migrated key is filled on its next connect
         b.ssh_key_project_with("SHA256:key1", Some("ssh-ed25519 AAAA k1")).unwrap();
         let acct = b.account(&b.owned("anon-1").unwrap().owner).unwrap();
         assert!(matches!(&acct.creds[0].kind, CredKind::Ssh { public_key: Some(l), .. } if l == "ssh-ed25519 AAAA k1"));
-        // a newer file is refused rather than rewritten
+        // a newer schema is refused rather than rewritten: in the store...
+        b.meta().unwrap().save(&json!({"version": 99})).unwrap();
+        assert!(Auth::open(&dir, cfg(false)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        // ...and in a JSON file being imported
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(AUTH_FILE), br#"{"version": 99}"#).unwrap();
         assert!(Auth::open(&dir, cfg(false)).is_err());
+        assert!(dir.join(AUTH_FILE).exists(), "a refused file is left where it was");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

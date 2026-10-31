@@ -512,7 +512,7 @@ async fn static_file(AxState(st): AxState<AppState>, uri: Uri, h: HeaderMap) -> 
     }
     // no traversal: every component must be a plain name
     let path = std::path::Path::new(rel);
-    // and no dotfiles (the token store lives at <root>/.obs-auth.json)
+    // and no dotfiles (the metadata store lives at <root>/.obs-meta.sqlite)
     if path.components().any(|c| !matches!(c, std::path::Component::Normal(n) if !n.to_string_lossy().starts_with('.'))) {
         return Err(ApiError::NotFound);
     }

@@ -26,6 +26,7 @@ pub mod ingest;
 pub mod live;
 pub mod mail;
 pub mod mcp_http;
+pub mod meta;
 pub mod onboard;
 pub mod portal;
 pub mod read;

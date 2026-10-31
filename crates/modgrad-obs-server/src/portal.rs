@@ -646,6 +646,9 @@ async fn zafu_verify(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> 
     if expires.parse::<f64>().map_or(true, |e| e < modgrad_obs::now_unix()) {
         return Err(invalid("expired"));
     }
+    if !crate::webauthn::ed25519_key_ok(&pk) {
+        return Err(perr(StatusCode::BAD_REQUEST, "bad_key", "that is not a usable Ed25519 public key"));
+    }
     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pk).verify(&msg, &sig).map_err(|_| perr(StatusCode::UNAUTHORIZED, "bad_signature", "the signature does not verify for this key and challenge"))?;
     finish(&st, &h, session(&st, &h), CredKind::Zafu { public_key: hex(&pk) })
 }

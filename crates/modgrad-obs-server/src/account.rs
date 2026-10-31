@@ -317,7 +317,10 @@ impl Auth {
         let mut db = self.db.write().unwrap();
         let acct = db.accounts.get_mut(account).ok_or(AccountError::NotFound("account"))?;
         let i = acct.creds.iter().position(|c| c.kind.id() == id).ok_or(AccountError::NotFound("credential"))?;
-        if acct.creds.len() == 1 {
+        // the last credential that can sign in (an SSH key pasted and not proven cannot, and may
+        // disappear: review r6) is never removed
+        let usable = |c: &Credential| !matches!(c.kind, CredKind::Ssh { verified: false, .. });
+        if usable(&acct.creds[i]) && acct.creds.iter().filter(|c| usable(c)).count() == 1 {
             return Err(AccountError::LastCred);
         }
         let c = acct.creds.remove(i);

@@ -818,19 +818,26 @@ async fn delete_me(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PR
     if v.get("confirm").and_then(Value::as_str) != Some(account.as_str()) {
         return Err(perr(StatusCode::BAD_REQUEST, "bad_confirm", "send {\"confirm\": \"<your account id>\"} to delete the account"));
     }
-    let projects = st.auth.delete_account(&account)?;
-    for p in projects {
+    // the data first, while the projects are still owned (so still private): if a delete fails
+    // the account stays and the caller hears it, instead of the data outliving its owner and
+    // reading as open (review r4b); runs, files, boards and W&B sweeps all go
+    let root = st.read.snapshot().root.clone();
+    for (p, _) in st.auth.projects_of(&account) {
         use tower::ServiceExt;
         if let Err(e) = st.ingest.clone().oneshot(crate::ingest::IngestRequest::DeleteProject { project: p.clone() }).await {
             tracing::error!("deleting project {p}: {e}");
+            return Err(perr(StatusCode::INTERNAL_SERVER_ERROR, "store", format!("could not delete project {p}; the account was kept, try again")));
         }
-        if let Some(dir) = &st.boards
-            && let Err(e) = std::fs::remove_dir_all(dir.join(&p))
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::error!("deleting boards of {p}: {e}");
+        for dir in [st.boards.as_ref().map(|d| d.join(&p)), Some(root.join(".wandb-sweeps").join(&p))].into_iter().flatten() {
+            if let Err(e) = std::fs::remove_dir_all(&dir)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::error!("deleting {}: {e}", dir.display());
+                return Err(perr(StatusCode::INTERNAL_SERVER_ERROR, "store", format!("could not delete the files of {p}; the account was kept, try again")));
+            }
         }
     }
+    st.auth.delete_account(&account)?;
     let mut r = StatusCode::NO_CONTENT.into_response();
     r.headers_mut().insert(header::SET_COOKIE, set_cookie(&st, &h, "", 0));
     Ok(r)

@@ -342,13 +342,17 @@ fn unix_mtime(p: &Path) -> Option<f64> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok().map(crate::live::unix_of)
 }
 
-/// Read-budget bytes one manifest holds while it is built and sent: the key file read whole
+/// Read-budget bytes one manifest holds while it is built (review r15: not while it is sent): the key file read whole
 /// (<= [`MAX_KEYS_FILE`]), its two split copies, `config.json` / `summary.json` as parsed text,
 /// and the output (review r14: pages built with no bound at all, 48 in parallel were an OOM).
 pub const MANIFEST_CHARGE: u64 = 16 << 20;
 /// What a page of manifests holds: it stops at [`LIST_PAGE_BYTES`] but the manifest that crosses
 /// the line is whole, so the output can be about twice that, plus one manifest's working set.
 pub const PAGE_CHARGE: u64 = 32 << 20;
+/// In-flight bytes a page sets aside (a single manifest starts from `read::SMALL_BODY` and grows) before it takes the read budget (review r15),
+/// cut to what the answer uses. A page stops at [`LIST_PAGE_BYTES`] and the manifest that crosses
+/// the line is whole, so 12 MiB covers it; more is taken at once or the request gets 503.
+const SEND_RESERVE: usize = 12 << 20;
 
 /// `GET /api/v1/runs/<run>/manifest`.
 pub async fn get_manifest(st: &AppState, run: &str, h: &HeaderMap) -> Result<Response, ApiError> {
@@ -356,10 +360,11 @@ pub async fn get_manifest(st: &AppState, run: &str, h: &HeaderMap) -> Result<Res
     let commit = st.read.snapshot().runs.get(run).cloned().ok_or(ApiError::NotFound)?;
     let (run2, epoch) = (run.to_string(), epoch(crate::account::project_of(run)));
     let body = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-        let hold = crate::read::hold_for(MANIFEST_CHARGE).map_err(ApiError::Read)?;
+        let room = crate::read::reserve(crate::read::SMALL_BODY, crate::read::LOAD_WAIT).map_err(ApiError::Read)?;
+        let _hold = crate::read::hold_for(MANIFEST_CHARGE).map_err(ApiError::Read)?;
         let mut out = Vec::new();
         manifest_into(&mut out, &run2, epoch, &commit).map_err(|e| ApiError::Bad(format!("cannot read the run: {e}")))?;
-        Ok(hold.bytes(out))
+        room.seal(out).map_err(ApiError::Read)
     })
     .await
     .map_err(|e| ApiError::Bad(e.to_string()))??;
@@ -396,9 +401,11 @@ pub async fn list_manifests(axum::extract::State(st): axum::extract::State<AppSt
     let generated = modgrad_obs::now_unix();
     let (project, dev) = (scope.project.clone(), st.auth.dev());
     // The page is written straight to bytes (no `Value` per manifest, review r14) under one
-    // read-budget permit that rides on the body until it is sent.
+    // read-budget permit; the unsent bytes are set aside in the in-flight budget first, before the
+    // read budget is taken, so waiting for room holds nothing (review r15).
     let body = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-        let hold = crate::read::hold_for(PAGE_CHARGE).map_err(ApiError::Read)?;
+        let room = crate::read::reserve(SEND_RESERVE, crate::read::LOAD_WAIT).map_err(ApiError::Read)?;
+        let _hold = crate::read::hold_for(PAGE_CHARGE).map_err(ApiError::Read)?;
         let (mut out, mut errors, mut last) = (Vec::with_capacity(64 << 10), Vec::new(), None::<String>);
         out.extend_from_slice(b"{\"generated_unix\":");
         serde_json::to_writer(&mut out, &generated).map_err(|e| ApiError::Bad(e.to_string()))?;
@@ -430,7 +437,7 @@ pub async fn list_manifests(axum::extract::State(st): axum::extract::State<AppSt
         let tail = serde_json::to_vec(&tail).map_err(|e| ApiError::Bad(e.to_string()))?;
         out.push(b',');
         out.extend_from_slice(&tail[1..]);
-        Ok(hold.bytes(out))
+        room.seal(out).map_err(ApiError::Read)
     })
     .await
     .map_err(|e| ApiError::Bad(e.to_string()))??;

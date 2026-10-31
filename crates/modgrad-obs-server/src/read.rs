@@ -12,8 +12,14 @@
 //!
 //! Review r13: a history read is charged what it holds as it grows (the slots, the dense
 //! cells, the answer), not by a clamp on the file size; its permit rides on the returned block
-//! ([`Hold`]) and on the response bytes, so it is held until the body is sent; index entries and
+//! ([`Hold`]) until the response bytes exist; index entries and
 //! sample windows are bytes, never `Value` trees.
+//!
+//! Review r15: the permit no longer rides on the body to the end of the send (a client that
+//! reads the headers and stalls held 32 MiB each; 8 of them was every other tenant's 503). It
+//! bounds the work of building a response. The built bytes are charged to a separate budget,
+//! [`IN_FLIGHT_BYTES`] ([`seal`]), released when hyper drops the body, and `serve.rs` makes it
+//! drop a body that is not being read.
 
 use crate::error::ReadError;
 use crate::state::{RunCommit, Snapshot};
@@ -76,18 +82,76 @@ impl PartialEq for Hold {
     }
 }
 
-impl Hold {
-    /// Response bytes that keep the permit until the last reference to them is dropped, i.e.
-    /// until the server has finished sending them (review r13).
-    pub fn bytes(&self, body: Vec<u8>) -> axum::body::Bytes {
-        struct Owned(Vec<u8>, #[allow(dead_code)] Hold);
-        impl AsRef<[u8]> for Owned {
-            fn as_ref(&self) -> &[u8] {
-                &self.0
-            }
-        }
-        axum::body::Bytes::from_owner(Owned(body, self.clone()))
+/// Process-wide bytes of built responses that have not been sent yet (review r15). Separate from
+/// [`LOAD_BUDGET_BYTES`]: that one bounds the work of building a response, this one the memory a
+/// slow reader can pin. Two classes inside it: a body of at most [`SMALL_BODY`] bytes fits a
+/// socket's send buffer, so it is "sent" at once and only a few are ever pinned; the rest are the
+/// ones a stalled reader holds. They have their own shares, so a tenant's small answer never
+/// waits behind a pile of stalled large ones.
+pub const IN_FLIGHT_BYTES: u64 = 96 << 20;
+pub const SMALL_BODY: usize = 1 << 20;
+const SMALL_SHARE: u64 = 16 << 20;
+
+static IN_FLIGHT_SMALL: Budget = Budget::new(SMALL_SHARE);
+static IN_FLIGHT_LARGE: Budget = Budget::new(IN_FLIGHT_BYTES - SMALL_SHARE);
+
+/// How long a read that already holds read-budget bytes waits for the in-flight budget: short,
+/// because the read budget stays held while it waits. Reads that can say how big their answer
+/// will be [`reserve`] it first instead, holding nothing, and wait the full [`LOAD_WAIT`].
+pub const SEAL_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Unsent response bytes not yet charged to anyone (for tests and diagnostics).
+pub fn in_flight_free() -> u64 {
+    IN_FLIGHT_SMALL.available() + IN_FLIGHT_LARGE.available()
+}
+
+/// A response body's bytes and the in-flight charge they carry. The charge goes back when the
+/// last reference to the bytes is dropped, which is when hyper drops the body: on completion, on
+/// the send deadline, on a client that went away, and on a panic (review r15).
+struct Owned(Vec<u8>, #[allow(dead_code)] Permit<'static>);
+
+impl AsRef<[u8]> for Owned {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
     }
+}
+
+/// In-flight bytes set aside for a response about to be built (see [`reserve`]).
+#[derive(Debug)]
+pub struct Reserved(Permit<'static>);
+
+/// Set aside `len` in-flight bytes, waiting up to `wait` on the calling (blocking) thread, never
+/// an async worker; then 503 (`Busy`). For a read that knows an upper bound on its answer: do it
+/// before taking the read budget, so waiting here holds nothing.
+pub fn reserve(len: usize, wait: std::time::Duration) -> Result<Reserved, ReadError> {
+    let b = if len > SMALL_BODY { &IN_FLIGHT_LARGE } else { &IN_FLIGHT_SMALL };
+    Ok(Reserved(b.acquire_exact(len as u64, wait)?))
+}
+
+impl Reserved {
+    /// The built `body` as response bytes carrying this charge, cut to what it uses. A body over
+    /// the reservation takes the difference at once or is turned away (503).
+    pub fn seal(mut self, body: Vec<u8>) -> Result<axum::body::Bytes, ReadError> {
+        let have = self.0.bytes();
+        let need = body.len() as u64;
+        if need < have {
+            self.0.shrink(have - need);
+        } else if need > have {
+            self.0.grow(need - have)?;
+        }
+        Ok(axum::body::Bytes::from_owner(Owned(body, self.0)))
+    }
+}
+
+/// Charge `body` to the in-flight budget and return it as response bytes (see [`reserve`]).
+pub fn seal_within(body: Vec<u8>, wait: std::time::Duration) -> Result<axum::body::Bytes, ReadError> {
+    reserve(body.len(), wait)?.seal(body)
+}
+
+/// [`seal_within`] for [`SEAL_WAIT`], on a blocking thread, from async code. `_hold` is the read
+/// permit the bytes were built under; it stays held until the bytes are charged, then goes.
+pub async fn seal(body: Vec<u8>, _hold: &Hold) -> Result<axum::body::Bytes, ReadError> {
+    tokio::task::spawn_blocking(move || seal_within(body, SEAL_WAIT)).await.map_err(|_| ReadError::Busy)?
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -206,6 +270,13 @@ impl Permit<'_> {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+    /// Give `back` bytes to the budget.
+    pub fn shrink(&mut self, back: u64) {
+        let back = back.min(self.bytes);
+        self.bytes -= back;
+        *self.budget.free.lock().unwrap_or_else(|e| e.into_inner()) += back;
+        self.budget.freed.notify_all();
+    }
     /// Charge `extra` more bytes, at once or not at all: it never waits, so two reads that each
     /// hold part of the budget cannot wait on each other. A read that cannot grow is turned
     /// away with 503 (`Busy`), or 413 (`Estimate`) when it could never fit.
@@ -236,7 +307,7 @@ fn hold(bytes: u64) -> Result<Permit<'static>, ReadError> {
     LOADS.acquire(bytes, LOAD_WAIT)
 }
 
-/// `bytes` of the read budget as a [`Hold`] whose response bytes keep it until sent. Waits on the
+/// `bytes` of the read budget as a [`Hold`] that lasts until the response bytes are built and charged to the in-flight budget ([`seal_within`], review r15). Waits on the
 /// calling (blocking) thread, never an async worker (review r14: manifests pages took none).
 pub fn hold_for(bytes: u64) -> Result<Hold, ReadError> {
     Ok(Hold(Some(Arc::new(hold_all(bytes)?))))

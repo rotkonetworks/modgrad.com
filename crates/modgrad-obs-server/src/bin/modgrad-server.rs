@@ -279,8 +279,9 @@ async fn main() {
         eprintln!("modgrad-server: built without the h3 feature; --h3 ignored (serving TCP only)");
     }
     eprintln!("modgrad-server: {} on http://{listen}/{}", root.display(), if cfg.dev { "  (dev mode: tokenless writes allowed)" } else { "" });
-    // the peer address feeds the sign-in email rate limit
-    axum::serve(lis, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await.unwrap();
+    // the peer address feeds the sign-in email rate limit; the send deadline frees what a client that
+    // does not read pins (review r15)
+    modgrad_obs_server::serve::serve(lis, app, Default::default(), async { let _ = tokio::signal::ctrl_c().await; }).await;
     #[cfg(feature = "h3")]
     if let Some(ep) = quic {
         ep.close(0u32.into(), b"shutdown");

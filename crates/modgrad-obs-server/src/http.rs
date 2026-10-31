@@ -240,11 +240,12 @@ struct HistoryOut<'a> {
     note: Option<String>,
 }
 
-/// A JSON body of `v`, whose bytes keep `hold` (the read-budget permit) until they are sent.
-fn held_json<T: serde::Serialize>(v: &T, cells: usize, hold: &crate::read::Hold) -> ApiResult {
+/// A JSON body of `v`, built under `hold` (the read-budget permit) and charged to the in-flight
+/// budget before it is returned (review r15: the permit no longer waits for the send).
+async fn held_json<T: serde::Serialize>(v: &T, cells: usize, hold: &crate::read::Hold) -> ApiResult {
     let mut buf = Vec::with_capacity(cells.saturating_mul(12).min(64 << 20));
     serde_json::to_writer(&mut buf, v).map_err(|e| ApiError::Bad(e.to_string()))?;
-    Ok(([(header::CONTENT_TYPE, "application/json")], hold.bytes(buf)).into_response())
+    Ok(([(header::CONTENT_TYPE, "application/json")], crate::read::seal(buf, hold).await.map_err(ApiError::Read)?).into_response())
 }
 
 /// JSON item -> [`Item`]: a number, `{"histogram":{"edges","counts"}}`,
@@ -518,7 +519,7 @@ pub(crate) async fn history(AxState(st): AxState<AppState>, Path(run): Path<Stri
         for (k, col) in &b.columns {
             frames.push(Frame { name: k.clone(), shape: vec![n], data: FrameData::F32(col.iter().map(|&v| v as f32).collect()) });
         }
-        return Ok(frames_response(b.hold.bytes(wire::encode(&frames, json!({ "run": run })))));
+        return Ok(frames_response(crate::read::seal(wire::encode(&frames, json!({ "run": run })), &b.hold).await.map_err(ApiError::Read)?));
     }
     let miss = !unknown.is_empty();
     let out = HistoryOut {
@@ -530,8 +531,8 @@ pub(crate) async fn history(AxState(st): AxState<AppState>, Path(run): Path<Stri
         keys: miss.then_some(&b.known[..]),
         note: miss.then(|| unknown_keys_message(&run, &unknown, &b.known)),
     };
-    // the permit rides on the body: the columns, the text built from them and the send are all inside it
-    held_json(&out, b.steps.len() * (b.columns.len() + 1), &b.hold)
+    // the permit covers the columns and the text built from them; the send is charged apart (review r15)
+    held_json(&out, b.steps.len() * (b.columns.len() + 1), &b.hold).await
 }
 
 /// How a printed name becomes a key, for matching a caller's guess:
@@ -578,7 +579,7 @@ pub(crate) async fn metric(AxState(st): AxState<AppState>, Path((run, key)): Pat
         stride: usize,
     }
     let value: Vec<f64> = pick.iter().map(|&i| col[i]).collect();
-    held_json(&MetricOut { key: &key, step: pick.iter().map(|&i| full.steps[i]).collect(), value: Nums(&value), stride }, pick.len() * 2, &full.hold)
+    held_json(&MetricOut { key: &key, step: pick.iter().map(|&i| full.steps[i]).collect(), value: Nums(&value), stride }, pick.len() * 2, &full.hold).await
 }
 
 /// Same schema as the static `arrays/<key>.json` (plus `offset`).

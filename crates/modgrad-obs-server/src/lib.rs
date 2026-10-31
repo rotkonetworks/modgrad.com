@@ -33,6 +33,7 @@ pub mod quota;
 pub mod raw;
 pub mod read;
 pub mod retention;
+pub mod serve;
 #[cfg(feature = "ssh")]
 pub mod ssh;
 pub mod state;

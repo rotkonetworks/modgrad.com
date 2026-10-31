@@ -530,6 +530,11 @@ impl Auth {
         if db.owned.contains_key(name) {
             return Err(AccountError::NameTaken);
         }
+        // a cheap bound on what one account can spread over (each project is listed, indexed and
+        // walked by quotas and retention)
+        if db.owned.values().filter(|o| o.owner == account).count() >= MAX_PROJECTS_PER_ACCOUNT {
+            return Err(AccountError::Forbidden(format!("an account holds at most {MAX_PROJECTS_PER_ACCOUNT} projects")));
+        }
         db.owned.insert(name.into(), Owned { owner: account.into(), visibility, created: Self::now() });
         self.persist(&mut db).map_err(store)
     }
@@ -633,6 +638,9 @@ impl Auth {
         Ok(projects)
     }
 }
+
+/// Projects one account may own.
+pub const MAX_PROJECTS_PER_ACCOUNT: usize = 50;
 
 /// Handles that would read as something they are not.
 const RESERVED_HANDLES: &[&str] = &["admin", "administrator", "anon", "api", "app", "account", "auth", "help", "login", "logout", "me", "modgrad", "null", "official", "root", "security", "settings", "signin", "signup", "staff", "support", "system", "u", "www"];

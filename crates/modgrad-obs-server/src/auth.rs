@@ -841,9 +841,10 @@ pub struct Authed {
     pub inner: IngestService,
 }
 
-/// Bytes committed so far to a run's metrics/arrays/events files.
+/// Bytes committed so far to a run's metrics/arrays/events files, plus its
+/// samples file (not in the snapshot's committed lengths).
 fn committed(read: &ReadState, run: &str) -> u64 {
-    read.snapshot().runs.get(run).map_or(0, |c| c.committed.iter().sum())
+    read.snapshot().runs.get(run).map_or(0, |c| c.committed.iter().sum::<u64>() + std::fs::metadata(c.dir.join("samples.jsonl")).map_or(0, |m| m.len()))
 }
 
 fn set_run(req: &mut IngestRequest, id: String) {
@@ -904,7 +905,8 @@ impl Service<AuthedRequest> for Authed {
             let p = crate::account::project_of(&id).to_string();
             if !matches!(req, IngestRequest::Finish { .. }) && !auth.quota.cfg.is_off() {
                 let runs = if exists { 0 } else { read.snapshot().runs.keys().filter(|r| crate::account::project_of(r) == p).count() };
-                auth.quota.check(&auth, &p, merged.unwrap_or(0) as u64, !exists, runs)?;
+                // the request's own size counts before it is written (review r3b)
+                auth.quota.check(&auth, &p, crate::quota::approx_bytes(&req).max(merged.unwrap_or(0) as u64), !exists, runs)?;
             }
             let mut token = None;
             match req {
@@ -919,6 +921,11 @@ impl Service<AuthedRequest> for Authed {
                     Ok(AuthedResponse { run: id, created: !exists, token, resp })
                 }
                 other => {
+                    // finishing names a run that exists; it never creates one (review r3b: a loop
+                    // of finishes to new names made runs past every limit)
+                    if !exists && matches!(other, IngestRequest::Finish { .. }) {
+                        return Err(Box::new(crate::error::StateError::UnknownRun(id)) as BoxError);
+                    }
                     if !exists {
                         inner.clone().oneshot(IngestRequest::CreateRun { name: id.clone(), project, config: json!({}), meta: None }).await?;
                     }

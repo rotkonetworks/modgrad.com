@@ -282,7 +282,12 @@ pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h:
     drop(_held);
     // W&B media become data as well as files
     if let Some(rec) = media_record(&path, &body) {
-        st.ingest.clone().oneshot(IngestRequest::Rows { run: run.clone(), records: vec![rec] }).await.map_err(|e| ApiError::Ingest(crate::IngestError::classify(e)))?;
+        // a decoded image or table is written as data too: check and count it like any write
+        let req = IngestRequest::Rows { run: run.clone(), records: vec![rec] };
+        let n = crate::quota::approx_bytes(&req);
+        st.auth.quota.check(&st.auth, &project, n, false, 0).map_err(ApiError::Auth)?;
+        st.ingest.clone().oneshot(req).await.map_err(|e| ApiError::Ingest(crate::IngestError::classify(e)))?;
+        st.auth.quota.note(&project, n);
     }
     Ok((StatusCode::OK, axum::Json(json!({ "run": run, "path": path, "bytes": n }))).into_response())
 }

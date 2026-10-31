@@ -33,6 +33,42 @@ pub const TTL: Duration = Duration::from_secs(30);
 /// are capped whether or not quotas are on.
 pub const MAX_MERGE: usize = 64 << 10;
 
+/// About how many bytes a write will add on disk (JSON lines; floats at
+/// ~12 bytes, arrays as base64 of f32 plus framing), so a check sees the
+/// request's own size before it is written, not after (review r3b).
+pub fn approx_bytes(req: &crate::ingest::IngestRequest) -> u64 {
+    use crate::ingest::IngestRequest as R;
+    use crate::state::Record;
+    use modgrad_obs::Item;
+    let item = |k: &str, i: &Item| -> u64 {
+        k.len() as u64
+            + match i {
+                Item::Scalar(_) => 16,
+                Item::Histogram(h) => 12 * h.edges.len() as u64 + 8 * h.counts.len() as u64 + 32,
+                Item::Tensor(t) => 6 * t.data.len() as u64 + 8 * t.shape.len() as u64 + 32,
+            }
+    };
+    let rec = |r: &Record| -> u64 {
+        48 + match r {
+            Record::Log { items, .. } => items.iter().map(|(k, i)| item(k, i)).sum(),
+            Record::Array { key, data, labels, shape, .. } => key.len() as u64 + 6 * (data.len() + labels.as_ref().map_or(0, Vec::len)) as u64 + 8 * shape.len() as u64,
+            Record::Event { text, .. } => text.len() as u64,
+            Record::Sample { sample, .. } => (sample.key.len() + sample.prompt.len() + sample.completion.len()) as u64 + sample.meta.as_ref().map_or(0, |m| m.to_string().len() as u64),
+        }
+    };
+    match req {
+        R::Log { items, .. } => 48 + items.iter().map(|(k, i)| item(k, i)).sum::<u64>(),
+        R::LogArray { key, data, labels, .. } => 48 + key.len() as u64 + 6 * (data.len() + labels.as_ref().map_or(0, Vec::len)) as u64,
+        R::Event { text, .. } => 48 + text.len() as u64,
+        R::Rows { records, .. } => records.iter().map(rec).sum(),
+        R::CreateRun { config, meta, .. } => 256 + config.to_string().len() as u64 + meta.as_ref().map_or(0, |m| m.to_string().len() as u64),
+        R::Finish { summary, .. } | R::Summary { summary, .. } => summary.to_string().len() as u64,
+        R::Config { config, .. } => config.to_string().len() as u64,
+        R::Meta { extra, .. } => extra.to_string().len() as u64,
+        R::DeleteProject { .. } => 0,
+    }
+}
+
 /// Refuse a merge-style payload over [`MAX_MERGE`].
 pub fn check_merge(what: &str, v: &serde_json::Value) -> Result<usize, AuthError> {
     let n = serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX);
@@ -73,7 +109,10 @@ pub struct Quota {
 /// Who a project's bytes count against.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Payer {
-    Account(String),
+    /// An account's projects together; `small`: held to the anonymous
+    /// allowance (made implicitly, or no email address), still summed over
+    /// all of its projects.
+    Account { id: String, small: bool },
     Anonymous(String),
     Unlimited,
 }
@@ -89,10 +128,13 @@ impl Quota {
 
     pub fn payer(auth: &Auth, project: &str) -> Payer {
         match auth.owned(project) {
-            // an account made implicitly (an SSH or zafu key never signed in on the web) is as
-            // cheap to make as an anonymous project: it gets that allowance, not the free tier
-            Some(o) if auth.account(&o.owner).is_some_and(|a| a.auto || (auth.quota.cfg.tier_needs_email && !a.creds.iter().any(|c| c.kind.kind() == "email"))) => Payer::Anonymous(project.to_string()),
-            Some(o) => Payer::Account(o.owner),
+            // an account made implicitly (an SSH or zafu key never signed in on the web), or with no
+            // email address, is as cheap to make as an anonymous project: it gets that allowance
+            // instead of the free tier, summed over all of its projects (review r3b)
+            Some(o) => {
+                let small = auth.account(&o.owner).is_some_and(|a| auth.quota.small_account(&a));
+                Payer::Account { id: o.owner, small }
+            }
             None if project.starts_with(ANON_PREFIX) => Payer::Anonymous(project.to_string()),
             None => Payer::Unlimited,
         }
@@ -119,10 +161,16 @@ impl Quota {
         }
     }
 
+    /// Held to the anonymous allowance: made implicitly, or (with
+    /// `tier_needs_email`) holding no email credential.
+    pub fn small_account(&self, a: &crate::auth::Account) -> bool {
+        a.auto || (self.cfg.tier_needs_email && !a.creds.iter().any(|c| c.kind.kind() == "email"))
+    }
+
     /// What `payer` stores now, and its limit (None = unlimited).
     pub fn usage(&self, auth: &Auth, payer: &Payer) -> (u64, Option<u64>) {
         match payer {
-            Payer::Account(a) => (auth.projects_of(a).iter().map(|(p, _)| self.project_bytes(p)).sum(), self.cfg.account_bytes),
+            Payer::Account { id, small } => (auth.projects_of(id).iter().map(|(p, _)| self.project_bytes(p)).sum(), if *small { self.cfg.anon_bytes } else { self.cfg.account_bytes }),
             Payer::Anonymous(p) => (self.project_bytes(p), self.cfg.anon_bytes),
             Payer::Unlimited => (0, None),
         }
@@ -149,12 +197,12 @@ impl Quota {
         if let Some(limit) = limit {
             if used + extra > limit {
                 let who = match &payer {
-                    Payer::Account(_) => "this account's storage".to_string(),
+                    Payer::Account { .. } => "this account's storage".to_string(),
                     _ => format!("anonymous project {project:?}"),
                 };
-                let hint = match (&payer, auth.owned(project).is_some()) {
-                    (Payer::Anonymous(_), true) => "add an email address to the account for the larger free tier, or delete runs",
-                    (Payer::Anonymous(_), false) => "sign in and claim the project for the larger free tier, or delete runs",
+                let hint = match &payer {
+                    Payer::Account { small: true, .. } => "add an email address to the account for the larger free tier, or delete runs",
+                    Payer::Anonymous(_) => "sign in and claim the project for the larger free tier, or delete runs",
                     _ => "delete runs or files to make room",
                 };
                 return Err(AuthError::Quota(format!("{who} is full: {} of {} used; {hint}", gib(used), gib(limit))));
@@ -219,10 +267,10 @@ mod tests {
         // a zafu-only account owning a project
         let z = auth.sign_in(None, CredKind::Zafu { public_key: "ab".repeat(32) }).unwrap().account;
         auth.create_project(&z, "zlab", crate::auth::Visibility::Private, false).unwrap();
-        assert_eq!(Quota::payer(&auth, "zlab"), Payer::Anonymous("zlab".into()));
+        assert_eq!(Quota::payer(&auth, "zlab"), Payer::Account { id: z.clone(), small: true });
         // the same account with an email address: the account tier
         auth.sign_in(Some(&z), CredKind::Email { address: "z@x.org".into() }).unwrap();
-        assert_eq!(Quota::payer(&auth, "zlab"), Payer::Account(z));
+        assert_eq!(Quota::payer(&auth, "zlab"), Payer::Account { id: z, small: false });
     }
 
     #[test]

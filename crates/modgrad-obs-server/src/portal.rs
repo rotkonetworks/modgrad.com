@@ -728,11 +728,11 @@ async fn me(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
             json!({ "name": name, "visibility": o.visibility.as_str(), "runs": runs, "last_unix": last, "anon": name.starts_with(crate::auth::ANON_PREFIX), "expires": Value::Null, "created": o.created, "bytes": st.auth.quota.project_bytes(&name) })
         })
         .collect();
-    let (used, limit) = st.auth.quota.usage(&st.auth, &crate::quota::Payer::Account(account.clone()));
-    // an account without an email address is held to the anonymous allowance per project
-    // (crate::quota::Quota::payer): say so, and how to get the free tier
-    let keys_only = st.auth.quota.cfg.tier_needs_email && !a.creds.iter().any(|c| c.kind.kind() == "email");
-    let (limit, note) = if keys_only { (st.auth.quota.cfg.anon_bytes, Some("per project, until an email address is added to this account (then the account's free tier applies across its projects)")) } else { (limit, None) };
+    let small = st.auth.quota.small_account(&a);
+    let (used, limit) = st.auth.quota.usage(&st.auth, &crate::quota::Payer::Account { id: account.clone(), small });
+    // an account without an email address is held to the anonymous allowance: say so, and how
+    // to get the free tier
+    let note = small.then_some("the small allowance until an email address is added to this account (then the free tier applies)");
     let mut r = axum::Json(json!({
         "account": { "id": a.id, "created": a.created, "handle": a.handle },
         "creds": creds,

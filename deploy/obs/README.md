@@ -23,6 +23,13 @@ cookie gets `Path=/app`, and the browser origin checked for CSRF, zafu and
 passkeys is still `https://modgrad.com` (passkey rpId `modgrad.com`).
 Clients take the prefixed URL as the server: `MODGRAD_URL=https://modgrad.com/app`.
 
+## On its own origin (app.modgrad.com)
+
+`--public-url https://app.modgrad.com` (no path): no prefix in any link, cookie `Path=/`, rpId `app.modgrad.com`.
+The container, nginx site and podman flags for that are in `deploy/app/` (not wired into the workflow);
+`docs/design/obs-origin.md` has the two modes and the cut-over. `--ssh-host ssh.modgrad.com` names the SSH door
+when it lives under a different (DNS-only) name than the web origin.
+
 Build args: `JOBS` (cargo parallelism, default 6). Runs as uid 10001; data
 lives in the `/data` volume (`/data/runs/<run>/`; boards saved by the MCP
 `make_board` tool in `/data/boards/`, opened as `/#board=<name>`). Image ≈ 97 MB. `--dev` (appended to `podman run … modgrad-obs`) accepts writes without a token.

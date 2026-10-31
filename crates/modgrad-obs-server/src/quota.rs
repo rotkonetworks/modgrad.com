@@ -117,9 +117,96 @@ impl QuotaConfig {
     }
 }
 
+/// The most free bytes a [`DiskFloor`] is asked about at a time: one `statvfs` a second.
+const FREE_TTL: Duration = Duration::from_secs(1);
+/// The default floor of free space on the data volume (`--min-free-gb`).
+pub const DEFAULT_MIN_FREE: u64 = 4 << 30;
+
+/// An app-level floor of free space on the volume holding the data (review r17, R17-03). The
+/// per-tenant quotas bound each tenant, not the sum: free anonymous projects are cheap to make, so
+/// many of them can fill the disk, and a full disk stops the auth store and the meta database
+/// too. Below the floor new projects, new runs, appends and uploads are refused with 507 and
+/// `Retry-After`; reads, sign-in and deletes keep working, so space can be freed.
+pub struct DiskFloor {
+    floor: std::sync::atomic::AtomicU64,
+    root: Mutex<Option<PathBuf>>,
+    /// (free bytes, when asked)
+    cache: Mutex<Option<(u64, Instant)>>,
+    /// Free bytes to report instead of asking the volume (a test hook); `u64::MAX` = ask.
+    fake: std::sync::atomic::AtomicU64,
+}
+
+impl Default for DiskFloor {
+    fn default() -> DiskFloor {
+        DiskFloor { floor: 0.into(), root: Mutex::new(None), cache: Mutex::new(None), fake: u64::MAX.into() }
+    }
+}
+
+/// Free bytes (available to an unprivileged process) on the volume holding `dir`.
+pub fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut s = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: `c` is a NUL-terminated path and `s` is a statvfs-sized buffer; the struct is only
+    // read after statvfs reported success.
+    unsafe {
+        if libc::statvfs(c.as_ptr(), s.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let s = s.assume_init();
+        Some((s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
+    }
+}
+
+impl DiskFloor {
+    /// Hold `root`'s volume to `floor` free bytes (0 = off).
+    pub fn set(&self, root: &Path, floor: u64) {
+        *self.root.lock().unwrap_or_else(|e| e.into_inner()) = Some(root.to_path_buf());
+        self.floor.store(floor, std::sync::atomic::Ordering::Relaxed);
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Test hook: report `free` bytes instead of asking the volume (`None` = ask again).
+    pub fn fake_free(&self, free: Option<u64>) {
+        self.fake.store(free.unwrap_or(u64::MAX), std::sync::atomic::Ordering::Relaxed);
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn free(&self) -> Option<u64> {
+        let fake = self.fake.load(std::sync::atomic::Ordering::Relaxed);
+        if fake != u64::MAX {
+            return Some(fake);
+        }
+        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((b, at)) = *c {
+            if at.elapsed() < FREE_TTL {
+                return Some(b);
+            }
+        }
+        let root = self.root.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        let b = free_bytes(&root)?;
+        *c = Some((b, Instant::now()));
+        Some(b)
+    }
+
+    /// May the server take a write now? A volume that cannot be asked is not a reason to refuse.
+    pub fn check(&self) -> Result<(), AuthError> {
+        let floor = self.floor.load(std::sync::atomic::Ordering::Relaxed);
+        if floor == 0 {
+            return Ok(());
+        }
+        match self.free() {
+            Some(free) if free < floor => Err(AuthError::DiskFull(format!("the server's disk is nearly full ({} free, it keeps {} spare): no new data is accepted for now; retry in a few minutes", gib(free), gib(floor)))),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Quota {
     pub cfg: QuotaConfig,
+    /// The free-space floor of the data volume (review r17, R17-03).
+    pub disk: DiskFloor,
     root: Option<PathBuf>,
     /// project -> (bytes, when walked)
     cache: Mutex<HashMap<String, (u64, Instant)>>,
@@ -142,7 +229,7 @@ fn gib(b: u64) -> String {
 
 impl Quota {
     pub fn new(root: &Path, cfg: QuotaConfig) -> Quota {
-        Quota { cfg, root: Some(root.to_path_buf()), cache: Mutex::default() }
+        Quota { cfg, disk: DiskFloor::default(), root: Some(root.to_path_buf()), cache: Mutex::default() }
     }
 
     pub fn payer(auth: &Auth, project: &str) -> Payer {
@@ -198,6 +285,7 @@ impl Quota {
     /// May `project` take `extra` more bytes (and, with `new_run`, one more
     /// run, given it holds `runs` now)?
     pub fn check(&self, auth: &Auth, project: &str, extra: u64, new_run: bool, runs: usize) -> Result<(), AuthError> {
+        self.disk.check()?;
         if self.cfg.is_off() {
             return Ok(());
         }

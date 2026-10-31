@@ -476,7 +476,11 @@ async fn runs(st: &AppState, c: &Caller, v: &Value, q: &str) -> R<Value> {
     let proj = read_scope(c, str_var(v, "project"))?;
     let entity = entity_of(v, &proj);
     let filter = match v.get("filters") {
-        Some(Value::String(s)) => serde_json::from_str::<Value>(s).map_err(|_| gql_err(StatusCode::BAD_REQUEST, "modgrad-obs: filters is not JSON"))?,
+        // size-checked and limited while parsing, not after (review r17, R17-01)
+        Some(Value::String(s)) => crate::bounded::parse_embedded(s, crate::bounded::SMALL_MAX, &crate::bounded::Limits::SMALL).map_err(|e| match e {
+            crate::bounded::ParseError::Limit(_) => gql_err(StatusCode::BAD_REQUEST, "modgrad-obs: filters is too large or too deeply nested"),
+            _ => gql_err(StatusCode::BAD_REQUEST, "modgrad-obs: filters is not JSON"),
+        })?,
         Some(Value::Object(o)) => Value::Object(o.clone()),
         _ => json!({}),
     };
@@ -641,15 +645,17 @@ pub(crate) async fn dispatch(st: &AppState, c: &Caller, op: &str, v: &Value, q: 
         // `history(keys=...)`, and wandb-core's scan_history(keys=...) pages
         // (one spec with minStep/maxStep)
         "RunSampledHistory" | "SampledHistoryPage" => {
-            let parse = |s: &Value| s.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()).or_else(|| s.is_object().then(|| s.clone()));
+            // the count is checked before any spec is parsed; each is size-checked and limited
+            // while parsing (review r17, R17-01)
+            let parse = |s: &Value| s.as_str().and_then(|s| crate::bounded::parse_embedded(s, crate::bounded::SMALL_MAX, &crate::bounded::Limits::SMALL).ok()).or_else(|| s.is_object().then(|| s.clone()));
+            if v.get("specs").and_then(Value::as_array).is_some_and(|a| a.len() > MAX_SPECS) {
+                return Some(Err(gql_err(StatusCode::BAD_REQUEST, format!("modgrad-obs: at most {MAX_SPECS} history specs"))));
+            }
             let specs: Vec<Value> = match (v.get("specs").and_then(Value::as_array), v.get("spec")) {
                 (Some(a), _) => a.iter().filter_map(parse).collect(),
                 (None, Some(s)) => parse(s).into_iter().collect(),
                 _ => vec![],
             };
-            if specs.len() > MAX_SPECS {
-                return Some(Err(gql_err(StatusCode::BAD_REQUEST, format!("modgrad-obs: at most {MAX_SPECS} history specs"))));
-            }
             wrap_run(st, c, v, async |i, _, _| {
                 let mut out: Vec<Value> = Vec::with_capacity(specs.len());
                 for s in &specs {

@@ -133,6 +133,7 @@ impl IntoResponse for ApiError {
             ApiError::Auth(e @ AuthError::Forbidden(_)) => (StatusCode::FORBIDDEN, e.to_string(), EX_LOG),
             ApiError::Auth(e @ AuthError::Conflict(_)) => (StatusCode::CONFLICT, e.to_string(), EX_CREATE),
             ApiError::Auth(e @ AuthError::Quota(_)) => (StatusCode::PAYLOAD_TOO_LARGE, e.to_string(), EX_START),
+            ApiError::Auth(e @ AuthError::DiskFull(_)) => (StatusCode::INSUFFICIENT_STORAGE, e.to_string(), EX_START),
             ApiError::Auth(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), EX_LOG),
             ApiError::Read(e @ (ReadError::UnknownRun(_) | ReadError::UnknownKey { .. })) => (StatusCode::NOT_FOUND, e.to_string(), EX_READ),
             ApiError::Read(e @ (ReadError::TooLarge { .. } | ReadError::LoadTooLarge { .. } | ReadError::Estimate { .. } | ReadError::TooManySteps { .. })) => (StatusCode::PAYLOAD_TOO_LARGE, e.to_string(), EX_READ),
@@ -152,7 +153,13 @@ impl IntoResponse for ApiError {
         if let ApiError::Auth(AuthError::Quota(_)) = &self {
             body["code"] = json!("quota_exceeded");
         }
+        if let ApiError::Auth(AuthError::DiskFull(_)) = &self {
+            body["code"] = json!("insufficient_storage");
+        }
         let mut r = (code, axum::Json(body)).into_response();
+        if code == StatusCode::INSUFFICIENT_STORAGE {
+            r.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("300"));
+        }
         if code == StatusCode::UNAUTHORIZED {
             r.headers_mut().insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("Bearer"));
         }

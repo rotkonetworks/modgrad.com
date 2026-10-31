@@ -257,7 +257,7 @@ fn entity_of(v: &Value, proj: &str) -> String {
 /// A found version from an artifact id, if `c` may read its run.
 async fn by_id(st: &AppState, c: &Caller, id: Option<&str>) -> R<Option<(Version, String)>> {
     let bad = || gql_err(StatusCode::BAD_REQUEST, "modgrad-obs: unknown artifact id");
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id.ok_or_else(bad)?).map_err(|_| bad())?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id.filter(|i| i.len() <= 4096).ok_or_else(bad)?).map_err(|_| bad())?;
     let v: Vec<String> = serde_json::from_slice(&raw).map_err(|_| bad())?;
     let [run, coll, _ty, digest, _step]: [String; 5] = v.try_into().map_err(|_| bad())?;
     if !may_read(c, &run) {

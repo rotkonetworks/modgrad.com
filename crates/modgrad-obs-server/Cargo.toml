@@ -30,6 +30,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
+# statvfs for the free-space floor (src/quota.rs); already in the tree
+libc = "0.2"
 sha2 = "0.10"
 # ed25519 for zafu sign-in, passkey signatures (src/webauthn.rs); already in the tree via rustls/quinn/russh
 ring = "0.17.14"

@@ -24,10 +24,6 @@ use serde_json::{Value, json};
 
 pub async fn post_mcp(AxState(st): AxState<AppState>, peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>, h: HeaderMap, body: Bytes) -> Response {
     let Some(internal) = st.mcp_self.clone() else { return StatusCode::NOT_FOUND.into_response() };
-    let msg: Value = match serde_json::from_slice(&body) {
-        Ok(v) => v,
-        Err(e) => return (StatusCode::BAD_REQUEST, axum::Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {e}")}}))).into_response(),
-    };
     let token = crate::v1::bearer(&h);
     let public = st.base_url(&h);
     // the tool calls below reach this server over loopback: they carry the caller's address so
@@ -60,11 +56,30 @@ pub async fn post_mcp(AxState(st): AxState<AppState>, peer: Option<axum::extract
         *n += 1;
         Held(client.clone())
     };
+    // then the body: a reservation of parse memory, a parse under the small MCP limits, and the
+    // bytes of the body dropped before the wait for a slot (review r17, R17-02: the body was
+    // parsed unbounded before the per-client check and held through a wait of up to 60 s)
+    let reserved = match crate::bounded::reserve(body.len(), &MCP_LIMITS).await {
+        Ok(r) => r,
+        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32000, "message": "busy parsing request bodies; retry after a short backoff"}}))).into_response(),
+    };
+    let msg: Value = match crate::bounded::parse_limited(&body, &MCP_LIMITS) {
+        Ok(v) => v,
+        Err(crate::bounded::ParseError::Limit(r)) => return (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": format!("request too large: {r}")}}))).into_response(),
+        Err(e) => {
+            let m = match e {
+                crate::bounded::ParseError::Syntax(m) => m,
+                _ => "not UTF-8".to_string(),
+            };
+            return (StatusCode::BAD_REQUEST, axum::Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {m}")}}))).into_response();
+        }
+    };
+    drop(body);
     let Ok(Ok(slot)) = tokio::time::timeout(MCP_TIMEOUT, SLOTS.acquire()).await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
     let work = tokio::task::spawn_blocking(move || {
         // the slot and the client's count go with the work, not the response: a request that
         // times out still holds them until its work ends (review r12)
-        let (_slot, _mine) = (slot, _mine);
+        let (_slot, _mine, _reserved) = (slot, _mine, reserved);
         let server = Server::new(Box::new(RemoteStore::new(&internal, token)));
         // URLs in tool output (board links, the store description) name the
         // loopback address; show the caller the address it used instead
@@ -89,6 +104,9 @@ pub async fn post_mcp(AxState(st): AxState<AppState>, peer: Option<axum::extract
 /// Most bytes of one `/mcp` request body (review r13: 32 parallel tokenless 2 MiB bodies held
 /// about 0.5 GB while parsed).
 pub const MAX_MCP_BODY: usize = 256 << 10;
+
+/// What an MCP message may build (review r17, R17-02).
+const MCP_LIMITS: crate::bounded::Limits = crate::bounded::Limits::MCP;
 
 /// MCP requests one client may have in flight.
 const MCP_PER_CLIENT: usize = 2;

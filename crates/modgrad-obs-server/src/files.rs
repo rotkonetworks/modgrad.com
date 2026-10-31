@@ -616,7 +616,7 @@ pub fn media_record(path: &str, body: &[u8]) -> Option<Record> {
         if body.len() > MAX_TABLE_PARSE {
             return None;
         }
-        let v: Value = serde_json::from_slice(body).ok()?;
+        let v: Value = crate::bounded::parse_one(body, &crate::bounded::Limits::EMBEDDED).ok()?; // limited while parsing (review r17, R17-01)
         let mut t = json!({ "columns": v.get("columns").cloned().unwrap_or(json!([])), "data": v.get("data").cloned().unwrap_or(json!([])) });
         let mut text = format!("table {key} {t}");
         if text.len() > MAX_TABLE_TEXT {

@@ -52,7 +52,22 @@ impl Limits {
     pub const DEV: Limits = Limits { rows: 65_536, nodes: 262_144, depth: 32, string: 1 << 20, bytes: 16 << 20 };
     /// W&B GraphQL requests: `variables` may list files or run keys.
     pub const GRAPHQL: Limits = Limits { rows: 65_536, nodes: 262_144, depth: 64, string: 4 << 20, bytes: 32 << 20 };
+
+    /// A JSON document carried inside a string of an already-parsed request (a `wandb-history.jsonl`
+    /// line, a table file): the bytes of the string are the cost, so it is checked against
+    /// [`EMBEDDED_MAX`] before this parse starts (review r17, R17-01).
+    pub const EMBEDDED: Limits = Limits { rows: 16_384, nodes: 65_536, depth: 32, string: 2 << 20, bytes: 12 << 20 };
+    /// A small document in a string: a GraphQL `filters`, a history spec, a `runState`
+    /// (review r17, R17-01).
+    pub const SMALL: Limits = Limits { rows: 256, nodes: 2048, depth: 16, string: 16 << 10, bytes: 1 << 20 };
+    /// An MCP JSON-RPC message: a tool call with short arguments (review r17, R17-02).
+    pub const MCP: Limits = Limits { rows: 64, nodes: 4096, depth: 16, string: 64 << 10, bytes: 2 << 20 };
 }
+
+/// Most bytes of a JSON string embedded in a request that is parsed at all ([`Limits::EMBEDDED`]).
+pub const EMBEDDED_MAX: usize = 4 << 20;
+/// Most bytes of a [`Limits::SMALL`] embedded document.
+pub const SMALL_MAX: usize = 64 << 10;
 
 /// The limit a body passed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +298,64 @@ pub fn parse_limited(b: &[u8], lim: &Limits) -> Result<Value, ParseError> {
     Ok(Value::Array(rows))
 }
 
+/// Parse JSON held in a string of an already-parsed request (review r17, R17-01). The length is
+/// checked against `max` before anything is built, then the parse runs under `lim`: a 12 MiB
+/// string of `{"b":0}` was 694 MB of tree when it went through `serde_json::from_str`.
+pub fn parse_embedded(s: &str, max: usize, lim: &Limits) -> Result<Value, ParseError> {
+    if s.len() > max {
+        return Err(ParseError::Limit(Refusal::Size(lim.bytes)));
+    }
+    parse_one(s.as_bytes(), lim)
+}
+
+/// [`parse_embedded`] for JSON that may carry bare `NaN` / `Infinity` / `-Infinity` (W&B's SDK
+/// sends them in history; each becomes `null`). The rewrite is a bounded byte scan of a string
+/// already checked against `max`, and only runs when the strict parse fails on syntax.
+pub fn parse_embedded_lenient(s: &str, max: usize, lim: &Limits) -> Result<Value, ParseError> {
+    match parse_embedded(s, max, lim) {
+        Err(ParseError::Syntax(_)) => parse_one(&nonfinite_to_null(s), lim),
+        r => r,
+    }
+}
+
+/// `s` with bare `NaN`, `Infinity` and `-Infinity` outside strings replaced by `null`.
+fn nonfinite_to_null(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let (mut o, mut in_str, mut esc, mut i) = (Vec::with_capacity(b.len() + 16), false, false, 0);
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            o.push(c);
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_str = true;
+            o.push(c);
+            i += 1;
+            continue;
+        }
+        match [&b"-Infinity"[..], b"Infinity", b"NaN"].into_iter().find(|t| b[i..].starts_with(t)) {
+            Some(t) => {
+                o.extend_from_slice(b"null");
+                i += t.len();
+            }
+            None => {
+                o.push(c);
+                i += 1;
+            }
+        }
+    }
+    o
+}
+
 // ---------------------------------------------------------------- the parse budget
 
 /// Parse memory the process lends out at once, in total (a unit is 1 KiB).
@@ -431,6 +504,22 @@ mod tests {
         let row = format!("{{{}}}", (0..40).map(|i| format!("\"train/metric_{i}\":0.5")).collect::<Vec<_>>().join(","));
         let batch = format!("[{}]", vec![row; 256].join(","));
         assert!(parse_limited(batch.as_bytes(), &Limits::LOG).is_ok());
+    }
+
+    /// Review r17, R17-01: an embedded string is size-checked before it is parsed, then parsed
+    /// under limits; the NaN / Infinity W&B sends still become null.
+    #[test]
+    fn embedded_strings_are_bounded() {
+        let line = format!("{{\"a\":[{}]}}", vec!["{\"b\":0}"; 12 << 17].join(","));
+        assert!(line.len() > 1 << 20);
+        assert!(matches!(parse_embedded_lenient(&line, EMBEDDED_MAX, &Limits::EMBEDDED), Err(ParseError::Limit(_))));
+        let huge = "x".repeat(SMALL_MAX + 1);
+        assert!(matches!(parse_embedded(&huge, SMALL_MAX, &Limits::SMALL), Err(ParseError::Limit(Refusal::Size(_)))));
+        let v = parse_embedded_lenient(r#"{"a":NaN,"b":"NaN","c":-Infinity,"d":[Infinity,1],"e":"say \"NaN\" é"}"#, EMBEDDED_MAX, &Limits::EMBEDDED).unwrap();
+        assert_eq!(v, serde_json::json!({"a": null, "b": "NaN", "c": null, "d": [null, 1], "e": "say \"NaN\" é"}));
+        assert!(parse_embedded("{nope", SMALL_MAX, &Limits::SMALL).is_err());
+        let nodes = format!("{{\"a\":{{\"b\":[{}]}}}}", vec!["1"; 3000].join(","));
+        assert_eq!(parse_embedded(&nodes, SMALL_MAX, &Limits::SMALL), Err(ParseError::Limit(Refusal::Nodes(2048))));
     }
 
     #[tokio::test]

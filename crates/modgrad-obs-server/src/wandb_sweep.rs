@@ -399,7 +399,7 @@ fn agent_id(proj: &str, sweep: &str, n: u64) -> String {
 
 fn agent_of(c: &Caller, id: Option<&str>) -> R<(String, String)> {
     let badid = || gql_err(StatusCode::NOT_FOUND, "modgrad-obs: unknown agent");
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id.ok_or_else(badid)?).map_err(|_| badid())?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id.filter(|i| i.len() <= 4096).ok_or_else(badid)?).map_err(|_| badid())?;
     let v: Vec<Value> = serde_json::from_slice(&raw).map_err(|_| badid())?;
     let (Some("agent"), Some(proj), Some(sweep)) = (v.first().and_then(Value::as_str), v.get(1).and_then(Value::as_str), v.get(2).and_then(Value::as_str)) else { return Err(badid()) };
     let proj = scope(c, Some(proj))?;
@@ -430,7 +430,7 @@ async fn create_agent(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
 async fn heartbeat(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
     let (proj, sweep) = agent_of(c, str_var(v, "id"))?;
     // runs the agent still has queued or running: nothing new until they end
-    let busy = str_var(v, "runState").and_then(|s| serde_json::from_str::<Value>(s).ok()).and_then(|r| r.as_object().map(|m| m.values().any(|x| x.as_bool() == Some(true)))).unwrap_or(false);
+    let busy = str_var(v, "runState").and_then(|s| crate::bounded::parse_embedded(s, crate::bounded::SMALL_MAX, &crate::bounded::Limits::SMALL).ok()).and_then(|r| r.as_object().map(|m| m.values().any(|x| x.as_bool() == Some(true)))).unwrap_or(false);
     let dir = sweeps_dir(st, &proj);
     let cmds = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, axum::response::Response> {
         let lock = sweep_lock(&proj, &sweep);

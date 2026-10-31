@@ -866,9 +866,10 @@ async fn get_board(AxState(st): AxState<AppState>, Path(id): Path<String>, h: He
     if id.contains('/') {
         st.guard(&h, &id)?;
     }
+    // the bytes as written: the board was parsed under the board limits when it was stored, so it is
+    // not parsed again here (review r17, R17-10)
     let b = std::fs::read(dir.join(format!("{id}.json"))).map_err(|_| ApiError::NotFound)?;
-    let v: Value = serde_json::from_slice(&b).map_err(|_| ApiError::NotFound)?;
-    Ok(axum::Json(v).into_response())
+    Ok(([(header::CONTENT_TYPE, "application/json")], b).into_response())
 }
 
 async fn api_text() -> Response {

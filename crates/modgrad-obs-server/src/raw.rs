@@ -341,7 +341,7 @@ fn small_json(path: &Path, cap: u64) -> (Option<Value>, bool) {
     if buf.len() as u64 > cap {
         return (None, true);
     }
-    (serde_json::from_slice(&buf).ok(), false)
+    (crate::bounded::parse_one(&buf, &crate::bounded::Limits::EMBEDDED).ok(), false) // limited while parsing (review r17, R17-01)
 }
 
 fn unix_mtime(p: &Path) -> Option<f64> {

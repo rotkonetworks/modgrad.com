@@ -608,7 +608,7 @@ fn me_summary(st: &AppState, account: &str) -> Value {
 async fn methods(AxState(st): AxState<AppState>, h: HeaderMap) -> Response {
     let me = session(&st, &h);
     let mut r = axum::Json(json!({
-        "email": true,
+        "email": st.portal.mailer.delivers(),
         "zafu": true,
         "passkey": true,
         "ssh": st.portal.ssh_login.as_ref().map(|c| json!({ "command": c })),
@@ -665,6 +665,10 @@ async fn whoami(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
 /// `POST /api/v1/auth/email {email}`: 202 whether or not a mail went out
 /// (never says whether an account exists; rate limits are silent too).
 async fn email(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAddr>>, h: HeaderMap, b: Bytes) -> PResult {
+    // with `--mail log` nothing could be delivered: say so, and do not mint a link (review r17, R17-09)
+    if !st.portal.mailer.delivers() {
+        return Err(perr(StatusCode::NOT_IMPLEMENTED, "email_disabled", "email sign-in is not enabled on this server; sign in with a passkey, zafu or an SSH key"));
+    }
     let v = body(&b)?;
     let address = normalize_email(field(&v, "email")?).ok_or_else(|| perr(StatusCode::BAD_REQUEST, "bad_email", "that does not look like an email address"))?;
     let ip = client_ip(peer.map(|c| c.0), &h);
@@ -997,6 +1001,8 @@ fn visibility(v: &Value, default: Visibility) -> Result<Visibility, PortalError>
 
 async fn create_project(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PResult {
     let (account, _) = need_session(&st, &h)?;
+    // no new projects on a nearly full disk (review r17, R17-03)
+    st.auth.quota.disk.check().map_err(|e| perr(StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage", e.to_string()))?;
     let v = body(&b)?;
     let name = field(&v, "name")?;
     let vis = visibility(&v, Visibility::Private)?;

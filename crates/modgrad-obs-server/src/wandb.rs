@@ -209,42 +209,17 @@ async fn body_of(h: &HeaderMap, b: &Bytes, limit: usize) -> R<(Vec<u8>, Option<t
     Ok((o, permit))
 }
 
-/// JSON that may carry bare `NaN` / `Infinity` / `-Infinity` (made `null`).
+/// JSON that may carry bare `NaN` / `Infinity` / `-Infinity` (made `null`), parsed under
+/// [`crate::bounded::Limits::EMBEDDED`] after a size check: a line over the limits is `None`, like
+/// a line that is not JSON (review r17, R17-01).
 pub(crate) fn lenient(s: &str) -> Option<Value> {
-    if let Ok(v) = serde_json::from_str(s) {
-        return Some(v);
-    }
-    let (mut o, mut in_str, mut esc) = (String::with_capacity(s.len()), false, false);
-    let mut rest = s;
-    while let Some(c) = rest.chars().next() {
-        if in_str {
-            o.push(c);
-            esc = !esc && c == '\\';
-            in_str = esc || c != '"';
-            rest = &rest[c.len_utf8()..];
-            continue;
-        }
-        if c == '"' {
-            in_str = true;
-        }
-        let tok = ["-Infinity", "Infinity", "NaN"].into_iter().find(|t| rest.starts_with(t));
-        match tok {
-            Some(t) => {
-                o.push_str("null");
-                rest = &rest[t.len()..];
-            }
-            None => {
-                o.push(c);
-                rest = &rest[c.len_utf8()..];
-            }
-        }
-    }
-    serde_json::from_str(&o).ok()
+    crate::bounded::parse_embedded_lenient(s, crate::bounded::EMBEDDED_MAX, &crate::bounded::Limits::EMBEDDED).ok()
 }
 
 /// A storage limit ([`crate::quota`]) as a GraphQL error the SDK shows.
 pub(crate) fn quota_err(e: crate::auth::AuthError) -> Response {
-    gql_err(StatusCode::PAYLOAD_TOO_LARGE, format!("modgrad-obs: {e}"))
+    let code = if matches!(e, crate::auth::AuthError::DiskFull(_)) { StatusCode::INSUFFICIENT_STORAGE } else { StatusCode::PAYLOAD_TOO_LARGE };
+    gql_err(code, format!("modgrad-obs: {e}"))
 }
 
 pub(crate) fn str_var<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -613,7 +588,7 @@ impl Art {
 
 fn art_of(st: &AppState, c: &Caller, id: Option<&str>) -> R<Art> {
     let bad = || gql_err(StatusCode::BAD_REQUEST, "modgrad-obs: unknown artifact id");
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id.ok_or_else(bad)?).map_err(|_| bad())?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id.filter(|i| i.len() <= 4096).ok_or_else(bad)?).map_err(|_| bad())?;
     let v: Vec<String> = serde_json::from_slice(&raw).map_err(|_| bad())?;
     let [run, coll, ty, digest, step]: [String; 5] = v.try_into().map_err(|_| bad())?;
     st.auth.check(&run, &c.cred).map_err(|_| gql_err(StatusCode::FORBIDDEN, "modgrad-obs: this token may not write that artifact's run"))?;

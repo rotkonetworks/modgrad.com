@@ -24,7 +24,7 @@ fn app(tag: &str) -> Router {
     let _ = std::fs::remove_dir_all(&root);
     let (ingest, read) = open(&root, IngestConfig::default()).unwrap();
     let auth = Auth::open(&root, AuthConfig::default()).unwrap();
-    router(AppState::new(ingest, read, Some(root.clone()), auth).with_boards(root.join("boards")))
+    router(AppState::new(ingest, read, Some(root.clone()), auth).with_boards(root.join("boards")).with_mailer(Arc::new(modgrad_obs_server::mail::MemoryMailer::default())))
 }
 
 /// A body made of `n` pieces, counting how many were pulled: 0 means the handler never read it.

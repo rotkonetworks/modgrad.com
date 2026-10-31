@@ -84,6 +84,9 @@ pub enum AuthError {
     /// A write past a storage limit ([`crate::quota`]; HTTP 413).
     #[error("{0}")]
     Quota(String),
+    /// The server's disk is below its free-space floor ([`crate::quota::DiskFloor`]; HTTP 507).
+    #[error("{0}")]
+    DiskFull(String),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -586,6 +589,13 @@ impl Auth {
         Ok(a)
     }
 
+    /// Refuse new data while the volume holding `root` has under `floor` bytes free (0 = never;
+    /// review r17, R17-03).
+    pub fn with_min_free(self, root: &Path, floor: u64) -> Auth {
+        self.quota.disk.set(root, floor);
+        self
+    }
+
     /// Enforce storage limits on runs under `<root>/runs` ([`crate::quota`]).
     pub fn with_quota(mut self, root: &Path, cfg: crate::quota::QuotaConfig) -> Auth {
         self.quota = Arc::new(crate::quota::Quota::new(root, cfg));
@@ -670,6 +680,7 @@ impl Auth {
     /// [`Auth::new_anon_project`] with a readable label:
     /// `anon-<label>-<16 hex>`; `label` is normalised by [`anon_label`].
     pub fn new_anon_project_named(&self, label: Option<&str>) -> Result<AnonProject, AuthError> {
+        self.quota.disk.check()?;
         let label = label.map(anon_label).transpose().map_err(AuthError::Forbidden)?;
         let project = self.anon_name(label.as_deref())?;
         let token = format!("obsp_{}", random_hex(24).map_err(store_err)?);
@@ -834,7 +845,9 @@ impl Auth {
             Cred::Project(p) if id.strip_prefix(p.as_str()).is_some_and(|rest| rest.starts_with('/')) => Ok(()),
             Cred::Project(p) => Err(AuthError::Forbidden(format!("this project token is for project {p:?}; run ids must start with \"{p}/\" (or have no '/')"))),
             Cred::None if self.cfg.dev && !protected => Ok(()),
-            Cred::None if protected => Err(AuthError::Conflict(id.to_string())),
+            // outside --dev a tokenless caller is told 401 whether the run exists or not: 409 for an
+            // existing run was an oracle for guessing private run names (review r17, R17-07)
+            Cred::None if protected && self.cfg.dev => Err(AuthError::Conflict(id.to_string())),
             Cred::None => Err(AuthError::Unauthorized),
         }
     }
@@ -968,6 +981,10 @@ impl Service<AuthedRequest> for Authed {
                     return Err(Box::new(AuthError::Quota(format!("this run's {file} would pass {} KiB; log large or many values as metrics instead", crate::quota::MAX_MERGED_FILE >> 10))) as BoxError);
                 }
             }
+            // the disk floor: every write but Finish (review r17, R17-03)
+            if !matches!(req, IngestRequest::Finish { .. }) {
+                auth.quota.disk.check()?;
+            }
             // storage limits: every write but Finish (a full client can still end its run)
             let p = crate::account::project_of(&id).to_string();
             // a new run: one creation per project at a time, from the run-cap check until the run
@@ -1040,7 +1057,9 @@ mod tests {
         assert_eq!(a.check("p/r", &rc), Ok(()));
         assert!(matches!(a.check("p/s", &rc), Err(AuthError::Forbidden(_))));
         assert_eq!(a.cred(Some("nope")), Err(AuthError::Unauthorized));
-        assert_eq!(a.check("p/r", &Cred::None), Err(AuthError::Conflict("p/r".into())));
+        // review r17, R17-07: no token is 401 whether or not the run exists
+        assert_eq!(a.check("p/r", &Cred::None), Err(AuthError::Unauthorized));
+        assert_eq!(a.check("p/never-made", &Cred::None), Err(AuthError::Unauthorized));
     }
 
     #[test]

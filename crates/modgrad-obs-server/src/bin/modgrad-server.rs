@@ -80,6 +80,8 @@ const USAGE: &str = "usage:
   --quota-account-mb across all their projects; an unclaimed anonymous project against
   --quota-anon-mb; operator projects (token add) are not metered. Accounts without an email
   credential get the anonymous allowance (keys cost nothing to make) unless --quota-any-account.
+--min-free-gb: keep this much of the data volume free (default 4; 0 = off). Below it new projects,
+  runs, appends and uploads are refused with 507 and Retry-After; reads, sign-in and deletes work.
 --anon-retention-days: delete unclaimed anonymous projects with no write for that many days
   (hourly; default: never). --retention-dry-run logs what would be deleted, deletes nothing.
 --trust-proxy: peers (besides loopback) whose X-Real-IP / X-Forwarded-For give the client
@@ -92,7 +94,7 @@ const USAGE: &str = "usage:
   jmap (built with --features jmap): env MODGRAD_JMAP_URL, MODGRAD_JMAP_USER, MODGRAD_JMAP_PASS.";
 /// flags that take a value, and flags that do not
 const VALUED: &[&str] = &[
-    "--root", "--listen", "--static", "--anon-expiry-days", "--quota-account-mb", "--quota-anon-mb", "--quota-runs-per-project", "--anon-retention-days", "--trust-proxy", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
+    "--root", "--listen", "--static", "--anon-expiry-days", "--quota-account-mb", "--quota-anon-mb", "--quota-runs-per-project", "--anon-retention-days", "--min-free-gb", "--trust-proxy", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
     "--ssh", "--ssh-idle", "--ssh-max-conns", "--ssh-max-per-key", "--ssh-host", "--public-url", "--mail", "--mail-from",
 ];
 const SWITCHES: &[&str] = &["--no-static", "--dev", "--no-anon", "--mcp", "--h3-self-signed", "--json", "--retention-dry-run", "--quota-any-account"];
@@ -210,6 +212,9 @@ async fn main() {
         tier_needs_email: !has("--quota-any-account"),
     };
     let auth = auth.with_quota(&root, quota);
+    // free-space floor of the data volume (review r17, R17-03); 0 turns it off
+    let min_free = flag("--min-free-gb").map(|g| g.parse::<f64>().ok().filter(|g| *g >= 0.0 && g.is_finite()).unwrap_or_else(|| { eprintln!("modgrad-server: --min-free-gb takes a number of GiB (0 = off)"); std::process::exit(2) })).map_or(modgrad_obs_server::quota::DEFAULT_MIN_FREE, |g| (g * (1u64 << 30) as f64) as u64);
+    let auth = auth.with_min_free(&root, min_free);
     let lis = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| {
         eprintln!("modgrad-server: bind {listen}: {e}");
         std::process::exit(1)

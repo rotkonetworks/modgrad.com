@@ -325,7 +325,7 @@ async fn file_store_with_tokens_and_rejections() {
     let (_, h, _) = raw(&a.r, "GET", "/api/v1/runs/p/r/files/page.html", None, &[], vec![]).await;
     assert_eq!(h["content-type"], "application/octet-stream");
     // no credential, a wrong one, another project's
-    assert_eq!(put("/api/v1/runs/p/r/files/x", None, b"x".to_vec()).await, StatusCode::CONFLICT, "no token on an owned run, as v1 log");
+    assert_eq!(put("/api/v1/runs/p/r/files/x", None, b"x".to_vec()).await, StatusCode::UNAUTHORIZED, "no token on an owned run, as v1 log (401 whether or not the run exists; review r17, R17-07)");
     assert_eq!(put("/api/v1/runs/p/r/files/x", Some("obsp_bogus"), b"x".to_vec()).await, StatusCode::UNAUTHORIZED);
     assert_eq!(put("/api/v1/runs/p/r/files/x", Some(&a.q), b"x".to_vec()).await, StatusCode::FORBIDDEN);
     // traversal and odd paths

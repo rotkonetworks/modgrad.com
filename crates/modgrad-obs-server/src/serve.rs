@@ -9,7 +9,9 @@
 //! body's in-flight charge ([`crate::read::seal`]) goes back. [`deadline_layer`] sets the deadline
 //! for each response (and wraps its body in [`Deadlined`], the same rule for transports whose
 //! body is polled, i.e. HTTP/3 and `axum::serve` in tests). Event streams (`text/event-stream`)
-//! and bodies of unknown size are long-lived by design and get none; they hold no read permit.
+//! and bodies of unknown size with no `Content-Length` are long-lived by design and get none; they hold no
+//! read permit. A streamed body that declares its length (a raw page, a downloaded file) is bounded like a
+//! buffered one: the deadline is armed from the header (R15-04).
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -175,7 +177,8 @@ pub async fn deadline_layer(axum::extract::State(policy): axum::extract::State<S
     let clock = req.extensions().get::<Arc<SendClock>>().cloned();
     let resp = next.run(req).await;
     let sse = resp.headers().get(axum::http::header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
-    let len = http_body::Body::size_hint(resp.body()).exact();
+    // a body of unknown size that declares its length (a streamed file or page) is bounded too (review r15)
+    let len = http_body::Body::size_hint(resp.body()).exact().or_else(|| crate::upload::content_length(resp.headers()).ok().flatten());
     match (sse, len) {
         (false, Some(n)) => {
             let within = policy.allow(n);

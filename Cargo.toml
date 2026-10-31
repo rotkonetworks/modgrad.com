@@ -6,6 +6,7 @@ resolver = "2"
 members = [
     "crates/modgrad-obs",
     "crates/modgrad-obs-analysis",
+    "crates/modgrad-obs-format",
     "crates/modgrad-obs-ingest",
     "crates/modgrad-obs-server",
     "crates/modgrad-obs-wandb",

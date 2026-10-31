@@ -35,7 +35,7 @@ pub enum ReadRequest {
     History { run: String, keys: Vec<String>, range: Range<u64>, stride: usize },
     /// Records of `key` at `steps` (None = all), each cut to the flat
     /// element range `index_range` (None = whole record).
-    Arrays { run: String, key: String, steps: Option<std::collections::HashSet<u64>>, index_range: Option<Range<usize>> },
+    Arrays { run: String, key: String, steps: Option<std::collections::BTreeSet<u64>>, index_range: Option<Range<usize>> },
     /// Last 200 events.
     Events(String),
     /// Text samples with `range.start <= step < range.end` (and `key`), the

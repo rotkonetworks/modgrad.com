@@ -1407,6 +1407,7 @@ dependencies = [
  "h3-quinn",
  "http",
  "modgrad-obs-analysis",
+ "modgrad-obs-format",
  "modgrad-obs-server",
  "quinn",
  "rustls",
@@ -1422,6 +1423,15 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "modgrad-obs-format"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

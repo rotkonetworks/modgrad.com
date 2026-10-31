@@ -479,7 +479,7 @@ pub(crate) async fn metric(AxState(st): AxState<AppState>, Path((run, key)): Pat
 /// `?steps=1,2&lo=&hi=&max_steps=`; frames when asked.
 pub(crate) async fn arrays(AxState(st): AxState<AppState>, Path((run, key)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
     st.guard(&h, &run)?;
-    let steps: Option<std::collections::HashSet<u64>> = q.get("steps").map(|s| s.split(',').filter_map(|x| x.parse().ok()).take(MAX_ARRAY_STEPS).collect());
+    let steps: Option<std::collections::BTreeSet<u64>> = q.get("steps").map(|s| s.split(',').filter_map(|x| x.parse().ok()).take(MAX_ARRAY_STEPS).collect());
     let index_range = match (q.get("lo").and_then(|v| v.parse().ok()), q.get("hi").and_then(|v| v.parse().ok())) {
         (None, None) => None,
         (lo, hi) => Some(lo.unwrap_or(0)..hi.unwrap_or(usize::MAX)),

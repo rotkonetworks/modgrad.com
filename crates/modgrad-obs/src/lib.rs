@@ -27,27 +27,17 @@
 //! them in [`RunData::skipped`].
 //!
 //! No network, no background threads. Dependencies: serde, serde_json,
-//! base64, and the sibling no_std crate modgrad-obs-analysis (kernels).
+//! base64, and the sibling no_std crates modgrad-obs-analysis (kernels) and
+//! modgrad-obs-format (line types and the one streaming JSONL parser).
 //!
 
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-/// Maximum number of f32 elements accepted by one [`Run::log_array`] call
-/// (256 Ki elements = 1 MiB raw, ~1.4 MiB as base64). Larger arrays must be
-/// reduced first, e.g. with [`downsample`].
-pub const MAX_ARRAY_ELEMS: usize = 256 * 1024;
-
-/// Reserved metric keys that [`Run::log`] refuses.
-pub const RESERVED_KEYS: [&str; 2] = ["step", "t"];
 
 #[derive(Debug)]
 pub enum ObsError {
@@ -308,13 +298,6 @@ pub fn metric_line(step: u64, t: f64, kv: &[(&str, f64)]) -> Result<String, ObsE
     Ok(Value::Object(m).to_string())
 }
 
-/// Elements of a shape, or None when the product overflows `usize`: a
-/// wrapping product let a huge declared shape pass as a small one and
-/// abort the server later (review r9).
-pub fn shape_len(shape: &[usize]) -> Option<usize> {
-    shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))
-}
-
 /// One array line (`kind`: tensor, trajectory, points, volume, histogram).
 /// Validates shape, the size cap, labels and histogram edges.
 #[allow(clippy::too_many_arguments)]
@@ -356,25 +339,6 @@ pub fn event_line(step: u64, t: f64, text: &str) -> String {
 /// without samples never get the file, and readers of the other three
 /// files are unchanged.
 pub const SAMPLES_FILE: &str = "samples.jsonl";
-
-/// One text sample: what an SFT or RL run generated for a prompt at a step.
-/// `key` names the stream (`train`, `eval/gsm8k`, ...; empty is written as
-/// `"default"`); compare-across-steps matches samples by `(key, prompt)`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Sample {
-    #[serde(default)]
-    pub key: String,
-    #[serde(default)]
-    pub prompt: String,
-    pub completion: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reward: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub score: Option<f64>,
-    /// Anything else (sampling settings, ids, judge output), shown verbatim.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meta: Option<Value>,
-}
 
 /// One `samples.jsonl` line. Non-finite reward/score are left out; a
 /// `meta` that is not an object is wrapped as `{"value": meta}`.
@@ -873,52 +837,10 @@ fn round6(x: f64) -> f64 {
     (x * 1e6).round() / 1e6
 }
 
-pub fn encode_f32(data: &[f32]) -> String {
-    let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
-    B64.encode(bytes)
-}
-
-pub fn decode_f32(b64: &str) -> Option<Vec<f32>> {
-    let bytes = B64.decode(b64).ok()?;
-    if bytes.len() % 4 != 0 {
-        return None;
-    }
-    Some(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
-}
-
 /// Analysis kernels shared with the wasm dashboard (re-exported).
 pub use modgrad_obs_analysis::{downsample, pca3, select_columns, top_variance_columns};
 
 // ---------------------------------------------------------------- reader
-
-#[derive(Debug, Clone)]
-pub struct MetricRow {
-    pub step: u64,
-    pub t: f64,
-    pub values: BTreeMap<String, f64>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ArrayRecord {
-    pub step: u64,
-    pub t: f64,
-    pub key: String,
-    pub shape: Vec<usize>,
-    pub data: Vec<f32>,
-    /// `"tensor"` or `"histogram"`.
-    pub kind: String,
-    /// Histogram bin edges (`len == data.len() + 1`).
-    pub edges: Option<Vec<f64>>,
-    /// Per-point labels for `kind == "points"`.
-    pub labels: Option<Vec<f32>>,
-}
-
-#[derive(Debug, Clone)]
-pub struct EventRecord {
-    pub step: u64,
-    pub t: f64,
-    pub text: String,
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct RunData {
@@ -1265,6 +1187,8 @@ mod tests {
 
 pub mod export;
 pub mod stream;
+/// The line types, caps and f32 codec live in the no_std format crate (one parser, native and wasm).
+pub use modgrad_obs_format::{ArrayRecord, EventRecord, MAX_ARRAY_ELEMS, MetricRow, RESERVED_KEYS, Sample, decode_f32, encode_f32, shape_len};
 pub use stream::{ArraySel, EventSel, MetricSel, Parts, read_run_parts};
 pub mod legacy;
 pub mod sink;

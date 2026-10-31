@@ -1,0 +1,18 @@
+[package]
+name = "modgrad-obs-format"
+version = "0.1.0"
+edition = "2024"
+description = "no_std line formats and the one streaming, selective JSONL parser of modgrad-obs (native reader, server, wasm dashboard)"
+license = "MIT"
+
+# Built to wasm like modgrad-obs-analysis:
+#   cargo build -p modgrad-obs-format --target wasm32-unknown-unknown --no-default-features
+[features]
+default = ["std"]
+# Forward `std` to the parsing dependencies; the crate itself is always no_std.
+std = ["serde/std", "serde_json/std", "base64/std"]
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }

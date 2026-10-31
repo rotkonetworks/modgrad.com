@@ -312,6 +312,11 @@ async fn upsert(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
         let dec = base64::engine::general_purpose::STANDARD.decode(i).ok().and_then(|b| String::from_utf8(b).ok()).and_then(|s| s.strip_prefix("Sweep:").map(String::from));
         dec.unwrap_or_else(|| i.to_string())
     });
+    // a sweep's file (config, description, the runs handed out) counts against the project
+    let sent = json!({ "config": v.get("config"), "description": v.get("description"), "displayName": v.get("displayName") });
+    let n = crate::quota::check_merge("sweep config", &sent).map_err(crate::wandb::quota_err)?;
+    st.auth.quota.check(&st.auth, &proj, n as u64, false, 0).map_err(crate::wandb::quota_err)?;
+    st.auth.quota.note(&proj, n as u64);
     let config = str_var(v, "config").map(|y| parse_config(y).map(|j| (y.to_string(), j))).transpose().map_err(bad)?;
     let warnings = match &config {
         Some((_, j)) => search_of(j).map_err(bad)?.warnings,

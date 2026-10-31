@@ -426,7 +426,7 @@ pub const EX_PROJECT: &str = r#"curl -X POST "$OBS/api/v1/projects" -d '{"name":
 
 /// `POST /api/v1/projects`, body optional: `{"name": "coldstart"}` makes
 /// `anon-coldstart-<16 hex>` (the random part keeps it unlisted).
-async fn new_project(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> ApiResult {
+async fn new_project(AxState(st): AxState<AppState>, peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>, h: HeaderMap, body: Bytes) -> ApiResult {
     let teach = |e: String| ApiError::Teach { status: StatusCode::BAD_REQUEST, error: e, example: EX_PROJECT };
     let label = match parse_body(&body)? {
         Value::Null => None,
@@ -436,6 +436,13 @@ async fn new_project(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) 
         },
         other => return Err(teach(format!("the body is optional; if sent it is {{\"name\": \"...\"}}, got {other}"))),
     };
+    if st.auth.anon_projects() && !st.portal.allow_anon(&crate::portal::client_ip(peer.map(|c| c.0), &h), modgrad_obs::now_unix()) {
+        return Err(ApiError::Teach {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            error: format!("too many new anonymous projects from this address (at most {} an hour); reuse your project token, or sign in for projects of your own", crate::portal::ANON_PER_IP_HOUR),
+            example: EX_PROJECT,
+        });
+    }
     let p = st.auth.new_anon_project_named(label.as_deref()).map_err(ApiError::Auth)?;
     let base = st.base_url(&h);
     let v = json!({

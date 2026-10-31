@@ -877,13 +877,18 @@ impl Service<AuthedRequest> for Authed {
             };
             let exists = read.snapshot().runs.contains_key(&id);
             let anonymous = cred == Cred::None;
-            // storage limits: anything that adds a run or data; never Finish,
-            // Summary, Config or Meta (a full client can still end its run)
-            let grows = matches!(req, IngestRequest::CreateRun { .. } | IngestRequest::Log { .. } | IngestRequest::LogArray { .. } | IngestRequest::Event { .. } | IngestRequest::Rows { .. });
-            if grows && !auth.quota.cfg.is_off() {
-                let p = crate::account::project_of(&id);
+            // merges rewrite a whole file per call: capped always
+            let merged = match &req {
+                IngestRequest::Finish { summary, .. } | IngestRequest::Summary { summary, .. } => Some(crate::quota::check_merge("summary", summary)?),
+                IngestRequest::Config { config, .. } => Some(crate::quota::check_merge("config update", config)?),
+                IngestRequest::Meta { extra, .. } => Some(crate::quota::check_merge("metadata update", extra)?),
+                _ => None,
+            };
+            // storage limits: every write but Finish (a full client can still end its run)
+            let p = crate::account::project_of(&id).to_string();
+            if !matches!(req, IngestRequest::Finish { .. }) && !auth.quota.cfg.is_off() {
                 let runs = if exists { 0 } else { read.snapshot().runs.keys().filter(|r| crate::account::project_of(r) == p).count() };
-                auth.quota.check(&auth, p, 0, !exists, runs)?;
+                auth.quota.check(&auth, &p, merged.unwrap_or(0) as u64, !exists, runs)?;
             }
             let mut token = None;
             match req {
@@ -907,7 +912,8 @@ impl Service<AuthedRequest> for Authed {
                     let before = committed(&read, &id);
                     let resp = inner.oneshot(other).await?;
                     // count what this write committed against the quota until the next walk
-                    auth.quota.note(crate::account::project_of(&id), committed(&read, &id).saturating_sub(before));
+                    // (merges rewrite config/summary files: count their size)
+                    auth.quota.note(&p, committed(&read, &id).saturating_sub(before) + merged.unwrap_or(0) as u64);
                     Ok(AuthedResponse { run: id, created: !exists, token, resp })
                 }
             }

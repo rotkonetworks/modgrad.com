@@ -43,13 +43,49 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL
 pub struct Portal {
     pub mailer: Arc<dyn Mailer>,
     limits: Arc<Mutex<Limits>>,
+    /// Anonymous project creation: per client address, and in total.
+    anon: Arc<Mutex<(HashMap<String, VecDeque<f64>>, VecDeque<f64>)>>,
     /// E.g. `ssh -p 2222 modgrad.com login`; None = no SSH door.
     pub ssh_login: Option<String>,
 }
 
+/// New anonymous projects per client address per hour, and per hour in
+/// total: each one carries its own storage allowance, so creating them is
+/// rate limited (sign in for more).
+pub const ANON_PER_IP_HOUR: usize = 10;
+pub const ANON_TOTAL_HOUR: usize = 600;
+
+impl Portal {
+    /// Count one anonymous project for `ip`, if under both limits.
+    pub fn allow_anon(&self, ip: &str, now: f64) -> bool {
+        let mut g = self.anon.lock().unwrap();
+        let (by_ip, total) = &mut *g;
+        let trim = |q: &mut VecDeque<f64>| {
+            while q.front().is_some_and(|t| now - t >= 3600.0) {
+                q.pop_front();
+            }
+        };
+        trim(total);
+        if by_ip.len() > 100_000 {
+            by_ip.retain(|_, q| {
+                trim(q);
+                !q.is_empty()
+            });
+        }
+        let q = by_ip.entry(ip.to_string()).or_default();
+        trim(q);
+        if q.len() >= ANON_PER_IP_HOUR || total.len() >= ANON_TOTAL_HOUR {
+            return false;
+        }
+        q.push_back(now);
+        total.push_back(now);
+        true
+    }
+}
+
 impl Default for Portal {
     fn default() -> Self {
-        Portal { mailer: Arc::new(LogMailer), limits: Arc::default(), ssh_login: None }
+        Portal { mailer: Arc::new(LogMailer), limits: Arc::default(), anon: Arc::default(), ssh_login: None }
     }
 }
 
@@ -250,7 +286,7 @@ fn local_proxy(ip: std::net::IpAddr) -> bool {
 
 /// The client address for rate limits: the peer, unless it is a local
 /// reverse proxy (see [`local_proxy`]), in which case the address it forwarded.
-fn client_ip(peer: Option<SocketAddr>, h: &HeaderMap) -> String {
+pub(crate) fn client_ip(peer: Option<SocketAddr>, h: &HeaderMap) -> String {
     let forwarded = || {
         h.get("x-real-ip").and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string()).or_else(|| h.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit(',').next()).map(|s| s.trim().to_string()))
     };

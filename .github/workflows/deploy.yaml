@@ -148,7 +148,9 @@ jobs:
               --public-url ${{ env.APP_PUBLIC_URL }} \
               --mail jmap \
               --ssh 0.0.0.0:2222 \
-              --mcp
+              --mcp \
+              --quota-account-mb 5120 --quota-anon-mb 200 --quota-runs-per-project 100
+            # (free-tier sizes: placeholders until decided; docs/design/obs-storage.md §2.3)
             # nginx resolves modgrad-app when it starts: refuse to go on (and leave
             # the running nginx alone) if the app did not come up
             sleep 3

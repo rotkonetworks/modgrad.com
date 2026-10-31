@@ -52,3 +52,6 @@ VOLUME /data
 EXPOSE 8790 8790/udp 2222
 ENV RUST_LOG=info
 ENTRYPOINT ["/usr/bin/tini", "--", "modgrad-server", "--root", "/data", "--static", "/srv/obs", "--listen", "0.0.0.0:8790"]
+# storage limits for a public server (off when omitted): free tier per account, unclaimed anonymous
+# projects, runs per project; the sizes are placeholders until decided (docs/design/obs-storage.md)
+CMD ["--quota-account-mb", "5120", "--quota-anon-mb", "200", "--quota-runs-per-project", "100"]

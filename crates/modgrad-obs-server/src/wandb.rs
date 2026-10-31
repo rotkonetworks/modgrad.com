@@ -192,6 +192,11 @@ pub(crate) fn lenient(s: &str) -> Option<Value> {
     serde_json::from_str(&o).ok()
 }
 
+/// A storage limit ([`crate::quota`]) as a GraphQL error the SDK shows.
+pub(crate) fn quota_err(e: crate::auth::AuthError) -> Response {
+    gql_err(StatusCode::PAYLOAD_TOO_LARGE, format!("modgrad-obs: {e}"))
+}
+
 pub(crate) fn str_var<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
@@ -564,6 +569,12 @@ async fn create_artifact(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
     if !exists(st, &id) {
         return Err(gql_err(StatusCode::NOT_FOUND, format!("modgrad-obs: no run {id:?}")));
     }
+    // the version record holds the description and metadata: capped, and counted
+    let rec = json!({ "description": i.get("description"), "metadata": i.get("metadata"), "aliases": i.get("aliases") });
+    let n = crate::quota::check_merge("artifact description and metadata", &rec).map_err(quota_err)?;
+    let project = crate::account::project_of(&id).to_string();
+    st.auth.quota.check(&st.auth, &project, n as u64, false, 0).map_err(quota_err)?;
+    st.auth.quota.note(&project, n as u64);
     let coll = str_var(&i, "artifactCollectionName").unwrap_or("artifact");
     let (ty, digest) = (str_var(&i, "artifactTypeName").unwrap_or("unspecified"), str_var(&i, "digest").unwrap_or("nodigest"));
     let aid = artifact_id(&id, coll, ty, digest, i.get("historyStep").and_then(Value::as_u64));

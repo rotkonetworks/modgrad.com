@@ -28,6 +28,20 @@ use std::time::{Duration, Instant};
 /// How long a project's walked size is trusted.
 pub const TTL: Duration = Duration::from_secs(30);
 
+/// Largest config / summary / metadata merge, artifact metadata or sweep
+/// config (serialized bytes). These rewrite a whole file per call, so they
+/// are capped whether or not quotas are on.
+pub const MAX_MERGE: usize = 64 << 10;
+
+/// Refuse a merge-style payload over [`MAX_MERGE`].
+pub fn check_merge(what: &str, v: &serde_json::Value) -> Result<usize, AuthError> {
+    let n = serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX);
+    if n > MAX_MERGE {
+        return Err(AuthError::Quota(format!("a {what} is at most {} KiB per call ({} KiB sent); log large values as metrics, arrays or files", MAX_MERGE >> 10, n >> 10)));
+    }
+    Ok(n)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct QuotaConfig {
     /// Bytes an account may store across its projects.
@@ -77,7 +91,8 @@ impl Quota {
         }
     }
 
-    /// Bytes stored under `<root>/runs/<project>` (cached for [`TTL`]).
+    /// Bytes stored for `project`: `<root>/runs/<project>` plus its W&B
+    /// sweeps (`<root>/.wandb-sweeps/<project>`), cached for [`TTL`].
     pub fn project_bytes(&self, project: &str) -> u64 {
         let Some(root) = &self.root else { return 0 };
         if let Some((b, at)) = self.cache.lock().unwrap().get(project) {
@@ -85,7 +100,7 @@ impl Quota {
                 return *b;
             }
         }
-        let b = dir_size(&root.join("runs").join(project));
+        let b = dir_size(&root.join("runs").join(project)) + dir_size(&root.join(".wandb-sweeps").join(project));
         self.cache.lock().unwrap().insert(project.to_string(), (b, Instant::now()));
         b
     }
@@ -177,6 +192,29 @@ mod tests {
         // operator projects are not metered; off = everything allowed
         assert!(q.check(&auth, "team", u64::MAX / 2, true, 10_000).is_ok());
         assert!(Quota::default().check(&auth, &anon, u64::MAX / 2, true, 10_000).is_ok());
+        // sweeps are stored beside the runs and count too
+        std::fs::create_dir_all(root.join(".wandb-sweeps").join(&anon)).unwrap();
+        std::fs::write(root.join(".wandb-sweeps").join(&anon).join("s.json"), vec![b'x'; 2000]).unwrap();
+        let q = Quota::new(&root, QuotaConfig { anon_bytes: Some(2500), ..Default::default() });
+        assert!(q.check(&auth, &anon, 0, false, 1).is_err(), "1000 run bytes + 2000 sweep bytes > 2500");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merges_are_capped() {
+        assert!(check_merge("config update", &serde_json::json!({ "lr": 0.1 })).is_ok());
+        let big = serde_json::json!({ "blob": "x".repeat(MAX_MERGE) });
+        assert!(matches!(check_merge("config update", &big), Err(AuthError::Quota(m)) if m.contains("at most 64 KiB")));
+    }
+
+    #[test]
+    fn anonymous_projects_are_rate_limited() {
+        let p = crate::portal::Portal::default();
+        for _ in 0..crate::portal::ANON_PER_IP_HOUR {
+            assert!(p.allow_anon("1.2.3.4", 1000.0));
+        }
+        assert!(!p.allow_anon("1.2.3.4", 1000.0), "per address");
+        assert!(p.allow_anon("5.6.7.8", 1000.0), "another address is not affected");
+        assert!(p.allow_anon("1.2.3.4", 1000.0 + 3600.0), "the window slides");
     }
 }

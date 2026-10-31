@@ -489,3 +489,12 @@ pre.rtext { white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.45 var(
 details.rprereg summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .rlinks { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; margin-top: 4px; }
 .rlinks button.mini { margin-left: 3px; }
+/* panel display options (inspector "display") and view mode (the board as a dashboard) */
+.bpanel.tall { max-width: 720px; }
+.binsp .ithr .row { align-items: center; }
+.binsp .thr-line { display: inline-block; width: 16px; border-top: 1px dashed var(--c3); }
+.bview.viewonly .bpanel .bbar button:not(.bt), .bview.viewonly .bpanel .bchips, .bview.viewonly .bnew,
+.bview.viewonly .bpanel table.legend td.ctl, .bview.viewonly .bpanel .bq { display: none; }
+.bview.viewonly .bpanel .bbar .bt { cursor: default; }
+.bview.viewonly .bpanel.selp { border-color: transparent; }
+.btool.vbar { justify-content: flex-end; }

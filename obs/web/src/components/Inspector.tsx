@@ -3,8 +3,17 @@ import * as Bd from '@/logic/board';
 import { fieldsOf, varyingFields } from '@/logic/data';
 import { runsVersion } from '@/stores/runs';
 import {
-  board, selPanel, findPanel, titleOf, parseQ, setStage, setQuery, renamePanel, showAll, openFocus, deletePanel, panelRuns, setInspector,
+  board, selPanel, findPanel, titleOf, parseQ, setStage, setQuery, renamePanel, showAll, openFocus, deletePanel, panelRuns, setInspector, setPanelView,
 } from '@/stores/board';
+import type { PanelSize } from '@/logic/types';
+
+/** a number field that commits on change; empty = automatic (null) */
+function NumField(props: { label: string; title: string; value: number | null | undefined; onSet: (v: number | null) => void }) {
+  return (
+    <label title={props.title}>{props.label} <input size="7" value={props.value ?? ''} placeholder="auto" aria-label={props.label + ': ' + props.title}
+      onChange={(e) => { const t = e.currentTarget.value.trim(); const v = t === '' ? null : Number(t); if (v === null || Number.isFinite(v)) props.onSet(v); else e.currentTarget.value = String(props.value ?? ''); }} /></label>
+  );
+}
 import ForecastControls from '@/components/ForecastControls';
 import ErrLine from '@/components/ErrLine';
 
@@ -73,6 +82,31 @@ export default function Inspector() {
                 <Sel label="baseline" title="plot relative to one run" value={baseline().run} options={[['', 'none'], ...runs().map((x) => [x.id, x.id] as Opt)]} onChange={(v) => set('baseline', v ? `baseline ${Bd.quote(v)}${baseline().ratio ? ' ratio' : ''}` : null)} />
                 <Show when={baseline().run}>
                   <Sel label="as" title="difference or ratio" value={baseline().ratio ? 'ratio' : 'diff'} options={[['diff', 'difference'], ['ratio', 'ratio']]} onChange={(v) => set('baseline', `baseline ${Bd.quote(baseline().run)}${v === 'ratio' ? ' ratio' : ''}`)} />
+                </Show>
+              </div>
+              <h3>display</h3>
+              <div class="row">
+                <NumField label="y min" title="fixed lower bound of the y axis (empty: automatic)" value={p().view.ymin} onSet={(v) => { const m = model(); if (m) setPanelView(m, 'y min', (pv) => { pv.ymin = v; }); }} />
+                <NumField label="y max" title="fixed upper bound of the y axis (empty: automatic)" value={p().view.ymax} onSet={(v) => { const m = model(); if (m) setPanelView(m, 'y max', (pv) => { pv.ymax = v; }); }} />
+              </div>
+              <div class="row">
+                <Sel label="size" title="panel size on the board" value={p().view.size || 'normal'} options={[['normal', 'normal'], ['wide', 'full width'], ['tall', 'tall']]}
+                  onChange={(v) => { const m = model(); if (m) setPanelView(m, 'panel size', (pv) => { pv.size = v as PanelSize; }); }} />
+              </div>
+              <div class="ithr" role="group" aria-label="thresholds">
+                <For each={p().view.thresholds || []}>{(t, i) => (
+                  <div class="row">
+                    <span class="thr-line" aria-hidden="true" />
+                    <input size="10" value={t.label} placeholder="label" aria-label={`threshold ${i() + 1} label`}
+                      onChange={(e) => { const m = model(); const lab = e.currentTarget.value.slice(0, 40); if (m) setPanelView(m, 'threshold label', (pv) => { if (pv.thresholds?.[i()]) pv.thresholds[i()].label = lab; }); }} />
+                    <input size="8" value={t.value} aria-label={`threshold ${i() + 1} value`}
+                      onChange={(e) => { const v = Number(e.currentTarget.value); const m = model(); if (m && Number.isFinite(v)) setPanelView(m, 'threshold value', (pv) => { if (pv.thresholds?.[i()]) pv.thresholds[i()].value = v; }); }} />
+                    <button type="button" title="remove this threshold" aria-label={`remove threshold ${i() + 1}`} onClick={() => { const m = model(); if (m) setPanelView(m, 'remove threshold', (pv) => { pv.thresholds = (pv.thresholds || []).filter((_, j) => j !== i()); }); }}>x</button>
+                  </div>
+                )}</For>
+                <Show when={(p().view.thresholds || []).length < 8}>
+                  <button type="button" title="add a horizontal reference line (a bar, a target, a ceiling)" aria-label="add a threshold"
+                    onClick={() => { const m = model(); if (m) setPanelView(m, 'add threshold', (pv) => { const ys = pv.ymax ?? pv.ymin ?? 0; pv.thresholds = [...(pv.thresholds || []), { value: ys, label: '' }]; }); }}>+ threshold</button>
                 </Show>
               </div>
               <h3>forecast</h3>

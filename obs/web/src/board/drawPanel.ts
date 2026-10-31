@@ -152,16 +152,29 @@ export function drawPanel(c: DrawCtx): DrawOut {
   // cells (split -> small multiples with locked axes)
   const cells = meta.cells.length ? meta.cells : [''];
   const split = cells.length > 1 || cells[0] !== '';
-  if (el) el.classList.toggle('wide', split && !c.focusOpen);
+  if (el) {
+    el.classList.toggle('wide', (split || p.view.size === 'wide') && !c.focusOpen);
+    el.classList.toggle('tall', p.view.size === 'tall' && !c.focusOpen);
+  }
   let yrange: [number, number] | null = null;
   const lockY = split && new Set(traces.map((t) => t.metric)).size === 1; // same quantity in every cell
-  if (lockY) {
+  // fixed bounds or thresholds need the data's range to fill in what is automatic
+  const ths = (p.view.thresholds || []).filter((t) => Number.isFinite(t.value) && (!meta.ylog || t.value > 0));
+  const fixed = p.view.ymin != null || p.view.ymax != null || ths.length > 0;
+  if (lockY || fixed) {
     let lo = Infinity, hi = -Infinity;
     for (const t of traces) if (!hiddenTrace(p, t)) for (let i = 0; i < t.ys.length; i++) {
       const v = t.ys[i]; if (Number.isFinite(v) && (!meta.ylog || v > 0)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
       if (t.band) { if (Number.isFinite(t.lo[i]) && (!meta.ylog || t.lo[i] > 0)) lo = Math.min(lo, t.lo[i]); if (Number.isFinite(t.hi[i])) hi = Math.max(hi, t.hi[i]); }
     }
     if (Number.isFinite(lo)) yrange = [lo, hi];
+  }
+  if (fixed && yrange) {
+    // thresholds stay on screen; explicit bounds win over both
+    for (const t of ths) { yrange[0] = Math.min(yrange[0], t.value); yrange[1] = Math.max(yrange[1], t.value); }
+    if (!lockY && !(p.view.ymin != null || p.view.ymax != null)) { const pad = (yrange[1] - yrange[0]) * 0.04; yrange = [yrange[0] - (meta.ylog ? 0 : pad), yrange[1] + pad]; }
+    if (p.view.ymin != null && (!meta.ylog || p.view.ymin > 0)) yrange[0] = p.view.ymin;
+    if (p.view.ymax != null) yrange[1] = p.view.ymax;
   }
   const wrap = split ? h('div', { class: 'bcells' }, host) : host;
   // a stitched axis is a different coordinate from an unstitched one of the same name: never linked
@@ -199,9 +212,9 @@ export function drawPanel(c: DrawCtx): DrawOut {
     if (!series.length) continue;
     const W = chartWidth(cbox.clientWidth);
     // the focus view fills the window's height (one chart); the board keeps the 540:210 shape
-    const H = c.inFocus && !split ? Math.max(210, Math.min(Math.round(W * 0.6), innerHeight - 300)) : undefined;
+    const H = c.inFocus && !split ? Math.max(210, Math.min(Math.round(W * 0.6), innerHeight - 300)) : p.view.size === 'tall' && !split ? Math.round(W * 0.7) : undefined;
     chart2d(cbox, {
-      title: c.title + (cell ? ' / ' + cell : ''), series, ylog: meta.ylog, yrange: lockY ? yrange : null, width: W, height: H,
+      title: c.title + (cell ? ' / ' + cell : ''), series, ylog: meta.ylog, yrange: lockY || fixed ? yrange : null, width: W, height: H,
       xlabel: meta.x_label, xfmt: meta.x_label === 'time' ? fmtTime : fmtTick, group,
       legendHead: series.length > 6 ? `${series.length} series` : '',
       decorateLegend: (tbl, ss) => decorateLegend(p.id, tbl, ss, cbox),
@@ -338,6 +351,17 @@ function drawOverlay(p: Panel, api: OverlayApi, series: ChartSeries[], fcs: Map<
   const dataY = (py: number) => { const v = api.y0 + ((T + ph - py) / ph) * (api.y1 - api.y0); return ty(10) === 1 ? Math.pow(10, v) : v; };
   const vis = (series as DSeries[]).filter((s) => !s.hidden);
   if (stitch) drawStages(api, stitch);
+  // thresholds: dashed reference lines with their label at the right edge
+  for (const t of p.view.thresholds || []) {
+    const v = ty(t.value);
+    if (!Number.isFinite(v)) continue;
+    const py = Y(v);
+    if (py < T - 0.5 || py > T + ph + 0.5) continue;
+    el('line', { x1: L, x2: L + pw, y1: py, y2: py, style: 'stroke:var(--c3);stroke-width:1;stroke-dasharray:4 3;pointer-events:none' });
+    // a halo in the background colour keeps the label readable over the data
+    const tt = el('text', { x: L + pw - 3, y: py - 3, 'text-anchor': 'end', style: 'font:10px var(--mono);fill:var(--c3);stroke:var(--bg);stroke-width:3px;paint-order:stroke;pointer-events:none' });
+    tt.textContent = (t.label ? t.label + ' ' : '') + fmt(t.value);
+  }
   if (isStep && settings.events) {
     // on a stitched axis a run's events move with it
     const shift = new Map((stitch || []).map((s) => [s.run, s.step_off]));

@@ -3,7 +3,7 @@ import {
   board, undo, undoTop, applyPreset, resetDefault, exportBoard, importBoard, inspector, setInspector, focusId, titleOf, settings, setSetting,
   shared, saveSharedAsMine, boardFilters, removeBoardFilter,
 } from '@/stores/board';
-import { openPopover, setPaletteOpen, railOpen, setRailOpen } from '@/stores/ui';
+import { openPopover, setPaletteOpen, railOpen, setRailOpen, viewOnly, setViewOnly } from '@/stores/ui';
 import Panel, { CHIP_LABEL } from '@/components/Panel';
 import Rail from '@/components/Rail';
 import Inspector from '@/components/Inspector';
@@ -52,6 +52,7 @@ export function BoardToolbar() {
       <button type="button" class="wideonly" classList={{ on: inspector() }} aria-pressed={inspector()} title="panel settings for the selected panel" aria-label="toggle the inspector" onClick={() => setInspector(!inspector())}>inspector</button>
       <button type="button" class="wideonly" classList={{ on: anomaliesOpen() }} aria-pressed={anomaliesOpen()} title="loss / grad-norm spikes and NaN/inf in the selected runs, with jump-to-step" aria-label="toggle the anomaly list" onClick={() => setAnomaliesOpen(!anomaliesOpen())}>anomalies</button>
       <span class="msg wideonly">{board.panels.length} panel{board.panels.length === 1 ? '' : 's'}</span>
+      <button type="button" class="vmode" title="view mode: the board as a dashboard, without the editing controls (share it with &mode=view in the link)" aria-label="switch to view mode" onClick={() => { setInspector(false); setViewOnly(true); }}>view</button>
     </div>
   );
 }
@@ -86,12 +87,16 @@ export function SharedBanner() {
 
 export default function BoardView() {
   return (
-    <div class="bview" classList={{ 'rail-off': !railOpen(), 'insp-on': inspector() }} data-board-scope>
-      <Show when={railOpen()}><Rail onCollapse={() => setRailOpen(false)} /></Show>
+    <div class="bview" classList={{ 'rail-off': !railOpen() || viewOnly(), 'insp-on': inspector() && !viewOnly(), viewonly: viewOnly() }} data-board-scope>
+      <Show when={railOpen() && !viewOnly()}><Rail onCollapse={() => setRailOpen(false)} /></Show>
       <div class="bmain">
         <SharedBanner />
-        <BoardToolbar />
-        <BoardFilterLine />
+        <Show when={!viewOnly()} fallback={
+          <div class="btool vbar"><button type="button" title="back to editing: panels, queries, the inspector" aria-label="switch to edit mode" onClick={() => setViewOnly(false)}>edit</button></div>
+        }>
+          <BoardToolbar />
+          <BoardFilterLine />
+        </Show>
         <Anomalies />
         <For each={board.summaries || []}>{(s) => <SummaryPanel spec={s} />}</For>
         <div class="bcanvas" data-canvas="board" aria-label="board">
@@ -103,7 +108,7 @@ export default function BoardView() {
           <div class="bnew">{board.panels.length ? 'drop series here for a new panel' : 'Drag series from the list onto this area to make a panel (or use their + buttons); drop more onto a panel to overlay them. Presets above build a whole board.'}</div>
         </div>
       </div>
-      <Show when={inspector()}><Inspector /></Show>
+      <Show when={inspector() && !viewOnly()}><Inspector /></Show>
     </div>
   );
 }

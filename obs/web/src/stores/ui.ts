@@ -35,3 +35,10 @@ const railSaved = lsGet('obs-rail');
 const [railOpen, setRail] = createSignal(railSaved === '1' || railSaved === '0' ? railSaved === '1' : innerWidth > 860);
 export { railOpen };
 export function setRailOpen(v: boolean): void { setRail(v); lsSet('obs-rail', v ? '1' : '0'); }
+
+// view mode: the board as a dashboard (no editing chrome); `#…&mode=view` opens a board this way
+// for whoever follows the link, and the viewer's own choice is remembered
+const modeSaved = lsGet('obs-viewonly');
+const [viewOnly, setViewOnlySig] = createSignal(new URLSearchParams(location.hash.replace(/^#/, '')).get('mode') === 'view' || modeSaved === '1');
+export { viewOnly };
+export function setViewOnly(v: boolean): void { setViewOnlySig(v); lsSet('obs-viewonly', v ? '1' : '0'); }

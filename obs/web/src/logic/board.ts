@@ -35,6 +35,12 @@ export function validBoard(j: unknown): Board {
     const v: PanelView = { ...defaultView(), ...pv };
     v.fc = { ...defaultView().fc, ...(pv.fc || {}) };
     v.hidden = Array.isArray(v.hidden) ? v.hidden.map(String) : [];
+    const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
+    v.ymin = num(pv.ymin); v.ymax = num(pv.ymax);
+    v.thresholds = Array.isArray(pv.thresholds)
+      ? pv.thresholds.filter((t) => t && num(t.value) !== null).slice(0, 8).map((t) => ({ value: t.value, label: String(t.label || '').slice(0, 40) }))
+      : [];
+    v.size = pv.size === 'wide' || pv.size === 'tall' ? pv.size : 'normal';
     panels.push({ id: typeof p.id === 'string' && /^[A-Za-z0-9-]+$/.test(p.id) ? p.id : uid(), title: String(p.title || ''), q, view: v });
   }
   const lineage = validLineage((j as { lineage?: unknown }).lineage);

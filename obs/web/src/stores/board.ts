@@ -356,6 +356,8 @@ export function soloTrace(p: Panel, label: string, hide: boolean): void {
     else { p.view.solo = p.view.solo === label ? null : label; p.view.hidden = p.view.hidden.filter((x) => x !== label); }
   });
 }
+/** panel display options (y bounds, thresholds, size); undoable */
+export function setPanelView(p: Panel, what: string, fn: (v: Panel['view']) => void): void { commit(what, () => fn(p.view)); }
 export function toggleY2(p: Panel, label: string): void { commit('', () => { p.view.y2 = p.view.y2 === label ? null : label; }); }
 export function setForecastView(p: Panel, patch: Partial<Panel['view']['fc']>, what = ''): void { commit(what, () => { Object.assign(p.view.fc, patch); }); }
 export function toggleLiveRefit(p: Panel): void {

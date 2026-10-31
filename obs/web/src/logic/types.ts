@@ -39,7 +39,16 @@ export interface ForecastView {
   window: [number, number] | null; target: number | null; band: number; pool: 'none' | 'metric' | 'group';
   live: boolean; frozen: Record<string, FitForecast> | null;
 }
-export interface PanelView { follow: boolean; hidden: string[]; solo: string | null; y2: string | null; fc: ForecastView; samplesK?: number }
+/** a horizontal reference line (a bar, a target, a ceiling) */
+export interface Threshold { value: number; label: string }
+export type PanelSize = 'normal' | 'wide' | 'tall';
+export interface PanelView {
+  follow: boolean; hidden: string[]; solo: string | null; y2: string | null; fc: ForecastView; samplesK?: number;
+  /** fixed y bounds (null = automatic), in data units */
+  ymin?: number | null; ymax?: number | null;
+  thresholds?: Threshold[];
+  size?: PanelSize;
+}
 export interface Panel { id: string; title: string; q: string; view: PanelView }
 /** where a run started, set in the browser (Runs view) for runs that never declared it; the
  *  query engine reads it as the run's config parent_run / parent_step / stage (query.rs "Lineage") */

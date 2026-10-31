@@ -156,7 +156,23 @@ fn sig_msg(purpose: Purpose, run: &str, path: &str, exp: u64) -> Vec<u8> {
         Purpose::Upload => "modgrad-upload",
         Purpose::Download => "modgrad-download",
     };
-    format!("{p}\n{run}\n{path}\n{exp}").into_bytes()
+    // the project's epoch: bumped when a token of it is revoked, it is claimed, made private or
+    // deleted, which voids every URL signed before (review r3b: they outlived those)
+    let e = epoch(crate::account::project_of(run));
+    format!("{p}\n{run}\n{path}\n{exp}\n{e}").into_bytes()
+}
+
+static EPOCHS: OnceLock<std::sync::Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+/// A project's signed-URL epoch (0 until first bumped). In memory: the
+/// signing key is per process too, so a restart voids every URL anyway.
+fn epoch(project: &str) -> u64 {
+    EPOCHS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(project).copied().unwrap_or(0)
+}
+
+/// Void every URL signed for `project` so far.
+pub fn bump_epoch(project: &str) {
+    *EPOCHS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).entry(project.to_string()).or_default() += 1;
 }
 
 fn hex(b: &[u8]) -> String {
@@ -408,4 +424,15 @@ mod tests {
         let r = media_record("media/table/tbl_3_abc.table.json", br#"{"columns":["a"],"data":[[1]],"_type":"table"}"#).unwrap();
         assert!(matches!(r, Record::Event { step: 3, ref text, .. } if text == r#"table tbl {"columns":["a"],"data":[[1]]}"#));
     }
+
+    #[test]
+    fn signed_urls_die_with_their_epoch() {
+        let u = signed_download_url("http://x", "epochp/r", "a.bin");
+        let q: HashMap<String, String> = u.split_once('?').unwrap().1.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert!(verify_sig(Purpose::Download, "epochp/r", "a.bin", &q).is_ok());
+        bump_epoch("epochp");
+        assert!(verify_sig(Purpose::Download, "epochp/r", "a.bin", &q).is_err(), "revoked with its project's epoch");
+        assert!(verify_sig(Purpose::Download, "epochp/r", "b.bin", &q).is_err());
+    }
+
 }

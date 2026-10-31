@@ -17,7 +17,7 @@
 | 11 live stalls | mitigated (adaptive throttle, this commit) |
 | 12 no per-client limits | fixed 790d9e6 (requests, streams) |
 | 13 IPv6 per address | fixed ad739be (/64) |
-| 14a revoked stream | fixed 790d9e6; 14b fixed 192222a; 14c fixed ad739be; 14d signed URLs outlive revocation: open |
+| 14a revoked stream | fixed 790d9e6; 14b fixed 192222a; 14c fixed ad739be; 14d signed URLs: fixed (per-project epoch, bumped on revoke, claim, visibility, deletion, retention) |
 | 15 walks on async workers | open: residual |
 
 # 01 — Unauthenticated `GET /api/index` rebuilds the full export of every run on the server

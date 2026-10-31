@@ -540,6 +540,7 @@ impl Auth {
     }
 
     pub fn set_visibility(&self, account: &str, name: &str, visibility: Visibility) -> Result<(), AccountError> {
+        crate::files::bump_epoch(name);
         let mut db = self.db.write().unwrap();
         match db.owned.get_mut(name) {
             Some(o) if o.owner == account => o.visibility = visibility,
@@ -552,6 +553,7 @@ impl Auth {
     /// for it (or its `obsc_…` claim token). It becomes private and its
     /// tokens stop expiring.
     pub fn claim(&self, account: &str, project: &str, token: &str) -> Result<(), AccountError> {
+        crate::files::bump_epoch(project);
         if !project.starts_with(ANON_PREFIX) {
             return Err(AccountError::BadName(format!("{project:?}: only anonymous (anon-…) projects can be claimed")));
         }
@@ -598,6 +600,9 @@ impl Auth {
         let mut db = self.db.write().unwrap();
         let owner_of = |p: &str| db.owned.get(p).map(|o| o.owner.clone());
         let h = db.projects.iter().find(|(h, p)| handle("tok", h) == id && owner_of(&p.project).as_deref() == Some(account)).map(|(h, _)| h.clone()).ok_or(AccountError::NotFound("token"))?;
+        if let Some(p) = db.projects.get(&h) {
+            crate::files::bump_epoch(&p.project);
+        }
         db.projects.remove(&h);
         self.persist(&mut db).map_err(store)
     }
@@ -618,6 +623,9 @@ impl Auth {
         let mut db = self.db.write().unwrap();
         let acct = db.accounts.remove(account).ok_or(AccountError::NotFound("account"))?;
         let projects: Vec<String> = db.owned.iter().filter(|(_, o)| o.owner == account).map(|(n, _)| n.clone()).collect();
+        for p in &projects {
+            crate::files::bump_epoch(p);
+        }
         let mine = |p: &str| projects.iter().any(|x| x == p);
         db.owned.retain(|_, o| o.owner != account);
         db.sessions.retain(|_, s| s.account != account);
@@ -695,6 +703,7 @@ impl Auth {
         if db.owned.contains_key(project) {
             return Err(AccountError::AlreadyOwned(format!("{project} was claimed")));
         }
+        crate::files::bump_epoch(project);
         db.projects.retain(|_, p| p.project != project);
         db.claims.retain(|_, p| p != project);
         db.ssh_keys.retain(|_, p| p != project);

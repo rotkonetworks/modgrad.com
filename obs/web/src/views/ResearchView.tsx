@@ -1,4 +1,5 @@
 import { createMemo, createResource, createSignal, For, Show } from 'solid-js';
+import { hash } from '@/lib/hash';
 import {
   type Entry, type Ledger, type Track, type Verdict, VERDICTS,
   ledgerURL, parseLedger, ranked, best, threads, children, counts, matches, stem,
@@ -9,9 +10,10 @@ const [verdictSel, setVerdictSel] = createSignal<Set<Verdict>>(new Set());
 const [query, setQuery] = createSignal('');
 const [selId, setSelId] = createSignal('');
 
-async function load(): Promise<Ledger> {
-  const r = await fetch(ledgerURL(), { cache: 'no-cache' });
-  if (!r.ok) throw new Error(`${ledgerURL()}: HTTP ${r.status}`);
+async function load(project: string | null): Promise<Ledger> {
+  const url = ledgerURL(project);
+  const r = await fetch(url, { cache: 'no-cache', credentials: 'same-origin' });
+  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}${r.status === 401 || r.status === 403 ? ' (a private project: sign in as its owner)' : ''}`);
   return parseLedger(await r.json());
 }
 
@@ -77,7 +79,7 @@ function Detail(props: { e: Entry; all: Entry[]; pick: (id: string) => void }) {
 
 /** Research: the pre-registered experiments as tracks (leaderboards) and a lineage per bench file */
 export default function ResearchView() {
-  const [led] = createResource(load);
+  const [led] = createResource(() => hash().project ?? '', (p) => load(p || null));
   const all = () => led()?.entries ?? [];
   const inProgram = createMemo(() => all().filter((e) => !program() || e.program === program()));
   const shown = createMemo(() => { const vs = verdictSel(); const q = query(); return inProgram().filter((e) => (!vs.size || vs.has(e.verdict)) && matches(e, q)); });
@@ -97,7 +99,7 @@ export default function ResearchView() {
     <section class="researchview">
       <h2>Research</h2>
       <Show when={!led.error} fallback={
-        <div class="note">No research ledger at <code>{ledgerURL()}</code> ({String(led.error)}). Generate it in the modgrad repo with <code>python3 scripts/research_ledger.py obs/web/dist/research.json</code>, or open this page with <code>?research=&lt;url&gt;</code>.</div>
+        <div class="note">No research ledger at <code>{ledgerURL(hash().project)}</code> ({String(led.error)}). Push one into a project from the modgrad repo with <code>python3 scripts/research_ledger.py --push &lt;server&gt; &lt;project&gt;</code> (a <code>research</code> run in that project, read under its visibility), or open this page with <code>?research=&lt;url&gt;</code>.</div>
       }>
         <Show when={led()} fallback={<div class="note">loading…</div>}>{(d) => (
           <>

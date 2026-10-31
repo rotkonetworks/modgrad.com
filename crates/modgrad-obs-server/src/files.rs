@@ -288,13 +288,16 @@ pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h:
     let project = crate::account::project_of(run).to_string();
     let lock = project_lock(&project);
     let _held = lock.lock().await;
-    st.auth.quota.check(&st.auth, &project, body.len() as u64, false, 0).map_err(ApiError::Auth)?;
+    // an overwrite is charged its growth only (review r4b)
+    let old = std::fs::metadata(dir.join("files").join(&path)).map_or(0, |m| m.len());
+    let grow = (body.len() as u64).saturating_sub(old);
+    st.auth.quota.check(&st.auth, &project, grow, false, 0).map_err(ApiError::Auth)?;
     let (run, n) = (run.to_string(), body.len());
     let p2 = path.clone();
     let d2 = dir.clone();
     let b2 = body.clone();
     tokio::task::spawn_blocking(move || store(&d2, &p2, &b2)).await.map_err(|e| ApiError::Bad(e.to_string()))??;
-    st.auth.quota.note(&project, n as u64);
+    st.auth.quota.note(&project, (n as u64).saturating_sub(old));
     drop(_held);
     // W&B media become data as well as files
     if let Some(rec) = media_record(&path, &body) {

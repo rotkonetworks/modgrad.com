@@ -338,8 +338,9 @@ pub(crate) async fn index(AxState(st): AxState<AppState>, Query(q): Query<HashMa
     let total = ids.len();
     let cap = if project.is_some() { MAX_INDEX_PROJECT } else { MAX_INDEX_ALL };
     if ids.len() > cap {
-        // the most recently written ones
-        ids.sort_by_key(|id| std::cmp::Reverse(snap.runs[id].committed.iter().sum::<u64>()));
+        // the most recently written ones (metrics file time)
+        let when = |id: &String| std::fs::metadata(snap.runs[id].dir.join("metrics.jsonl")).and_then(|m| m.modified()).ok();
+        ids.sort_by_cached_key(|id| std::cmp::Reverse(when(id)));
         ids.truncate(cap);
         ids.sort();
     }

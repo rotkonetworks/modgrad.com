@@ -714,8 +714,10 @@ async fn put_board(AxState(st): AxState<AppState>, Path(name): Path<String>, h: 
         if !path.exists() && n >= MAX_BOARDS {
             return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("a project holds at most {MAX_BOARDS} boards")));
         }
-        st.auth.quota.check(&st.auth, project, body.len() as u64, false, 0).map_err(ApiError::Auth)?;
-        st.auth.quota.note(project, body.len() as u64);
+        // an overwrite is charged its growth only (review r4b: re-saving a board was a false 413)
+        let grow = (body.len() as u64).saturating_sub(std::fs::metadata(&path).map_or(0, |m| m.len()));
+        st.auth.quota.check(&st.auth, project, grow, false, 0).map_err(ApiError::Auth)?;
+        st.auth.quota.note(project, grow);
     }
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap_or(&dir))?;

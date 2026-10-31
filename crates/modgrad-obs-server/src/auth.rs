@@ -902,7 +902,9 @@ impl Service<AuthedRequest> for Authed {
             };
             // a merge rewrites its whole file: the file itself is capped too, not only each call
             // (review r3b: repeated finishes with new summary keys grew summary.json without end)
-            if let (Some(n), Some(rc)) = (merged, read.snapshot().runs.get(&id)) {
+            // (a finish that adds nothing always goes through)
+            let adds = !matches!(&req, IngestRequest::Finish { summary, .. } if summary.is_null() || summary.as_object().is_some_and(|o| o.is_empty()));
+            if let (true, Some(n), Some(rc)) = (adds, merged, read.snapshot().runs.get(&id)) {
                 let file = match &req {
                     IngestRequest::Config { .. } | IngestRequest::Meta { .. } => "config.json",
                     _ => "summary.json",

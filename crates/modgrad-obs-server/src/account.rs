@@ -540,20 +540,21 @@ impl Auth {
     }
 
     pub fn set_visibility(&self, account: &str, name: &str, visibility: Visibility) -> Result<(), AccountError> {
-        crate::files::bump_epoch(name);
         let mut db = self.db.write().unwrap();
         match db.owned.get_mut(name) {
             Some(o) if o.owner == account => o.visibility = visibility,
             _ => return Err(AccountError::NotFound("project")),
         }
-        self.persist(&mut db).map_err(store)
+        self.persist(&mut db).map_err(store)?;
+        // only once the owner's change stands (review r4b: anyone could void any project's URLs)
+        crate::files::bump_epoch(name);
+        Ok(())
     }
 
     /// Make an `anon-…` project the account's: `token` is a project token
     /// for it (or its `obsc_…` claim token). It becomes private and its
     /// tokens stop expiring.
     pub fn claim(&self, account: &str, project: &str, token: &str) -> Result<(), AccountError> {
-        crate::files::bump_epoch(project);
         if !project.starts_with(ANON_PREFIX) {
             return Err(AccountError::BadName(format!("{project:?}: only anonymous (anon-…) projects can be claimed")));
         }
@@ -577,7 +578,9 @@ impl Auth {
         // the project was unlisted-but-open; review r3b): the owner mints lasting ones; the
         // claim links are spent
         db.claims.retain(|_, p| p != project);
-        self.persist(&mut db).map_err(store)
+        self.persist(&mut db).map_err(store)?;
+        crate::files::bump_epoch(project);
+        Ok(())
     }
 
     /// Mint a project token for one of the account's projects: (id, token).
@@ -944,4 +947,19 @@ mod tests {
         assert!(check_project_name("my-proj-1").is_ok());
         assert_eq!(project_of("p/r/x"), "p");
     }
+
+    #[test]
+    fn a_stranger_cannot_bump_an_epoch() {
+        let a = Auth::memory(AuthConfig::default());
+        let me = a.sign_in(None, email("own@x.org")).unwrap().account;
+        let you = a.sign_in(None, email("other@x.org")).unwrap().account;
+        a.create_project(&me, "ep-lab", Visibility::Private, false).unwrap();
+        let before = crate::files::epoch("ep-lab");
+        assert!(a.set_visibility(&you, "ep-lab", Visibility::Public).is_err());
+        assert!(a.claim(&you, "ep-lab", "obsp_nope").is_err());
+        assert_eq!(crate::files::epoch("ep-lab"), before, "refused changes leave signed URLs alone");
+        a.set_visibility(&me, "ep-lab", Visibility::Public).unwrap();
+        assert_eq!(crate::files::epoch("ep-lab"), before + 1);
+    }
+
 }

@@ -909,6 +909,10 @@ impl Service<AuthedRequest> for Authed {
             }
             // storage limits: every write but Finish (a full client can still end its run)
             let p = crate::account::project_of(&id).to_string();
+            // a new run: one creation per project at a time, from the run-cap check until the run
+            // exists (review r4b: parallel creates all passed a cap of 5)
+            let _creating = if exists { None } else { Some(crate::files::project_lock(&p).lock_owned().await) };
+            let exists = exists || read.snapshot().runs.contains_key(&id);
             if !matches!(req, IngestRequest::Finish { .. }) && !auth.quota.cfg.is_off() {
                 let runs = if exists { 0 } else { read.snapshot().runs.keys().filter(|r| crate::account::project_of(r) == p).count() };
                 // the request's own size counts before it is written, and is reserved at once so

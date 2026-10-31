@@ -51,7 +51,7 @@ pub const MAX_RUN_FILE_COUNT: usize = 10_000;
 /// One upload at a time per project: the size, count and quota checks and
 /// the write happen under it, so parallel uploads cannot each pass a check
 /// that only one of them fits.
-fn project_lock(project: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn project_lock(project: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let mut m = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     if m.len() > 10_000 {
@@ -166,7 +166,7 @@ static EPOCHS: OnceLock<std::sync::Mutex<HashMap<String, u64>>> = OnceLock::new(
 
 /// A project's signed-URL epoch (0 until first bumped). In memory: the
 /// signing key is per process too, so a restart voids every URL anyway.
-fn epoch(project: &str) -> u64 {
+pub(crate) fn epoch(project: &str) -> u64 {
     EPOCHS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(project).copied().unwrap_or(0)
 }
 

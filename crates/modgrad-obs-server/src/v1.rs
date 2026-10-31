@@ -779,6 +779,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/claim/:claim", get(claim))
         .route("/api/v1/runs", post(create))
         .route("/api/v1/stream", get(stream_all))
+        .route("/api/v1/manifests", get(crate::raw::list_manifests))
         .route("/api/v1/runs/*path", post(post_dispatch).get(get_dispatch).put(put_dispatch.layer(axum::extract::DefaultBodyLimit::max(crate::files::MAX_FILE + 1))))
         .route("/api/v1/boards/*name", put(put_board).get(get_board))
 }

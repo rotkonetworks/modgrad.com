@@ -812,3 +812,114 @@ async fn raw_routes_follow_the_read_guard_and_signed_urls_follow_the_epoch() {
     assert_eq!(raw(&t, url2, Req::default()).await.0, StatusCode::FORBIDDEN);
     assert_eq!(raw(&t, "/api/v1/runs/secret-lab/r1/raw/metrics".into(), Req::default()).await.0, StatusCode::UNAUTHORIZED);
 }
+
+/// Every page of `GET /api/v1/manifests`, following `next_cursor`: the run ids in order and the page count.
+async fn list_pages(t: &T, query: String, r: Req<'_>, limit: usize) -> Result<(Vec<String>, usize), (StatusCode, Value)> {
+    let (mut ids, mut cursor, mut pages) = (Vec::<String>::new(), None::<String>, 0usize);
+    let mut seen_total;
+    loop {
+        let mut uri = format!("/api/v1/manifests?limit={limit}{query}");
+        if let Some(c) = &cursor {
+            uri += &format!("&cursor={}", c.replace('/', "%2F"));
+        }
+        let (code, h, v) = call(t, "GET", &uri, r.clone(), Value::Null).await;
+        if code != StatusCode::OK {
+            return Err((code, v));
+        }
+        assert_eq!(h["cache-control"], "no-store");
+        let page: Vec<String> = v["manifests"].as_array().unwrap().iter().map(|m| m["run"].as_str().unwrap().to_string()).collect();
+        assert!(page.len() <= limit.clamp(1, 200), "a page is at most the limit");
+        assert!(v["server"] == true && v["errors"].as_array().unwrap().is_empty());
+        seen_total = v["total"].as_u64().unwrap();
+        ids.extend(page);
+        pages += 1;
+        match v["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break,
+        }
+        assert!(pages < 100);
+    }
+    assert_eq!(seen_total as usize, ids.len(), "total is the number of runs listed");
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted, ids, "pages are in id order with no repeats");
+    Ok((ids, pages))
+}
+
+/// `GET /api/v1/manifests` lists exactly the runs `/api/index` lists, under the same rule for
+/// every kind of requester, in pages bounded by `limit`.
+#[tokio::test]
+async fn the_manifest_listing_shows_what_the_index_shows() {
+    let t = app("listing");
+    let (cookie, _) = signed_in(&t, "me@x.org").await;
+    let (other, _) = signed_in(&t, "you@x.org").await;
+    let me = || as_cookie(Some(&cookie));
+    call(&t, "POST", "/api/v1/me/projects", me(), json!({ "name": "secret-lab" })).await;
+    call(&t, "POST", "/api/v1/me/projects", me(), json!({ "name": "open-lab", "visibility": "public" })).await;
+    let (_, _, tk) = call(&t, "POST", "/api/v1/me/tokens", me(), json!({ "project": "secret-lab", "label": "ci" })).await;
+    let token = tk["token"].as_str().unwrap().to_string();
+    let (_, _, tk2) = call(&t, "POST", "/api/v1/me/tokens", me(), json!({ "project": "open-lab", "label": "ci" })).await;
+    let token2 = tk2["token"].as_str().unwrap().to_string();
+    for (project_token, runs) in [(&token, 5), (&token2, 7)] {
+        for r in 0..runs {
+            let (c, _, _) = call(&t, "POST", &format!("/api/v1/runs/r{r}/log"), Req { token: Some(project_token), ..Default::default() }, json!({ "step": 1, "loss": 0.5, "lr": 0.1 })).await;
+            assert_eq!(c, StatusCode::OK);
+        }
+    }
+    // an anonymous project (a board URL), listed only by name
+    let (_, _, np) = call(&t, "POST", "/api/v1/projects", Req::default(), Value::Null).await;
+    let anon = np["project"].as_str().unwrap().to_string();
+    let (c, _, _) = call(&t, "POST", &format!("/api/v1/runs/{anon}/a/log"), Req { token: np["token"].as_str(), ..Default::default() }, json!({ "step": 1, "loss": 1 })).await;
+    assert_eq!(c, StatusCode::OK);
+
+    let index_ids = |v: &Value| {
+        let mut ids: Vec<String> = v["runs"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        ids.sort();
+        ids
+    };
+    // the same ids as /api/index for: signed out, the owner, someone else, a project token, ?project=
+    let anon_q = format!("&project={anon}");
+    for (what, query, req) in [
+        ("signed out", String::new(), Req::default()),
+        ("owner", String::new(), as_cookie(Some(&cookie))),
+        ("other account", String::new(), as_cookie(Some(&other))),
+        ("project token", String::new(), Req { token: Some(&token), ..Default::default() }),
+        ("anonymous project by name", anon_q, Req::default()),
+        ("public project by name", "&project=open-lab".to_string(), Req::default()),
+        ("filter", "&filter=r1".to_string(), as_cookie(Some(&cookie))),
+    ] {
+        let index_uri = if query.is_empty() { "/api/index".to_string() } else { format!("/api/index?{}", &query[1..]) };
+        let (code, _, idx) = call(&t, "GET", &index_uri, req.clone(), Value::Null).await;
+        assert_eq!(code, StatusCode::OK, "{what}");
+        for limit in [1, 3, 200] {
+            let (ids, pages) = list_pages(&t, query.clone(), req.clone(), limit).await.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(ids, index_ids(&idx), "{what}, limit {limit}");
+            if limit == 3 && ids.len() > 3 {
+                assert!(pages > 1, "{what}: paged");
+            }
+        }
+    }
+    // what each requester sees, spelled out
+    let (ids, _) = list_pages(&t, String::new(), as_cookie(Some(&cookie)), 200).await.unwrap();
+    assert_eq!(ids.len(), 12, "the owner: both projects' runs, not the anonymous project: {ids:?}");
+    assert_eq!(list_pages(&t, String::new(), Req::default(), 200).await.unwrap().0.len(), 7, "signed out: the public project only");
+    // a private project is refused to everyone else, as the index refuses it
+    for (query, req) in [("&project=secret-lab", Req::default()), ("&project=secret-lab", as_cookie(Some(&other)))] {
+        let (code, _, _) = call(&t, "GET", &format!("/api/index?{}", &query[1..]), req.clone(), Value::Null).await;
+        let got = list_pages(&t, query.to_string(), req, 10).await.unwrap_err();
+        assert_eq!(got.0, code);
+    }
+    // the limit is bounded and checked
+    let (_, _, v) = call(&t, "GET", "/api/v1/manifests?limit=0", as_cookie(Some(&cookie)), Value::Null).await;
+    assert_eq!(v["manifests"].as_array().unwrap().len(), 1, "limit 0 is 1");
+    let (_, _, v) = call(&t, "GET", "/api/v1/manifests?limit=999999999", as_cookie(Some(&cookie)), Value::Null).await;
+    assert_eq!(v["manifests"].as_array().unwrap().len(), 12, "a huge limit is the page maximum, not unbounded");
+    let (code, _, _) = call(&t, "GET", "/api/v1/manifests?limit=-1", as_cookie(Some(&cookie)), Value::Null).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    // a manifest in the listing is the run's manifest
+    let (_, _, one) = call(&t, "GET", "/api/v1/manifests?project=open-lab&limit=1", Req::default(), Value::Null).await;
+    let m = &one["manifests"][0];
+    let (_, _, alone) = call(&t, "GET", &format!("/api/v1/runs/{}/manifest", m["run"].as_str().unwrap()), Req::default(), Value::Null).await;
+    assert_eq!(m, &alone);
+}

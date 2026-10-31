@@ -356,6 +356,65 @@ pub async fn get_manifest(st: &AppState, run: &str, h: &HeaderMap) -> Result<Res
     Ok(r)
 }
 
+/// Manifests in a page of `GET /api/v1/manifests`: the default, the most a request may ask for, and
+/// the most bytes of manifests one page carries (a page stops early at it; `next_cursor` goes on).
+pub const LIST_PAGE: usize = 100;
+pub const LIST_PAGE_MAX: usize = 200;
+pub const LIST_PAGE_BYTES: usize = 4 << 20;
+
+/// `GET /api/v1/manifests?project=&filter=&cursor=&limit=`: the run list as manifest pages, for the
+/// dashboard to build its catalogue from (design §3.4, slice 5). The same runs `/api/index` lists
+/// ([`crate::http::Listing`]: one rule for both), by id order, `limit` (at most [`LIST_PAGE_MAX`])
+/// manifests after `cursor` (the last id of the previous page). Manifests only: no JSONL is read,
+/// so a page costs a few small files per run, whatever the runs hold, and there is no cap on the
+/// number of runs the way `/api/index` has one. `{manifests, next_cursor, total, ...}`;
+/// `next_cursor` is null on the last page.
+pub async fn list_manifests(axum::extract::State(st): axum::extract::State<AppState>, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>, h: HeaderMap) -> Result<Response, ApiError> {
+    let scope = crate::http::Listing::of(&st, &q, &h)?;
+    let filter = q.get("filter").cloned().or_else(|| scope.project.as_ref().map(|p| format!("{p}/")));
+    let ids = scope.ids(&st, filter.as_deref());
+    let limit = match q.get("limit") {
+        None => LIST_PAGE,
+        Some(l) => l.parse::<usize>().map_err(|_| teach_list("limit must be a whole number"))?.clamp(1, LIST_PAGE_MAX),
+    };
+    let start = q.get("cursor").map_or(0, |c| ids.partition_point(|id| id.as_str() <= c.as_str()));
+    let snap = st.read.snapshot();
+    let todo: Vec<(String, crate::state::RunCommit)> = ids[start..].iter().take(limit).filter_map(|id| snap.runs.get(id).map(|c| (id.clone(), c.clone()))).collect();
+    let total = ids.len();
+    let (last, manifests, errors) = tokio::task::spawn_blocking(move || {
+        let (mut out, mut errors, mut bytes, mut last) = (Vec::new(), Vec::new(), 0usize, None::<String>);
+        for (id, commit) in todo {
+            if bytes >= LIST_PAGE_BYTES {
+                break;
+            }
+            last = Some(id.clone());
+            match manifest(&id, epoch(crate::account::project_of(&id)), &commit) {
+                Ok(m) => {
+                    bytes += serde_json::to_vec(&m).map_or(0, |b| b.len());
+                    out.push(m);
+                }
+                Err(e) => errors.push(json!({ "run": id, "error": e.to_string() })),
+            }
+        }
+        (last, out, errors)
+    })
+    .await
+    .map_err(|e| ApiError::Bad(e.to_string()))?;
+    // the cursor is the last id looked at; none when nothing is left after it
+    let next = last.filter(|l| ids.partition_point(|id| id.as_str() <= l.as_str()) < ids.len());
+    let mut r = axum::Json(json!({
+        "generated_unix": modgrad_obs::now_unix(), "manifests": manifests, "next_cursor": next, "total": total,
+        "errors": errors, "server": true, "project": scope.project, "dev": st.auth.dev(),
+    }))
+    .into_response();
+    set(&mut r, header::CACHE_CONTROL, "no-store");
+    Ok(r)
+}
+
+fn teach_list(error: &str) -> ApiError {
+    ApiError::Teach { status: StatusCode::BAD_REQUEST, error: error.into(), example: r#"curl "$OBS/api/v1/manifests?project=my-project&limit=100""# }
+}
+
 /// The manifest of one run (module docs). Nothing here parses a JSONL file.
 pub fn manifest(run: &str, epoch: u64, commit: &crate::state::RunCommit) -> std::io::Result<Value> {
     let dir = &commit.dir;

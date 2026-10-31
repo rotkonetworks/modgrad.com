@@ -312,31 +312,55 @@ async fn finish(AxState(st): AxState<AppState>, Path(run): Path<String>, body: O
 pub const MAX_INDEX_PROJECT: usize = 2000;
 pub const MAX_INDEX_ALL: usize = 200;
 
-pub(crate) async fn index(AxState(st): AxState<AppState>, Query(q): Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
-    // anonymous projects are listed only when asked for by name (their board
-    // URL) or by a project token, which scopes the list to its project
-    let project = q.get("project").cloned().or_else(|| match st.auth.cred(crate::v1::bearer(&h).as_deref()) {
-        Ok(crate::auth::Cred::Project(p)) => Some(p),
-        _ => None,
-    });
-    if let Some(p) = &project {
-        st.guard(&h, p)?;
+/// Which runs a listing request may show: the project it is scoped to (the `project` query, else
+/// the one its project token names) and the viewer. `/api/index` and `/api/v1/manifests` both
+/// list through this, so what one shows the other shows (and no more).
+pub(crate) struct Listing {
+    pub project: Option<String>,
+    viewer: crate::account::Viewer,
+}
+
+impl Listing {
+    /// Resolve the scope of a request and refuse (401/403) a project it may not read.
+    pub fn of(st: &AppState, q: &HashMap<String, String>, h: &HeaderMap) -> Result<Listing, ApiError> {
+        // anonymous projects are listed only when asked for by name (their board
+        // URL) or by a project token, which scopes the list to its project
+        let project = q.get("project").cloned().or_else(|| match st.auth.cred(crate::v1::bearer(h).as_deref()) {
+            Ok(crate::auth::Cred::Project(p)) => Some(p),
+            _ => None,
+        });
+        if let Some(p) = &project {
+            st.guard(h, p)?;
+        }
+        // private projects only for their owner or a token for them
+        Ok(Listing { project, viewer: crate::portal::viewer(st, h) })
     }
-    // private projects only for their owner or a token for them
-    let viewer = crate::portal::viewer(&st, &h);
-    let keep = |e: &Value| {
-        let id = e["id"].as_str().unwrap_or("");
-        let listed = match &project {
+
+    pub fn keeps(&self, st: &AppState, id: &str) -> bool {
+        let listed = match &self.project {
             Some(p) => id.strip_prefix(p.as_str()).is_some_and(|r| r.starts_with('/')),
             None => !id.starts_with(crate::auth::ANON_PREFIX),
         };
-        listed && st.auth.readable_run(id, &viewer).ok()
-    };
+        listed && st.auth.readable_run(id, &self.viewer).ok()
+    }
+
+    /// Ids of the snapshot's runs this request lists, sorted; `filter` is the `filter` query.
+    pub fn ids(&self, st: &AppState, filter: Option<&str>) -> Vec<String> {
+        let snap = st.read.snapshot();
+        let mut ids: Vec<String> = snap.runs.keys().filter(|id| filter.is_none_or(|f| id.contains(f)) && self.keeps(st, id)).cloned().collect();
+        ids.sort();
+        ids
+    }
+}
+
+pub(crate) async fn index(AxState(st): AxState<AppState>, Query(q): Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
+    let scope = Listing::of(&st, &q, &h)?;
+    let project = scope.project.clone();
     // pick the runs from the snapshot first (names only), so nothing that will not be shown is
     // loaded; a listing across projects is capped (review r3b: it parsed every run on the server)
     let filter = q.get("filter").cloned().or_else(|| project.as_ref().map(|p| format!("{p}/")));
     let snap = st.read.snapshot();
-    let mut ids: Vec<String> = snap.runs.keys().filter(|id| filter.as_deref().is_none_or(|f| id.contains(f)) && keep(&json!({ "id": id }))).cloned().collect();
+    let mut ids = scope.ids(&st, filter.as_deref());
     let total = ids.len();
     let cap = if project.is_some() { MAX_INDEX_PROJECT } else { MAX_INDEX_ALL };
     if ids.len() > cap {

@@ -143,6 +143,16 @@ impl Portal {
 
     /// Count one anonymous project for `ip`, if under both limits.
     pub fn allow_anon(&self, ip: &str, now: f64) -> bool {
+        self.anon_window(ip, now, true)
+    }
+
+    /// Is `ip` under both limits, without counting? (review r16: asked before the body is read, so a
+    /// caller over its limit costs nothing; the count is taken once the body proved good, as before.)
+    pub fn anon_open(&self, ip: &str, now: f64) -> bool {
+        self.anon_window(ip, now, false)
+    }
+
+    fn anon_window(&self, ip: &str, now: f64, charge: bool) -> bool {
         let mut g = self.anon.lock().unwrap();
         let (by_ip, total, swept) = &mut *g;
         let trim = |q: &mut VecDeque<f64>| {
@@ -157,6 +167,9 @@ impl Portal {
                 trim(q);
                 !q.is_empty()
             });
+        }
+        if !charge {
+            return total.len() < ANON_TOTAL_HOUR && by_ip.get_mut(ip).is_none_or(|q| (trim(q), q.len() < ANON_PER_IP_HOUR).1);
         }
         let q = by_ip.entry(ip.to_string()).or_default();
         trim(q);
@@ -474,8 +487,17 @@ fn client_addr(peer: Option<SocketAddr>, h: &HeaderMap) -> String {
 
 // ------------------------------------------------------------ bodies
 
+/// The largest body an account or sign-in route reads (a passkey attestation is a few KiB).
+pub const MAX_PORTAL_BODY: usize = 64 << 10;
+
+/// A portal body, parsed under [`crate::bounded::Limits::PORTAL`] (review r16: `parse_body` built a
+/// `Value` of any size, before the rate limit, on the tokenless sign-in routes). The routes that
+/// need a session check it before they call this; the rest are bounded by the limits alone.
 fn body(b: &Bytes) -> Result<Value, PortalError> {
-    let v = crate::v1::parse_body(b).map_err(|_| bad("the body must be a JSON object"))?;
+    if b.len() > MAX_PORTAL_BODY {
+        return Err(perr(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body is at most {} KiB", MAX_PORTAL_BODY >> 10)));
+    }
+    let v = crate::v1::parse_body_with(b, &crate::bounded::Limits::PORTAL).map_err(|_| bad("the body must be a JSON object"))?;
     if v.is_null() { Ok(json!({})) } else if v.is_object() { Ok(v) } else { Err(bad("the body must be a JSON object")) }
 }
 
@@ -1158,6 +1180,8 @@ pub fn routes(st: AppState) -> Router<AppState> {
         .route("/api/v1/me/creds/:id", delete(remove_cred))
         .route("/api/v1/me/sessions/:id", delete(end_session))
         .route_layer(axum::middleware::from_fn_with_state(st, csrf_layer))
+        // the extractor refuses a longer body before buffering it
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_PORTAL_BODY))
 }
 
 #[cfg(test)]

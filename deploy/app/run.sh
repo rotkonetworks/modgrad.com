@@ -26,12 +26,18 @@ SSH_HOST="${SSH_HOST:-ssh.modgrad.com}"            # what the sign-in page print
 #            download holds one piece; at most 4 uploads over 1 MiB run at once, 2 per client, the rest
 #            wait 2 s and get 503), so file traffic adds almost nothing; the bodies that are still
 #            buffered (W&B file_stream 16 MiB, graphql 4 MiB, the 2 MiB default) count at most 4 over 1 MiB
-#            at once, and 2 of those parsed at a time (a table or step list parses to ~10-45x its text);
-#            reads build under a 256 MiB budget and their unsent bytes under 96 MiB; MCP tool calls
-#            (8 at once, each holds a whole answer);
-#   rule     MEM = observed idle + 256 MiB (read budget) + 96 MiB (unsent bytes) + 4 x 16 MiB + 2 parsed
-#            bodies (~2 x 100 MiB worst) + slack, which the measured peaks of the load tests (<= ~320 MB
-#            with every budget exercised, docs/design/review-r15.md) sit well inside; round up.
+#            at once; every JSON body is parsed under limits that abort the parse (4,096 rows, 65,536
+#            values and about 12 MiB of tree for the native routes; a board 16 MiB, graphql 32 MiB,
+#            sign-in and account bodies 64 KiB) and under a process-wide parse budget of 128 MiB that
+#            a parse reserves from in proportion to its body (more wait 2 s and get 503), checked after
+#            the credential, not before (review r16); BIG_PARSE (2 at a time) still bounds W&B bodies
+#            over 1 MiB; reads build under a 256 MiB budget and their unsent bytes under 96 MiB; MCP
+#            tool calls (8 at once, each holds a whole answer);
+#   rule     MEM = observed idle + 256 MiB (read budget) + 96 MiB (unsent bytes) + 4 x 16 MiB + 128 MiB
+#            (parse budget) + slack; the budgets are ceilings that do not all fill at once, and the
+#            measured peaks of the load tests (<= ~320 MB with every budget exercised,
+#            docs/design/review-r15.md; <= ~200 MB for the r16 body floods, review-r16.md) sit well
+#            inside; round up.
 # The current host runs 700m. Too low means the kernel OOM-kills the server mid-request (the restart
 # policy brings it back; open streams drop); too high only wastes the host. Raise it with the quota
 # (--quota-account-mb is disk, not memory).

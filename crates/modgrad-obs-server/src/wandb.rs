@@ -727,7 +727,17 @@ async fn graphql(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> R
         Ok(b) => b,
         Err(r) => return r,
     };
-    let Ok(q) = serde_json::from_slice::<Value>(&b) else { return gql_err(StatusCode::BAD_REQUEST, "the body is not a GraphQL JSON request") };
+    // the tree is built under the limits and a reservation, whatever the body's size (review r16:
+    // below 1 MiB it was an unbudgeted `Value`)
+    let _parse = match crate::bounded::reserve(b.len(), &crate::bounded::Limits::GRAPHQL).await {
+        Ok(r) => r,
+        Err(_) => return gql_err(StatusCode::SERVICE_UNAVAILABLE, "modgrad-obs: busy parsing request bodies; retry after a short backoff"),
+    };
+    let q = match crate::bounded::parse_one(&b, &crate::bounded::Limits::GRAPHQL) {
+        Ok(q) => q,
+        Err(crate::bounded::ParseError::Limit(r)) => return gql_err(StatusCode::PAYLOAD_TOO_LARGE, format!("modgrad-obs: {r}")),
+        Err(_) => return gql_err(StatusCode::BAD_REQUEST, "the body is not a GraphQL JSON request"),
+    };
     let op = op_name(&q);
     let v = q.get("variables").cloned().filter(Value::is_object).unwrap_or(json!({}));
     let base = st.base_url(&h);
@@ -777,6 +787,8 @@ async fn file_stream(AxState(st): AxState<AppState>, Path((_entity, project, run
     let res: R<Response> = async {
         let c = caller(&st, &h)?;
         let (b, _permit) = body_of(&h, &body, MAX_STREAM).await?;
+        // its lines are copied out as strings: reserve for them (review r16)
+        let _parse = crate::bounded::reserve(b.len(), &crate::bounded::Limits::LOG).await.map_err(|_| gql_err(StatusCode::SERVICE_UNAVAILABLE, "modgrad-obs: busy parsing request bodies; retry after a short backoff"))?;
         let (_, id) = run_id(&st, &c, Some(&project), &run)?;
         let q: StreamBody = serde_json::from_slice(&b).map_err(|_| gql_err(StatusCode::BAD_REQUEST, "file_stream: the body is not a file_stream JSON object (files: {name: {offset, content: [lines]}})"))?;
         drop(b);

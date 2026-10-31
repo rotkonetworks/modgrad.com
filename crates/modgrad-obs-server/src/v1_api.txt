@@ -58,13 +58,18 @@ Write
       Idempotent: re-sending a row is harmless. Rows are append-only on disk and
       every read merges rows by step, last write wins per (step, key).
       Response: {"run", "created", "dashboard", "rows", "events", "finished", "token"?, "ignored"?}
+      Limits per body (413 when passed; the parse stops at the first): 4096 rows (array elements or
+      NDJSON lines), 65536 values in all, 32 levels of nesting, a string as long as the body (2 MiB), about 12 MiB once
+      parsed (many small objects cost far more than their text). The SDK sends 256 rows or fewer.
+      A token is checked before the body is read: no token, 401, nothing parsed.
 
   POST /api/v1/runs/<id>/text
       Raw log text (e.g. a training script's stdout). Each line is parsed for
       metrics ("step 1250: loss 3.48 acc 7.5%", "iter 100 | loss=2.31 | lr 3e-4",
       "[epoch 2/10] train_loss: 0.45", tqdm postfixes, {'loss': 0.4} dicts).
       A line without a step takes the last step seen in the same body, else "next".
-      ?events=unparsed also stores the lines without metrics as events.
+      ?events=unparsed also stores the lines without metrics as events. A body is stored in batches;
+      a line over 8 KiB is not parsed for metrics (it counts as unparsed).
       ?finish=1 finishes the run after this body (the last batch of a stream).
       Streaming: POST new lines every few seconds (each body whole lines); a
       stepless line at the start of a body gets "next", so print the step on

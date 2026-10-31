@@ -6,12 +6,13 @@
 //! ([`parse_log`], [`parse_text`], [`row_record`]); handlers only call it
 //! and the services, so another transport (HTTP/3, MCP, SSH) reuses it.
 
-use crate::auth::{ANON_PREFIX, AuthedRequest, AuthedResponse};
+use crate::auth::{ANON_PREFIX, Auth, AuthedRequest, AuthedResponse};
+use crate::bounded::{self, Limits, ParseError};
 use crate::http::{ApiError, AppState, parse_item};
 use crate::ingest::IngestRequest;
 use crate::state::{AUTO_STEP, Record};
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State as AxState};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -56,20 +57,54 @@ pub struct LogBody {
 
 const ENVELOPE: [&str; 5] = ["rows", "events", "config", "summary", "finish"];
 
-/// Parse a body: one JSON value, else NDJSON (one value per line).
+/// Parse a body: one JSON value, else NDJSON (one value per line), under [`Limits::LOG`].
 pub fn parse_body(b: &[u8]) -> Result<Value, ApiError> {
-    if b.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Value::Null);
+    parse_body_with(b, &Limits::LOG)
+}
+
+/// [`parse_body`] under `lim`: the first limit the body passes ends the parse with a 413 (review
+/// r16: a body of 131k tiny rows inflated to ~150 MB as a `Value`; see [`crate::bounded`]).
+pub fn parse_body_with(b: &[u8], lim: &Limits) -> Result<Value, ApiError> {
+    bounded::parse_limited(b, lim).map_err(|e| match e {
+        ParseError::Limit(r) => ApiError::Teach { status: StatusCode::PAYLOAD_TOO_LARGE, error: r.to_string(), example: EX_LOG },
+        ParseError::NotUtf8 => bad("the body is not UTF-8 text"),
+        ParseError::Syntax(m) => bad(format!("the body is neither one JSON value nor NDJSON ({m}); for raw log text use POST /api/v1/runs/<id>/text")),
+    })
+}
+
+impl From<bounded::Busy> for ApiError {
+    fn from(_: bounded::Busy) -> ApiError {
+        ApiError::Teach { status: StatusCode::SERVICE_UNAVAILABLE, error: "the server is parsing as many request bodies as it can; retry after a short backoff".into(), example: EX_LOG }
     }
-    if let Ok(v) = serde_json::from_slice::<Value>(b) {
-        return Ok(v);
+}
+
+/// The largest body the native POST routes read (the old `Bytes` default).
+pub const MAX_BODY: usize = 2 << 20;
+/// Bodies of `POST /api/v1/projects` are `{"name": ...}` and nothing else.
+pub const MAX_PROJECT_BODY: usize = 4 << 10;
+
+/// Read a request body, at most `limit` bytes, once the caller has been authorised (review r16:
+/// the `Bytes` extractor read and the handler parsed before any credential was looked at).
+/// A longer `Content-Length` is refused without reading.
+pub(crate) async fn read_body(h: &HeaderMap, body: Body, limit: usize) -> Result<Bytes, ApiError> {
+    let too_big = || ApiError::Teach { status: StatusCode::PAYLOAD_TOO_LARGE, error: format!("the body is at most {} KiB here", limit >> 10), example: EX_LOG };
+    if crate::upload::content_length(h).ok().flatten().is_some_and(|n| n > limit as u64) {
+        return Err(too_big());
     }
-    let text = std::str::from_utf8(b).map_err(|_| bad("the body is not UTF-8 text"))?;
-    let mut rows = Vec::new();
-    for (i, l) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-        rows.push(serde_json::from_str::<Value>(l).map_err(|e| bad(format!("the body is neither one JSON value nor NDJSON (line {}: {e}); for raw log text use POST /api/v1/runs/<id>/text", i + 1)))?);
+    axum::body::to_bytes(body, limit).await.map_err(|e| if e.to_string().contains("length limit") { too_big() } else { bad("the request body ended early or could not be read") })
+}
+
+/// What a write to run `run` needs from the headers and the path alone: a live token that may
+/// write there. Checked before the body is read, so a caller without one never makes the server
+/// buffer or parse anything (review r16, R16-01). `Authed` checks again with the same answer.
+pub(crate) fn preauth(st: &AppState, token: &Option<String>, run: &str) -> Result<(), ApiError> {
+    let cred = st.auth.cred(token.as_deref()).map_err(ApiError::Auth)?;
+    let id = Auth::resolve(run, &cred);
+    st.auth.check(&id, &cred).map_err(ApiError::Auth)?;
+    if !crate::state::valid_run_name(&id) {
+        return Err(ApiError::from_box(Box::new(crate::error::StateError::InvalidRunName(id))));
     }
-    Ok(Value::Array(rows))
+    Ok(())
 }
 
 /// A forgiving number: JSON numbers, bools (0/1), and strings like
@@ -300,6 +335,17 @@ pub fn parse_samples(body: &Value) -> Result<Vec<Record>, ApiError> {
     items.into_iter().map(sample_record).collect()
 }
 
+/// A text line longer than this (after its last `\r`) is not tokenised: it counts as unparsed.
+/// The tokens of a line cost far more than its bytes (review r16).
+pub const MAX_TEXT_LINE: usize = 8 << 10;
+/// A `text` body is stored in batches of at most this many records ...
+pub const TEXT_BATCH_ROWS: usize = 4096;
+/// ... or this many values.
+pub const TEXT_BATCH_LEAVES: usize = 65_536;
+/// What a `text` body reserves from the parse budget: a batch of records (~100 bytes a value)
+/// and a line's tokens, whatever the body's size.
+pub const TEXT_RESERVE: usize = 8 << 20;
+
 /// Line-at-a-time text parsing via [`modgrad_obs::textlog::parse_line`],
 /// for streams (the SSH door) as well as whole bodies ([`parse_text`]).
 /// A line without a step takes the step of the last line that had one,
@@ -424,7 +470,15 @@ fn written(base: &str, a: &AuthedResponse, extra: Value) -> Value {
     v
 }
 
-async fn create(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> ApiResult {
+async fn create(AxState(st): AxState<AppState>, h: HeaderMap, body: Body) -> ApiResult {
+    // a token first (a create names its run in the body, so only the credential can be checked
+    // here; `Authed` checks the name), then the body (review r16)
+    let token = bearer(&h);
+    if !st.auth.dev() && matches!(st.auth.cred(token.as_deref()).map_err(ApiError::Auth)?, crate::auth::Cred::None) {
+        return Err(ApiError::Auth(crate::AuthError::Unauthorized));
+    }
+    let body = read_body(&h, body, MAX_BODY).await?;
+    let _parse = bounded::reserve(body.len(), &Limits::LOG).await?;
     let b = parse_body(&body)?;
     let b = if b.is_null() { json!({}) } else { b };
     let o = b.as_object().ok_or_else(|| ApiError::Teach { status: StatusCode::BAD_REQUEST, error: format!("the create body must be an object {{name?, project?, config?, meta?}}, got {b}"), example: EX_CREATE })?;
@@ -435,7 +489,7 @@ async fn create(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> Ap
         _ => name,
     };
     let req = IngestRequest::CreateRun { name, project, config: o.get("config").cloned().unwrap_or(json!({})), meta: o.get("meta").cloned() };
-    let a = call(&st, &bearer(&h), req).await?;
+    let a = call(&st, &token, req).await?;
     let base = st.base_url(&h);
     let v = written(&base, &a, json!({ "log": format!("{base}/api/v1/runs/{}/log", a.run), "text": format!("{base}/api/v1/runs/{}/text", a.run) }));
     Ok((if a.created { StatusCode::CREATED } else { StatusCode::OK }, axum::Json(v)).into_response())
@@ -445,9 +499,22 @@ pub const EX_PROJECT: &str = r#"curl -X POST "$OBS/api/v1/projects" -d '{"name":
 
 /// `POST /api/v1/projects`, body optional: `{"name": "coldstart"}` makes
 /// `anon-coldstart-<16 hex>` (the random part keeps it unlisted).
-async fn new_project(AxState(st): AxState<AppState>, peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>, h: HeaderMap, body: Bytes) -> ApiResult {
+async fn new_project(AxState(st): AxState<AppState>, peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>, h: HeaderMap, body: Body) -> ApiResult {
     let teach = |e: String| ApiError::Teach { status: StatusCode::BAD_REQUEST, error: e, example: EX_PROJECT };
-    let label = match parse_body(&body)? {
+    // the rate limit needs only the address: a caller already over it is refused before its body is
+    // read or parsed (review r16, R16-01: this route is tokenless, and parsed first). The count is
+    // taken below, once the body is good, so a malformed body is not charged as before.
+    let ip = crate::portal::client_ip(peer.map(|c| c.0), &h);
+    let limited = || ApiError::Teach {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        error: format!("too many new anonymous projects from this address (at most {} an hour); reuse your project token, or sign in for projects of your own", crate::portal::ANON_PER_IP_HOUR),
+        example: EX_PROJECT,
+    };
+    if st.auth.anon_projects() && !st.portal.anon_open(&ip, modgrad_obs::now_unix()) {
+        return Err(limited());
+    }
+    let body = read_body(&h, body, MAX_PROJECT_BODY).await?;
+    let label = match parse_body_with(&body, &Limits::PORTAL)? {
         Value::Null => None,
         Value::Object(o) => match o.iter().find(|(k, _)| k.as_str() != "name") {
             Some((k, _)) => return Err(teach(format!("{k:?} is not a field here; the only one is \"name\" (optional)"))),
@@ -455,12 +522,8 @@ async fn new_project(AxState(st): AxState<AppState>, peer: Option<axum::extract:
         },
         other => return Err(teach(format!("the body is optional; if sent it is {{\"name\": \"...\"}}, got {other}"))),
     };
-    if st.auth.anon_projects() && !st.portal.allow_anon(&crate::portal::client_ip(peer.map(|c| c.0), &h), modgrad_obs::now_unix()) {
-        return Err(ApiError::Teach {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            error: format!("too many new anonymous projects from this address (at most {} an hour); reuse your project token, or sign in for projects of your own", crate::portal::ANON_PER_IP_HOUR),
-            example: EX_PROJECT,
-        });
+    if st.auth.anon_projects() && !st.portal.allow_anon(&ip, modgrad_obs::now_unix()) {
+        return Err(limited());
     }
     let p = st.auth.new_anon_project_named(label.as_deref()).map_err(ApiError::Auth)?;
     let base = st.base_url(&h);
@@ -487,11 +550,15 @@ fn split_action<'a>(path: &'a str, actions: &[&str]) -> Option<(&'a str, &'a str
     (actions.contains(&action) && !run.is_empty()).then_some((run, action))
 }
 
-async fn post_dispatch(AxState(st): AxState<AppState>, Path(path): Path<String>, Query(q): Query<HashMap<String, String>>, h: HeaderMap, body: Bytes) -> ApiResult {
+async fn post_dispatch(AxState(st): AxState<AppState>, Path(path): Path<String>, Query(q): Query<HashMap<String, String>>, h: HeaderMap, body: Body) -> ApiResult {
     let Some((run, action)) = split_action(&path, &["log", "text", "finish", "samples"]) else {
         return Err(ApiError::Teach { status: StatusCode::NOT_FOUND, error: format!("no POST endpoint /api/v1/runs/{path}; the run actions are .../log, .../text, .../samples and .../finish"), example: EX_LOG });
     };
     let token = bearer(&h);
+    // authorise from the headers and the path, then read, then parse under a reservation (review r16)
+    preauth(&st, &token, run)?;
+    let body = read_body(&h, body, MAX_BODY).await?;
+    let _parse = if action == "text" { bounded::reserve_bytes(TEXT_RESERVE).await? } else { bounded::reserve(body.len(), &Limits::LOG).await? };
     let base = st.base_url(&h);
     let mut req_run = run.to_string();
     let mut last: Option<AuthedResponse> = None;
@@ -511,19 +578,49 @@ async fn post_dispatch(AxState(st): AxState<AppState>, Path(path): Path<String>,
     let report = match action {
         "text" => {
             let text = std::str::from_utf8(&body).map_err(|_| ApiError::Teach { status: StatusCode::BAD_REQUEST, error: "the body is not UTF-8 text".into(), example: EX_TEXT })?;
-            let (mut records, lines, unparsed) = parse_text(text);
-            let rows = records.len();
             let keep_unparsed = q.get("events").is_some_and(|v| v == "unparsed");
             let finish = q.get("finish").is_some_and(|v| matches!(v.as_str(), "" | "1" | "true" | "yes"));
-            if keep_unparsed {
-                records.extend(unparsed.iter().map(|l| Record::Event { step: AUTO_STEP, t: None, text: l.chars().take(2000).collect() }));
+            // line by line, sent in batches: a body of 500k one-value lines never holds 500k records
+            // (review r16); a line over MAX_TEXT_LINE is kept as unparsed text, not tokenised
+            let mut parser = TextParser::default();
+            let (mut lines, mut rows, mut unparsed, mut leaves) = (0usize, 0usize, 0usize, 0usize);
+            let mut sample: Vec<String> = Vec::new();
+            let mut batch: Vec<Record> = Vec::new();
+            let mut sent = false;
+            for l in text.lines() {
+                lines += 1;
+                let line = if l.rsplit('\r').next().unwrap_or(l).len() > MAX_TEXT_LINE { TextLine::Unparsed } else { parser.line(l) };
+                match line {
+                    TextLine::Row(r) => {
+                        rows += 1;
+                        leaves += if let Record::Log { items, .. } = &r { items.len() } else { 1 };
+                        batch.push(r);
+                    }
+                    TextLine::Unparsed => {
+                        unparsed += 1;
+                        if sample.len() < 3 {
+                            sample.push(l.chars().take(2000).collect());
+                        }
+                        if keep_unparsed {
+                            leaves += 1;
+                            batch.push(Record::Event { step: AUTO_STEP, t: None, text: l.chars().take(2000).collect() });
+                        }
+                    }
+                    TextLine::Nothing => {}
+                }
+                if batch.len() >= TEXT_BATCH_ROWS || leaves >= TEXT_BATCH_LEAVES {
+                    send(IngestRequest::Rows { run: req_run.clone(), records: std::mem::take(&mut batch) }, &mut req_run).await?;
+                    (sent, leaves) = (true, 0);
+                }
             }
             // always sent, so even a body with no metric lines creates the run
-            send(IngestRequest::Rows { run: req_run.clone(), records }, &mut req_run).await?;
+            if !sent || !batch.is_empty() {
+                send(IngestRequest::Rows { run: req_run.clone(), records: batch }, &mut req_run).await?;
+            }
             if finish {
                 send(IngestRequest::Finish { run: req_run.clone(), summary: Value::Null }, &mut req_run).await?;
             }
-            json!({ "lines": lines, "rows": rows, "unparsed": unparsed.len(), "unparsed_sample": unparsed.iter().take(3).collect::<Vec<_>>(), "unparsed_stored_as_events": keep_unparsed, "finished": finish })
+            json!({ "lines": lines, "rows": rows, "unparsed": unparsed, "unparsed_sample": sample, "unparsed_stored_as_events": keep_unparsed, "finished": finish })
         }
         "samples" => {
             let records = parse_samples(&parse_body(&body)?)?;
@@ -710,7 +807,7 @@ async fn samples(st: &AppState, run: String, q: &HashMap<String, String>) -> Api
 pub const MAX_BOARD: usize = 1 << 20;
 pub const MAX_BOARDS: usize = 200;
 
-async fn put_board(AxState(st): AxState<AppState>, Path(name): Path<String>, h: HeaderMap, body: Bytes) -> ApiResult {
+async fn put_board(AxState(st): AxState<AppState>, Path(name): Path<String>, h: HeaderMap, body: Body) -> ApiResult {
     let teach = |status, error: String| ApiError::Teach { status, error, example: EX_BOARD };
     let Some(dir) = st.boards.clone() else { return Err(teach(StatusCode::NOT_FOUND, "this server does not store boards".into())) };
     if name.contains('/') || !crate::state::valid_run_name(&name) {
@@ -722,10 +819,14 @@ async fn put_board(AxState(st): AxState<AppState>, Path(name): Path<String>, h: 
         crate::auth::Cred::None => return Err(ApiError::Auth(crate::AuthError::Unauthorized)),
         crate::auth::Cred::Run(_) => return Err(ApiError::Auth(crate::AuthError::Forbidden("boards need a project token (obsp_…), not a run token".into()))),
     };
-    if body.len() > MAX_BOARD {
-        return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("a board is at most {} KiB", MAX_BOARD >> 10)));
-    }
-    let b = parse_body(&body)?;
+    // the credential is checked above, from the headers; now the body, at most MAX_BOARD, parsed
+    // under the board limits (depth too, while parsing) and a reservation (review r16)
+    let body = read_body(&h, body, MAX_BOARD).await.map_err(|e| match e {
+        ApiError::Teach { status: StatusCode::PAYLOAD_TOO_LARGE, .. } => teach(StatusCode::PAYLOAD_TOO_LARGE, format!("a board is at most {} KiB", MAX_BOARD >> 10)),
+        e => e,
+    })?;
+    let _parse = bounded::reserve(body.len(), &Limits::BOARD).await?;
+    let b = parse_body_with(&body, &Limits::BOARD)?;
     if !b.is_object() {
         return Err(teach(StatusCode::BAD_REQUEST, format!("a board body is a JSON object, got {}", if b.is_null() { "nothing".into() } else { b.to_string().chars().take(80).collect::<String>() })));
     }

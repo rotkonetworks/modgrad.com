@@ -226,6 +226,24 @@ async fn auth_is_required_and_scoped() {
     assert_eq!(c, StatusCode::PAYLOAD_TOO_LARGE, "a gzip bomb is cut at the limit");
 }
 
+/// Review r16: a GraphQL body under 1 MiB was parsed to an unbudgeted `Value` (many tiny objects
+/// cost ~90x their text). It is parsed under limits now, after the credential: no key, no parse.
+#[tokio::test]
+async fn graphql_bodies_are_parsed_under_limits_after_the_credential() {
+    let a = app("gqllim");
+    let rows = |n: usize| format!("[{}]", vec![r#"{"a":1}"#; n].join(","));
+    let body = |n: usize| format!(r#"{{"query":"query {{ viewer {{ id }} }}","variables":{{"a":{}}}}}"#, rows(n)).into_bytes();
+    // the same body: no key is 401, a key is 413 (the tree would pass its size limit)
+    let (c, _, _) = raw(&a.r, "POST", "/graphql", None, &[], body(140_000)).await;
+    assert_eq!(c, StatusCode::UNAUTHORIZED);
+    let big = body(140_000);
+    let (c, _, b) = raw(&a.r, "POST", "/graphql", Some(basic(&a.p)), &[], big).await;
+    assert_eq!(c, StatusCode::PAYLOAD_TOO_LARGE, "{}", String::from_utf8_lossy(&b));
+    // a request of ordinary size is served as before
+    let (c, r) = gql(&a, &a.p, "Viewer", json!({ "rows": (0..500).map(|i| json!({ "i": i })).collect::<Vec<_>>() })).await;
+    assert_eq!(c, StatusCode::OK, "{r}");
+}
+
 /// A 2x3 RGB PNG.
 fn png_bytes() -> Vec<u8> {
     let mut out = Vec::new();

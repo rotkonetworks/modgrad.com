@@ -293,7 +293,23 @@ fn step_of(v: &Value) -> Result<u64, ApiError> {
 
 // ------------------------------------------------------------ ingest routes
 
-async fn create_run(AxState(st): AxState<AppState>, axum::Json(b): axum::Json<Value>) -> ApiResult {
+/// A JSON body for the `--dev` routes, read and parsed under the bounds of [`crate::bounded`]
+/// (review r16: `Json<Value>` built any tree up to 2 MiB). An empty body is `Null`. The
+/// reservation lives as long as the handler.
+struct Lim(Value, crate::bounded::Reservation);
+
+#[axum::async_trait]
+impl axum::extract::FromRequest<AppState> for Lim {
+    type Rejection = ApiError;
+    async fn from_request(req: axum::extract::Request, _: &AppState) -> Result<Lim, ApiError> {
+        let (parts, body) = req.into_parts();
+        let bytes = crate::v1::read_body(&parts.headers, body, crate::v1::MAX_BODY).await?;
+        let r = crate::bounded::reserve(bytes.len(), &crate::bounded::Limits::DEV).await?;
+        Ok(Lim(crate::v1::parse_body_with(&bytes, &crate::bounded::Limits::DEV)?, r))
+    }
+}
+
+async fn create_run(AxState(st): AxState<AppState>, Lim(b, _parse): Lim) -> ApiResult {
     let name = b["name"].as_str().ok_or_else(|| ApiError::Bad("name required".into()))?.to_string();
     let project = b["project"].as_str().map(String::from);
     match ingest(&st, IngestRequest::CreateRun { name, project, config: b.get("config").cloned().unwrap_or(Value::Null), meta: b.get("meta").cloned() }).await? {
@@ -310,7 +326,7 @@ fn log_request(run: &str, b: &Value) -> Result<IngestRequest, ApiError> {
 
 /// Body: one `{step, t?, items}` or an array of them. An array is sent as
 /// concurrent requests so the batch layer can group them into one append.
-async fn log(AxState(st): AxState<AppState>, Path(run): Path<String>, axum::Json(b): axum::Json<Value>) -> ApiResult {
+async fn log(AxState(st): AxState<AppState>, Path(run): Path<String>, Lim(b, _parse): Lim) -> ApiResult {
     let bodies: Vec<Value> = match b {
         Value::Array(a) => a,
         one => vec![one],
@@ -329,7 +345,7 @@ async fn log(AxState(st): AxState<AppState>, Path(run): Path<String>, axum::Json
     ok_json(json!({ "accepted": n }))
 }
 
-async fn log_array(AxState(st): AxState<AppState>, Path(run): Path<String>, axum::Json(b): axum::Json<Value>) -> ApiResult {
+async fn log_array(AxState(st): AxState<AppState>, Path(run): Path<String>, Lim(b, _parse): Lim) -> ApiResult {
     let shape: Vec<usize> = serde_json::from_value(b["shape"].clone()).map_err(|e| ApiError::Bad(format!("shape: {e}")))?;
     let labels = match b.get("labels") {
         Some(l) if !l.is_null() => Some(parse_data(l)?),
@@ -349,14 +365,14 @@ async fn log_array(AxState(st): AxState<AppState>, Path(run): Path<String>, axum
     ok_json(json!({ "accepted": 1 }))
 }
 
-async fn event(AxState(st): AxState<AppState>, Path(run): Path<String>, axum::Json(b): axum::Json<Value>) -> ApiResult {
+async fn event(AxState(st): AxState<AppState>, Path(run): Path<String>, Lim(b, _parse): Lim) -> ApiResult {
     let text = b["text"].as_str().ok_or_else(|| ApiError::Bad("text required".into()))?.to_string();
     ingest(&st, IngestRequest::Event { run, step: step_of(&b)?, t: opt_t(&b), text }).await?;
     ok_json(json!({ "accepted": 1 }))
 }
 
-async fn finish(AxState(st): AxState<AppState>, Path(run): Path<String>, body: Option<axum::Json<Value>>) -> ApiResult {
-    let summary = body.map(|b| b.0.get("summary").cloned().unwrap_or(Value::Null)).unwrap_or(Value::Null);
+async fn finish(AxState(st): AxState<AppState>, Path(run): Path<String>, Lim(body, _parse): Lim) -> ApiResult {
+    let summary = body.get("summary").cloned().unwrap_or(Value::Null);
     ingest(&st, IngestRequest::Finish { run, summary }).await?;
     ok_json(json!({ "finished": true }))
 }

@@ -9,6 +9,11 @@
 //! in one pass. What still reads whole files (a keyless history, an index
 //! entry) is charged to a process-wide byte budget ([`LOAD_BUDGET_BYTES`]),
 //! so concurrent reads cannot add up past the memory limit.
+//!
+//! Review r13: a history read is charged what it holds as it grows (the slots, the dense
+//! cells, the answer), not by a clamp on the file size; its permit rides on the returned block
+//! ([`Hold`]) and on the response bytes, so it is held until the body is sent; index entries and
+//! sample windows are bytes, never `Value` trees.
 
 use crate::error::ReadError;
 use crate::state::{RunCommit, Snapshot};
@@ -55,6 +60,34 @@ pub struct HistoryBlock {
     /// Every metric key the run has (for telling a caller which asked-for
     /// keys do not exist).
     pub known: Vec<String>,
+    /// The read-budget bytes this block was charged. Held for as long as the block lives, so a
+    /// caller that builds its answer from the columns is still inside the budget (review r13:
+    /// the permit was dropped when `serve` returned, before the JSON was built).
+    pub hold: Hold,
+}
+
+/// A shared [`Permit`] that compares equal to any other (it is not data).
+#[derive(Debug, Clone, Default)]
+pub struct Hold(#[allow(dead_code)] Option<Arc<Permit<'static>>>);
+
+impl PartialEq for Hold {
+    fn eq(&self, _: &Hold) -> bool {
+        true
+    }
+}
+
+impl Hold {
+    /// Response bytes that keep the permit until the last reference to them is dropped, i.e.
+    /// until the server has finished sending them (review r13).
+    pub fn bytes(&self, body: Vec<u8>) -> axum::body::Bytes {
+        struct Owned(Vec<u8>, #[allow(dead_code)] Hold);
+        impl AsRef<[u8]> for Owned {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        axum::body::Bytes::from_owner(Owned(body, self.clone()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,13 +106,15 @@ pub struct ArrayBlock {
 
 #[derive(Debug, Clone)]
 pub enum ReadResponse {
-    Runs(Vec<Value>),
+    /// Serialised index entries (review r13: bytes, never trees). At most [`LISTING_BYTES`] of them.
+    Runs(Vec<Arc<str>>),
     Config(Value),
     Summary(Option<Value>),
     History(HistoryBlock),
     Arrays { key: String, blocks: Vec<ArrayBlock> },
     Events(Vec<Value>),
-    Samples(Value),
+    /// The answer as JSON text, with the permit it was built under.
+    Samples { json: Vec<u8>, hold: Hold },
 }
 
 #[derive(Clone)]
@@ -115,6 +150,7 @@ pub const LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// A byte budget shared by blocking readers: `acquire` waits (on a blocking
 /// thread, never an async worker) until its bytes are free or the wait ends.
+#[derive(Debug)]
 pub struct Budget {
     free: std::sync::Mutex<u64>,
     freed: std::sync::Condvar,
@@ -122,6 +158,7 @@ pub struct Budget {
 }
 
 /// Bytes held from a [`Budget`]; returned on drop.
+#[derive(Debug)]
 pub struct Permit<'a> {
     budget: &'a Budget,
     bytes: u64,
@@ -140,10 +177,13 @@ impl Budget {
     pub fn acquire(&self, bytes: u64, wait: std::time::Duration) -> Result<Permit<'_>, ReadError> {
         self.acquire_exact(self.charge(bytes), wait)
     }
-    /// As [`Budget::acquire`] but charging `need` unclamped (at most the whole budget):
-    /// for a read whose memory grows with the file.
+    /// As [`Budget::acquire`] but charging `need` unclamped: for a read whose memory grows with
+    /// the file. A `need` over the whole budget can never be served, at any concurrency, so it
+    /// is refused (review r13: it was clamped to the budget and let through).
     pub fn acquire_exact(&self, need: u64, wait: std::time::Duration) -> Result<Permit<'_>, ReadError> {
-        let need = need.min(self.total);
+        if need > self.total {
+            return Err(ReadError::Estimate { bytes: need, cap: self.total });
+        }
         let deadline = std::time::Instant::now() + wait;
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
         while *free < need {
@@ -158,6 +198,28 @@ impl Budget {
     }
     pub fn available(&self) -> u64 {
         *self.free.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Permit<'_> {
+    /// Bytes held now.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    /// Charge `extra` more bytes, at once or not at all: it never waits, so two reads that each
+    /// hold part of the budget cannot wait on each other. A read that cannot grow is turned
+    /// away with 503 (`Busy`), or 413 (`Estimate`) when it could never fit.
+    pub fn grow(&mut self, extra: u64) -> Result<(), ReadError> {
+        if self.bytes.saturating_add(extra) > self.budget.total {
+            return Err(ReadError::Estimate { bytes: self.bytes.saturating_add(extra), cap: self.budget.total });
+        }
+        let mut free = self.budget.free.lock().unwrap_or_else(|e| e.into_inner());
+        if *free < extra {
+            return Err(ReadError::Busy);
+        }
+        *free -= extra;
+        self.bytes += extra;
+        Ok(())
     }
 }
 
@@ -180,10 +242,6 @@ fn hold_all(bytes: u64) -> Result<Permit<'static>, ReadError> {
     LOADS.acquire_exact(bytes, LOAD_WAIT)
 }
 
-fn size_of(c: &RunCommit, file: &str) -> u64 {
-    std::fs::metadata(c.dir.join(file)).map_or(0, |m| m.len())
-}
-
 fn commit<'a>(snap: &'a Snapshot, run: &str) -> Result<&'a RunCommit, ReadError> {
     snap.runs.get(run).ok_or_else(|| ReadError::UnknownRun(run.to_string()))
 }
@@ -192,9 +250,9 @@ fn commit<'a>(snap: &'a Snapshot, run: &str) -> Result<&'a RunCommit, ReadError>
 /// lengths, finished flag, config/summary/samples sizes and times. Building
 /// one streams the whole run (review r12: counting, no load), so a listing must
 /// not rebuild unchanged runs on every request (review r3b).
-fn index_entry(name: &str, c: &RunCommit) -> Result<Value, ReadError> {
+fn index_entry(name: &str, c: &RunCommit) -> Result<Arc<str>, ReadError> {
     type Key = ([u64; 3], bool, [Option<(u64, std::time::SystemTime)>; 3]);
-    type Cache = std::collections::HashMap<std::path::PathBuf, (Key, std::sync::Arc<Value>, usize)>;
+    type Cache = std::collections::HashMap<std::path::PathBuf, (Key, std::sync::Arc<str>, usize)>;
     // keyed by the run's directory: several servers in one process (tests) never share an entry
     static CACHE: std::sync::OnceLock<std::sync::Mutex<(Cache, usize)>> = std::sync::OnceLock::new();
     // one build per run at a time: concurrent misses wait for it instead of each building (review r11)
@@ -202,7 +260,7 @@ fn index_entry(name: &str, c: &RunCommit) -> Result<Value, ReadError> {
     let stamp = |f: &str| std::fs::metadata(c.dir.join(f)).ok().and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
     let key: Key = (c.committed, c.finished, [stamp("config.json"), stamp("summary.json"), stamp("samples.jsonl")]);
     let cache = CACHE.get_or_init(Default::default);
-    let hit = || cache.lock().unwrap_or_else(|e| e.into_inner()).0.get(&c.dir).filter(|(k, _, _)| *k == key).map(|(_, v, _)| (**v).clone());
+    let hit = || cache.lock().unwrap_or_else(|e| e.into_inner()).0.get(&c.dir).filter(|(k, _, _)| *k == key).map(|(_, v, _)| v.clone());
     if let Some(v) = hit() {
         return Ok(v);
     }
@@ -218,7 +276,10 @@ fn index_entry(name: &str, c: &RunCommit) -> Result<Value, ReadError> {
     let source = modgrad_obs::export::source_of(&rd, Some(name));
     let mut entry = modgrad_obs::export::build_entry_streaming(&rd, Some(c.committed), &rel, &source)?;
     entry["n_samples"] = serde_json::json!(modgrad_obs::count_samples(&c.dir));
-    let size = serde_json::to_vec(&entry).map_or(0, |b| b.len());
+    // kept as the text it is served as; the tree above is dropped before the cache is touched
+    let text: Arc<str> = serde_json::to_string(&entry).map_err(|e| ReadError::Join(e.to_string()))?.into();
+    drop(entry);
+    let size = text.len();
     let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
     let (m, bytes) = &mut *g;
     // bounded by bytes, not entries (review r11: entries of 10k array keys each)
@@ -234,14 +295,18 @@ fn index_entry(name: &str, c: &RunCommit) -> Result<Value, ReadError> {
                 *bytes -= n;
             }
         }
-        m.insert(c.dir.clone(), (key, std::sync::Arc::new(entry.clone()), size));
+        m.insert(c.dir.clone(), (key, text.clone(), size));
         *bytes += size;
     }
-    Ok(entry)
+    Ok(text)
 }
 
 /// Values one history read may build (keys x rows).
 pub const MAX_HISTORY_CELLS: usize = 4_000_000;
+
+/// Most bytes of index entries one listing returns (review r13: 10 MB of runs made 1.18 GB of
+/// trees). A listing that reaches it stops; `total` in the answer says how many there are.
+pub const LISTING_BYTES: usize = 8 << 20;
 
 /// Bytes of index entries kept in memory.
 const INDEX_CACHE_BYTES: usize = 64 << 20;
@@ -253,9 +318,15 @@ fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
                 Some(ids) => ids.iter().filter(|n| snap.runs.contains_key(*n)).collect(),
                 None => snap.runs.keys().filter(|n| filter.as_deref().is_none_or(|f| n.contains(f))).collect(),
             };
-            let mut out = Vec::with_capacity(names.len());
+            let (mut out, mut bytes) = (Vec::with_capacity(names.len().min(1024)), 0usize);
             for name in names {
-                out.push(index_entry(name, &snap.runs[name])?);
+                // one listing is bounded in bytes, not only in runs (review r13)
+                if bytes >= LISTING_BYTES {
+                    break;
+                }
+                let e = index_entry(name, &snap.runs[name])?;
+                bytes += e.len();
+                out.push(e);
             }
             Ok(ReadResponse::Runs(out))
         }
@@ -289,8 +360,10 @@ fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
         }
         ReadRequest::Samples { run, range, key, limit } => {
             let c = commit(snap, &run)?;
-            let _held = hold(size_of(c, modgrad_obs::SAMPLES_FILE))?;
-            Ok(ReadResponse::Samples(modgrad_obs::stream::samples_window(&c.dir.join(modgrad_obs::SAMPLES_FILE), range, key.as_deref(), limit)?))
+            // the kept lines, a copy of them in the answer, and the step and key lists: not the file
+            let held = hold_all(2 * modgrad_obs::stream::MAX_SAMPLE_WINDOW_BYTES as u64 + (8 << 20))?;
+            let json = modgrad_obs::stream::samples_window(&c.dir.join(modgrad_obs::SAMPLES_FILE), range, key.as_deref(), limit)?;
+            Ok(ReadResponse::Samples { json, hold: Hold(Some(Arc::new(held))) })
         }
         ReadRequest::Events(run) => {
             let c = commit(snap, &run)?;
@@ -317,10 +390,34 @@ fn has_array_key(c: &RunCommit, key: &str) -> Result<bool, ReadError> {
     Ok(found)
 }
 
+/// Distinct steps in range one history read holds (review r13: 3.2M cost about 200 MB a read).
+pub const MAX_DISTINCT_STEPS: usize = 2_000_000;
+
+/// Most bytes one growth of a scan's charge takes.
+const MAX_GROW: u64 = 64 << 20;
+
+/// Dense cells (distinct steps x wanted keys) a scan holds as `f64`.
+const MAX_DENSE_CELLS: usize = 2 * MAX_HISTORY_CELLS;
+
+/// Distinct keys a scan remembers (a name is kept once, wanted or not).
+const MAX_SCAN_KEYS: usize = 65_536;
+
+/// Bytes per distinct step a scan holds: the slot map entry, the step, `t` and a flag.
+const STEP_BYTES: u64 = 56;
+
+/// Memory a history scan holds (review r13): the base, a slot per distinct step (the slot map,
+/// the step, `t` and a flag), a dense `f64` cell per step x wanted key, and the names of the
+/// keys it has seen. Charged as the scan grows ([`Permit::grow`]), from counts it has, not from a
+/// guess at the file: a 33 MB file of 33 fat rows costs little, one of 2M thin rows costs 100 MB.
+fn scan_cost(steps: usize, dense_cells: usize, keys: usize) -> u64 {
+    (1 << 20) + steps as u64 * STEP_BYTES + dense_cells as u64 * 8 + keys as u64 * 96
+}
+
 /// A history read: rows with `range.start <= step < range.end`, every
 /// `stride`-th (last kept), of `keys` (empty = all). Streams the file once;
 /// keeps one column per asked-for key and the steps, never a row's other
-/// keys (review r12).
+/// keys (review r12). Charged by [`history_estimate`] and the permit rides on the returned
+/// block (review r13).
 fn history(c: &RunCommit, keys: Vec<String>, range: Range<u64>, stride: usize) -> Result<HistoryBlock, ReadError> {
     use std::collections::{HashMap, HashSet};
     let keyless = keys.is_empty();
@@ -328,9 +425,9 @@ fn history(c: &RunCommit, keys: Vec<String>, range: Range<u64>, stride: usize) -
     if keyless && c.committed[0] > MAX_LOAD_BYTES {
         return Err(ReadError::LoadTooLarge { bytes: c.committed[0], cap: MAX_LOAD_BYTES });
     }
-    let _held = hold(c.committed[0])?;
     // de-duplicated and capped here, so every caller (v1, the W&B door, MCP) gets it (review r10)
     let asked: Vec<String> = keys.into_iter().take(crate::http::MAX_HISTORY_KEYS * 4).collect();
+    let mut held = hold_all(1 << 20)?;
     let want: HashSet<&str> = asked.iter().map(String::as_str).collect();
 
     // every key of the run (a name is stored once), a column for the wanted ones, a slot per distinct step in range
@@ -339,32 +436,24 @@ fn history(c: &RunCommit, keys: Vec<String>, range: Range<u64>, stride: usize) -
     let mut cols: Vec<Vec<f64>> = Vec::new();
     let (mut slot_of, mut steps, mut ts, mut has): (HashMap<u64, usize>, Vec<u64>, Vec<f64>, Vec<bool>) = Default::default();
     let mut live_cols = 0usize;
+    let mut row_ids: Vec<usize> = Vec::new();
     let mut refused: Option<ReadError> = None;
     modgrad_obs::stream::scan_metrics(&c.dir.join("metrics.jsonl"), Some(c.committed[0]), &MetricSel::All, |step, t, cells| {
         if refused.is_some() {
             return;
         }
-        let slot = if range.contains(&step) {
-            let n = steps.len();
-            let s = *slot_of.entry(step).or_insert(n);
-            if s == n {
-                steps.push(step);
-                ts.push(t);
-                has.push(false);
-                if steps.len() > MAX_HISTORY_CELLS {
-                    refused = Some(ReadError::TooLarge { cells: steps.len(), cap: MAX_HISTORY_CELLS });
-                    return;
-                }
-            }
-            ts[s] = t;
-            Some(s)
-        } else {
-            None
-        };
-        for (k, v) in cells {
+        // 1. register this row's keys, so the bound below sees the columns the row adds
+        //    *before* any column is grown to the current step (review r13: one wide row after
+        //    many narrow ones resized every new column to every step first)
+        row_ids.clear();
+        for (k, _) in cells {
             let id = match ids.get(&**k) {
                 Some(&i) => i,
                 None => {
+                    if ids.len() >= MAX_SCAN_KEYS {
+                        refused = Some(ReadError::TooLarge { cells: ids.len(), cap: MAX_SCAN_KEYS });
+                        return;
+                    }
                     let w = keyless || want.contains(&**k);
                     ids.insert(k.to_string(), wanted.len());
                     wanted.push(w);
@@ -373,18 +462,55 @@ fn history(c: &RunCommit, keys: Vec<String>, range: Range<u64>, stride: usize) -
                     wanted.len() - 1
                 }
             };
-            if let (Some(s), true) = (slot, wanted[id]) {
-                let col = &mut cols[id];
-                if col.len() <= s {
-                    col.resize(s + 1, f64::NAN);
-                }
-                col[s] = *v;
-                has[s] = true;
+            row_ids.push(id);
+        }
+        // 2. the slot of this row's step, if it is in range
+        let in_range = range.contains(&step);
+        let new_step = in_range && !slot_of.contains_key(&step);
+        let rows_after = steps.len() + usize::from(new_step);
+        if rows_after > MAX_DISTINCT_STEPS {
+            refused = Some(ReadError::TooManySteps { steps: rows_after, cap: MAX_DISTINCT_STEPS });
+            return;
+        }
+        // the columns are dense: steps x wanted keys, held until the answer is built. Checked
+        // with this row's new keys and step counted, before anything grows
+        if rows_after.saturating_mul(live_cols) > MAX_DENSE_CELLS {
+            refused = Some(ReadError::TooLarge { cells: rows_after.saturating_mul(live_cols), cap: MAX_DENSE_CELLS });
+            return;
+        }
+        let slot = if in_range {
+            let n = steps.len();
+            let s = *slot_of.entry(step).or_insert(n);
+            if s == n {
+                steps.push(step);
+                ts.push(t);
+                has.push(false);
+            }
+            ts[s] = t;
+            Some(s)
+        } else {
+            None
+        };
+        // 3. charge what the scan now holds (grown by a quarter at a time, so rarely)
+        let need = scan_cost(steps.len(), steps.len().saturating_mul(live_cols), ids.len());
+        if need > held.bytes() {
+            if let Err(e) = held.grow((need - held.bytes()).max(held.bytes() / 4).min(MAX_GROW)) {
+                refused = Some(e);
+                return;
             }
         }
-        // the columns are dense: steps x wanted keys, held until the answer is built
-        if steps.len().saturating_mul(live_cols) > 2 * MAX_HISTORY_CELLS {
-            refused = Some(ReadError::TooLarge { cells: steps.len().saturating_mul(live_cols), cap: 2 * MAX_HISTORY_CELLS });
+        // 4. the values
+        if let Some(s) = slot {
+            for (&id, (_, v)) in row_ids.iter().zip(cells) {
+                if wanted[id] {
+                    let col = &mut cols[id];
+                    if col.len() <= s {
+                        col.resize(s + 1, f64::NAN);
+                    }
+                    col[s] = *v;
+                    has[s] = true;
+                }
+            }
         }
     })?;
     if let Some(e) = refused {
@@ -414,6 +540,9 @@ fn history(c: &RunCommit, keys: Vec<String>, range: Range<u64>, stride: usize) -
     if cells > MAX_HISTORY_CELLS {
         return Err(ReadError::TooLarge { cells, cap: MAX_HISTORY_CELLS });
     }
+    // the answer: its columns now, about 24 bytes of JSON per cell later
+    let out_cost = (cells as u64) * (8 + 24) + pick.len() as u64 * 16;
+    held.grow(out_cost)?;
     let columns = keys
         .iter()
         .map(|k| {
@@ -421,7 +550,7 @@ fn history(c: &RunCommit, keys: Vec<String>, range: Range<u64>, stride: usize) -
             (k.clone(), pick.iter().map(|&s| col.get(s).copied().unwrap_or(f64::NAN)).collect())
         })
         .collect();
-    Ok(HistoryBlock { steps: pick.iter().map(|&s| steps[s]).collect(), t: pick.iter().map(|&s| ts[s]).collect(), columns, known })
+    Ok(HistoryBlock { steps: pick.iter().map(|&s| steps[s]).collect(), t: pick.iter().map(|&s| ts[s]).collect(), columns, known, hold: Hold(Some(Arc::new(held))) })
 }
 
 impl tower::Service<ReadRequest> for ReadState {

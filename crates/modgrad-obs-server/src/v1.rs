@@ -696,7 +696,7 @@ async fn samples(st: &AppState, run: String, q: &HashMap<String, String>) -> Api
     let p = |k: &str, d: u64| q.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
     let req = ReadRequest::Samples { run, range: p("from", 0)..p("to", u64::MAX), key: q.get("key").filter(|k| !k.is_empty()).cloned(), limit: p("limit", 5000).clamp(1, 100_000) as usize };
     match st.read.clone().oneshot(req).await.map_err(ApiError::Read)? {
-        ReadResponse::Samples(v) => Ok(axum::Json(v).into_response()),
+        ReadResponse::Samples { json, hold } => Ok(([(header::CONTENT_TYPE, "application/json")], hold.bytes(json)).into_response()),
         _ => Err(ApiError::NotFound),
     }
 }

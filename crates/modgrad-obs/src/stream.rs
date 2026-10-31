@@ -112,14 +112,22 @@ pub fn scan_events(path: &Path, limit: Option<u64>, mut f: impl FnMut(u64, f64, 
 
 // ----------------------------------------------------------------- samples
 
-/// Most bytes of sample lines [`samples_window`] keeps for the window.
-pub const MAX_SAMPLE_WINDOW_BYTES: usize = 64 << 20;
+/// Most bytes of sample lines [`samples_window`] keeps for the window (review r13: 64 MiB was
+/// 64 MiB held per read).
+pub const MAX_SAMPLE_WINDOW_BYTES: usize = 16 << 20;
+
+/// Most distinct steps and keys [`samples_window`] lists (a run of a million samples listed a
+/// million steps).
+pub const MAX_SAMPLE_LISTED: usize = 100_000;
 
 /// [`crate::export::samples_json`] over `path` without loading it: every
 /// line is read once for `steps`, `keys` and `n`, and only the newest
 /// `limit` matching lines (at most [`MAX_SAMPLE_WINDOW_BYTES`] of them) are
-/// kept and parsed (review r12).
-pub fn samples_window(path: &Path, range: Range<u64>, key: Option<&str>, limit: usize) -> io::Result<Value> {
+/// kept (review r12). The answer is JSON text built from the kept lines as they are
+/// (review r13: they were parsed into trees, and a `meta` of a million zeros was 2 MB on disk and
+/// 32 MB parsed). A line is valid JSON when [`parse_sample_head`] accepts it, which also drops
+/// lines whose `meta` is over its limits.
+pub fn samples_window(path: &Path, range: Range<u64>, key: Option<&str>, limit: usize) -> io::Result<Vec<u8>> {
     let (mut steps, mut keys) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::<String>::new());
     let (mut n, mut kept_bytes) = (0usize, 0usize);
     let mut keep: VecDeque<String> = VecDeque::new();
@@ -128,10 +136,12 @@ pub fn samples_window(path: &Path, range: Range<u64>, key: Option<&str>, limit: 
             let Some((step, k)) = parse_sample_head(line) else { return false };
             n += 1;
             if let Some(s) = step {
-                steps.insert(s);
+                if steps.len() < MAX_SAMPLE_LISTED || steps.contains(&s) {
+                    steps.insert(s);
+                }
             }
             if let Some(k) = k.as_deref() {
-                if !keys.contains(k) {
+                if keys.len() < MAX_SAMPLE_LISTED && !keys.contains(k) {
                     keys.insert(k.to_string());
                 }
             }
@@ -148,8 +158,20 @@ pub fn samples_window(path: &Path, range: Range<u64>, key: Option<&str>, limit: 
             true
         })
     })?;
-    let samples: Vec<Value> = keep.iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
-    Ok(serde_json::json!({ "samples": samples, "steps": steps, "keys": keys, "n": n }))
+    let mut out = Vec::with_capacity(kept_bytes + 64 + 12 * (steps.len() + keys.len()));
+    out.extend_from_slice(b"{\"samples\":[");
+    for (i, l) in keep.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(l.as_bytes());
+    }
+    out.extend_from_slice(b"],\"steps\":");
+    serde_json::to_writer(&mut out, &steps).map_err(io::Error::other)?;
+    out.extend_from_slice(b",\"keys\":");
+    serde_json::to_writer(&mut out, &keys).map_err(io::Error::other)?;
+    out.extend_from_slice(format!(",\"n\":{n}}}").as_bytes());
+    Ok(out)
 }
 
 /// Number of complete samples (newline count of `path`), streamed.
@@ -380,7 +402,8 @@ mod tests {
         let _ = std::fs::OpenOptions::new().append(true).open(dir.join(crate::SAMPLES_FILE)).map(|mut f| std::io::Write::write_all(&mut f, b"junk\n{\"nostep\":1}\n[1]\n{\"step\":40")).unwrap();
         let all = crate::read_samples(&dir).unwrap();
         for (range, key, limit) in [(0..u64::MAX, None, 5000), (10..30, Some("eval"), 1), (0..u64::MAX, Some("train"), 3), (5..6, None, 10), (0..u64::MAX, None, 0)] {
-            assert_eq!(samples_window(&dir.join(crate::SAMPLES_FILE), range.clone(), key, limit).unwrap(), crate::export::samples_json(&all, range, key, limit));
+            let got: Value = serde_json::from_slice(&samples_window(&dir.join(crate::SAMPLES_FILE), range.clone(), key, limit).unwrap()).unwrap();
+            assert_eq!(got, crate::export::samples_json(&all, range, key, limit));
         }
         assert_eq!(crate::count_samples(&dir), 11);
     }

@@ -229,7 +229,8 @@ impl Live {
 
     async fn entry(&self, run: &str) -> Option<Value> {
         match self.read.clone().oneshot(ReadRequest::ListRuns { filter: None, only: Some(vec![run.to_string()]) }).await {
-            Ok(ReadResponse::Runs(v)) => v.into_iter().find(|e| e["id"] == run),
+            // one entry, so one tree (review r13)
+            Ok(ReadResponse::Runs(v)) => v.first().and_then(|e| serde_json::from_str::<Value>(e).ok()).filter(|e| e["id"] == run),
             _ => None,
         }
     }

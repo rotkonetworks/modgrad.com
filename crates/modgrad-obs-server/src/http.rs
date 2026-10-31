@@ -135,7 +135,7 @@ impl IntoResponse for ApiError {
             ApiError::Auth(e @ AuthError::Quota(_)) => (StatusCode::PAYLOAD_TOO_LARGE, e.to_string(), EX_START),
             ApiError::Auth(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), EX_LOG),
             ApiError::Read(e @ (ReadError::UnknownRun(_) | ReadError::UnknownKey { .. })) => (StatusCode::NOT_FOUND, e.to_string(), EX_READ),
-            ApiError::Read(e @ (ReadError::TooLarge { .. } | ReadError::LoadTooLarge { .. })) => (StatusCode::PAYLOAD_TOO_LARGE, e.to_string(), EX_READ),
+            ApiError::Read(e @ (ReadError::TooLarge { .. } | ReadError::LoadTooLarge { .. } | ReadError::Estimate { .. } | ReadError::TooManySteps { .. })) => (StatusCode::PAYLOAD_TOO_LARGE, e.to_string(), EX_READ),
             ApiError::Read(e @ ReadError::Busy) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string(), EX_READ),
             ApiError::Read(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string(), EX_READ),
             ApiError::Ingest(e @ IngestError::State(S::UnknownRun(_))) => (StatusCode::NOT_FOUND, e.to_string(), EX_LOG),
@@ -188,12 +188,63 @@ fn wants_frames(h: &HeaderMap) -> bool {
     h.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains(wire::CONTENT_TYPE))
 }
 
-fn frames_response(bytes: Vec<u8>) -> Response {
+fn frames_response(bytes: impl Into<axum::body::Bytes>) -> Response {
+    let bytes: axum::body::Bytes = bytes.into();
     ([(header::CONTENT_TYPE, wire::CONTENT_TYPE)], bytes).into_response()
 }
 
-fn jnum(x: f64) -> Value {
-    if x.is_finite() { json!(x) } else { Value::Null }
+/// `[f64]` as a JSON array with `null` for NaN/inf, serialised straight to the output: no
+/// `Value` per cell (review r13: the columns were built as trees after the permit was dropped).
+pub(crate) struct Nums<'a>(pub &'a [f64]);
+
+impl serde::Serialize for Nums<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(Some(self.0.len()))?;
+        for &x in self.0 {
+            if x.is_finite() {
+                seq.serialize_element(&x)?;
+            } else {
+                seq.serialize_element(&())?;
+            }
+        }
+        seq.end()
+    }
+}
+
+/// `{key: [..]}` over a history block's columns.
+struct Columns<'a>(&'a [(String, Vec<f64>)]);
+
+impl serde::Serialize for Columns<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(self.0.len()))?;
+        for (k, c) in self.0 {
+            m.serialize_entry(k, &Nums(c))?;
+        }
+        m.end()
+    }
+}
+
+#[derive(serde::Serialize)]
+struct HistoryOut<'a> {
+    run: &'a str,
+    steps: &'a [u64],
+    t: Nums<'a>,
+    columns: Columns<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unknown_keys: Option<&'a [&'a str]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keys: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+/// A JSON body of `v`, whose bytes keep `hold` (the read-budget permit) until they are sent.
+fn held_json<T: serde::Serialize>(v: &T, cells: usize, hold: &crate::read::Hold) -> ApiResult {
+    let mut buf = Vec::with_capacity(cells.saturating_mul(12).min(64 << 20));
+    serde_json::to_writer(&mut buf, v).map_err(|e| ApiError::Bad(e.to_string()))?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], hold.bytes(buf)).into_response())
 }
 
 /// JSON item -> [`Item`]: a number, `{"histogram":{"edges","counts"}}`,
@@ -373,9 +424,22 @@ pub(crate) async fn index(AxState(st): AxState<AppState>, Query(q): Query<HashMa
         ids.truncate(cap);
         ids.sort();
     }
+    let asked = ids.len();
     match read(&st, ReadRequest::ListRuns { filter: None, only: Some(ids) }).await? {
         ReadResponse::Runs(runs) => {
-            ok_json(json!({ "generated_unix": modgrad_obs::now_unix(), "runs": runs, "total": total, "errors": [], "server": true, "project": project, "dev": st.auth.dev() }))
+            // the entries are spliced in as the text they were cached as (review r13)
+            let rest = json!({ "generated_unix": modgrad_obs::now_unix(), "total": total, "truncated": runs.len() < asked, "errors": [], "server": true, "project": project, "dev": st.auth.dev() }).to_string();
+            let mut body = String::with_capacity(runs.iter().map(|r| r.len() + 1).sum::<usize>() + rest.len() + 16);
+            body.push_str("{\"runs\":[");
+            for (i, r) in runs.iter().enumerate() {
+                if i > 0 {
+                    body.push(',');
+                }
+                body.push_str(r);
+            }
+            body.push_str("],");
+            body.push_str(&rest[1..]);
+            Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
         }
         _ => Err(ApiError::NotFound),
     }
@@ -446,16 +510,20 @@ pub(crate) async fn history(AxState(st): AxState<AppState>, Path(run): Path<Stri
         for (k, col) in &b.columns {
             frames.push(Frame { name: k.clone(), shape: vec![n], data: FrameData::F32(col.iter().map(|&v| v as f32).collect()) });
         }
-        return Ok(frames_response(wire::encode(&frames, json!({ "run": run }))));
+        return Ok(frames_response(b.hold.bytes(wire::encode(&frames, json!({ "run": run })))));
     }
-    let cols: serde_json::Map<String, Value> = b.columns.iter().map(|(k, c)| (k.clone(), json!(c.iter().map(|&v| jnum(v)).collect::<Vec<_>>()))).collect();
-    let mut v = json!({ "run": run, "steps": b.steps, "t": b.t.iter().map(|&v| jnum(v)).collect::<Vec<_>>(), "columns": cols });
-    if !unknown.is_empty() {
-        v["unknown_keys"] = json!(unknown);
-        v["keys"] = json!(b.known);
-        v["note"] = json!(unknown_keys_message(&run, &unknown, &b.known));
-    }
-    ok_json(v)
+    let miss = !unknown.is_empty();
+    let out = HistoryOut {
+        run: &run,
+        steps: &b.steps,
+        t: Nums(&b.t),
+        columns: Columns(&b.columns),
+        unknown_keys: miss.then_some(&unknown[..]),
+        keys: miss.then_some(&b.known[..]),
+        note: miss.then(|| unknown_keys_message(&run, &unknown, &b.known)),
+    };
+    // the permit rides on the body: the columns, the text built from them and the send are all inside it
+    held_json(&out, b.steps.len() * (b.columns.len() + 1), &b.hold)
 }
 
 /// How a printed name becomes a key, for matching a caller's guess:
@@ -494,12 +562,15 @@ pub(crate) async fn metric(AxState(st): AxState<AppState>, Path((run, key)): Pat
     // an unknown key has no column (review r8): a 404, not a panic (review r10)
     let Some((_, col)) = full.columns.first() else { return Err(ApiError::Read(ReadError::UnknownKey { run, key })) };
     let pick: Vec<usize> = (0..n).filter(|i| i % stride == 0 || i + 1 == n).collect();
-    ok_json(json!({
-        "key": key,
-        "step": pick.iter().map(|&i| full.steps[i]).collect::<Vec<_>>(),
-        "value": pick.iter().map(|&i| jnum(col[i])).collect::<Vec<_>>(),
-        "stride": stride,
-    }))
+    #[derive(serde::Serialize)]
+    struct MetricOut<'a> {
+        key: &'a str,
+        step: Vec<u64>,
+        value: Nums<'a>,
+        stride: usize,
+    }
+    let value: Vec<f64> = pick.iter().map(|&i| col[i]).collect();
+    held_json(&MetricOut { key: &key, step: pick.iter().map(|&i| full.steps[i]).collect(), value: Nums(&value), stride }, pick.len() * 2, &full.hold)
 }
 
 /// Same schema as the static `arrays/<key>.json` (plus `offset`).

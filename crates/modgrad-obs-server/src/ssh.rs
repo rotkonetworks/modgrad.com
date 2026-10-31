@@ -38,7 +38,7 @@ use modgrad_obs::spark;
 use russh::keys::{HashAlg, PrivateKey, PublicKey, ssh_key};
 use russh::server::{Auth as SshAuth, Handler, Msg, Session};
 use russh::{Channel, ChannelId, ChannelMsg, ChannelOpenFailure, MethodKind, MethodSet};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
@@ -619,19 +619,34 @@ async fn runs(door: &Door, ch: &Channel<Msg>, project: &str) -> Exit {
             return Ok(1);
         }
     };
-    let mut rows: Vec<&Value> = list.iter().filter(|r| r["id"].as_str().is_some_and(|id| id.starts_with(&prefix))).collect();
-    rows.sort_by(|a, b| a["meta"]["start_unix"].as_f64().unwrap_or(0.0).total_cmp(&b["meta"]["start_unix"].as_f64().unwrap_or(0.0)));
+    // typed rows: the fields the table shows, not a tree per entry (review r13)
+    #[derive(serde::Deserialize, Default)]
+    struct Meta {
+        start_unix: Option<f64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Row {
+        id: String,
+        #[serde(default)]
+        meta: Meta,
+        last_step: Option<u64>,
+        #[serde(default)]
+        n_rows: u64,
+        #[serde(default)]
+        finished: bool,
+    }
+    let mut rows: Vec<Row> = list.iter().filter_map(|r| serde_json::from_str::<Row>(r).ok()).filter(|r| r.id.starts_with(&prefix)).collect();
+    rows.sort_by(|a, b| a.meta.start_unix.unwrap_or(0.0).total_cmp(&b.meta.start_unix.unwrap_or(0.0)));
     if rows.is_empty() {
         out(door, ch, format!("no runs yet in {project}; start one with: python train.py 2>&1 | ssh <server>\n")).await?;
         return Ok(0);
     }
-    let w = rows.iter().filter_map(|r| r["id"].as_str()).map(|id| id.len() - prefix.len()).max().unwrap_or(3).max(3);
+    let w = rows.iter().map(|r| r.id.len() - prefix.len()).max().unwrap_or(3).max(3);
     let mut s = format!("{:w$}  {:>8}  {:>7}  {:8}  dashboard\n", "run", "step", "rows", "status");
     for r in rows {
-        let id = r["id"].as_str().unwrap_or("");
-        let step = r["last_step"].as_u64().map_or("-".into(), |s| s.to_string());
-        let status = if r["finished"] == true { "finished" } else { "running" };
-        s.push_str(&format!("{:w$}  {step:>8}  {:>7}  {status:8}  {}\n", &id[prefix.len()..], r["n_rows"].as_u64().unwrap_or(0), run_url(&door.public, id)));
+        let step = r.last_step.map_or("-".into(), |s| s.to_string());
+        let status = if r.finished { "finished" } else { "running" };
+        s.push_str(&format!("{:w$}  {step:>8}  {:>7}  {status:8}  {}\n", &r.id[prefix.len()..], r.n_rows, run_url(&door.public, &r.id)));
     }
     s.push_str(&format!("project board: {}/#project={project}\n", door.public));
     out(door, ch, s).await?;

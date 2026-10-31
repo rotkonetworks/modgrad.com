@@ -60,6 +60,7 @@ async fn state_and_read_oneshot() {
     assert_eq!(s["summary"]["best"], 1.0);
     assert_eq!(s["summary"]["loss"], 1.0);
     let ReadResponse::Runs(runs) = read.clone().oneshot(ReadRequest::ListRuns { filter: None, only: None }).await.unwrap() else { panic!() };
+    let runs: Vec<serde_json::Value> = runs.iter().map(|r| serde_json::from_str(r).unwrap()).collect();
     assert_eq!(runs[0]["id"], "proj/a");
     assert_eq!(runs[0]["config"]["d"], 8);
     assert!(matches!(read.clone().oneshot(ReadRequest::Config("nope".into())).await, Err(ReadError::UnknownRun(_))));
@@ -339,5 +340,57 @@ async fn reads_load_only_what_they_need() {
 
     // the index entry counts without loading, and agrees with a whole load
     let ReadResponse::Runs(runs) = read.clone().oneshot(ReadRequest::ListRuns { filter: None, only: Some(vec!["big".into()]) }).await.unwrap() else { panic!() };
+    let runs: Vec<serde_json::Value> = runs.iter().map(|r| serde_json::from_str(r).unwrap()).collect();
     assert_eq!((runs[0]["n_events"].as_u64(), runs[0]["metrics"]["a"]["n"].as_u64(), runs[0]["arrays"]["w"]["n_steps"].as_u64()), (Some(300), Some(73), Some(2)));
+}
+
+/// Review r13-01: many narrow rows, then one wide row. Every column the wide row adds used to be
+/// resized to the current step before the bound was looked at (a 1.2 MB run, 981 MB). The bound is
+/// checked with the row's new keys counted, before anything grows.
+#[tokio::test]
+async fn a_wide_row_after_many_narrow_ones_is_refused_before_it_grows_columns() {
+    use std::io::Write;
+    let root = tmp("wide");
+    let dir = root.join("runs").join("w");
+    drop(modgrad_obs::Run::create_in(&dir, "w", &json!({}), modgrad_obs::Meta::default()).unwrap());
+    let mut f = std::fs::OpenOptions::new().append(true).open(dir.join("metrics.jsonl")).unwrap();
+    let mut body = String::new();
+    for s in 0..300_000u64 {
+        body.push_str(&format!("{{\"step\":{s},\"t\":1,\"a\":1}}\n"));
+    }
+    body.push_str("{\"step\":300000,\"t\":1");
+    for k in 0..4000 {
+        body.push_str(&format!(",\"k{k}\":1"));
+    }
+    body.push_str("}\n");
+    f.write_all(body.as_bytes()).unwrap();
+    drop(f);
+    let (_state, rx) = State::open(&root).unwrap();
+    let read = ReadState::new(rx);
+    let keys: Vec<String> = (0..200).map(|k| format!("k{k}")).collect();
+    let e = read.clone().oneshot(ReadRequest::History { run: "w".into(), keys, range: 0..u64::MAX, stride: 1 }).await.unwrap_err();
+    assert!(matches!(e, ReadError::TooLarge { .. }), "{e}");
+    // a narrow read of the same run is fine
+    let ReadResponse::History(h) = read.clone().oneshot(ReadRequest::History { run: "w".into(), keys: vec!["a".into()], range: 0..u64::MAX, stride: 1000 }).await.unwrap() else { panic!() };
+    assert_eq!(h.columns.len(), 1);
+}
+
+/// Review r13-05: more distinct steps than one read holds is a 413 that teaches the range and stride.
+#[tokio::test]
+async fn too_many_distinct_steps_teach_the_range() {
+    use std::io::Write;
+    let root = tmp("steps");
+    let dir = root.join("runs").join("s");
+    drop(modgrad_obs::Run::create_in(&dir, "s", &json!({}), modgrad_obs::Meta::default()).unwrap());
+    let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().append(true).open(dir.join("metrics.jsonl")).unwrap());
+    for s in 0..2_100_000u64 {
+        writeln!(f, "{{\"step\":{s},\"a\":1}}").unwrap();
+    }
+    drop(f);
+    let (_state, rx) = State::open(&root).unwrap();
+    let read = ReadState::new(rx);
+    let e = read.clone().oneshot(ReadRequest::History { run: "s".into(), keys: vec!["a".into()], range: 0..u64::MAX, stride: 1 }).await.unwrap_err();
+    assert!(matches!(e, ReadError::TooManySteps { .. }) && e.to_string().contains("?from=&to=") && e.to_string().contains("?stride="), "{e}");
+    let ReadResponse::History(h) = read.clone().oneshot(ReadRequest::History { run: "s".into(), keys: vec!["a".into()], range: 0..1_000_000, stride: 1000 }).await.unwrap() else { panic!() };
+    assert_eq!(h.steps.len(), 1001);
 }

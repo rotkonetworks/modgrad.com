@@ -81,7 +81,17 @@ struct Seen {
     config_mtime: Option<std::time::SystemTime>,
     /// Bytes of `samples.jsonl` read (always ends at a line end) and the lines in them.
     samples: (u64, u64),
+    /// The earliest an array append alone may rebuild this run's entry again (unix seconds).
+    entry_at: f64,
 }
+
+/// Fewest seconds between two entry rebuilds of one run for array appends
+/// alone, and how many times its last rebuild's cost to wait at least: a
+/// rebuild reads the whole run, and the live task serves every tenant
+/// (review r3b: a tenant logging small tensors held everyone's updates for
+/// seconds). New runs and config changes are sent at once.
+const ENTRY_EVERY: f64 = 2.0;
+const ENTRY_COST_FACTOR: f64 = 10.0;
 
 /// `(bytes up to the last newline, newline count)` of a run's `samples.jsonl`.
 fn samples_extent(dir: &Path) -> (u64, u64) {
@@ -151,11 +161,22 @@ impl Live {
         let mut seen: HashMap<String, Seen> = first
             .runs
             .iter()
-            .map(|(k, c)| (k.clone(), Seen { committed: c.committed, finished: c.finished, summary_mtime: mtime(&c.dir.join("summary.json")), config_mtime: mtime(&c.dir.join("config.json")), samples: samples_extent(&c.dir) }))
+            .map(|(k, c)| (k.clone(), Seen { committed: c.committed, finished: c.finished, summary_mtime: mtime(&c.dir.join("summary.json")), config_mtime: mtime(&c.dir.join("config.json")), samples: samples_extent(&c.dir), entry_at: 0.0 }))
             .collect();
         let reader = live.clone();
         tokio::spawn(async move {
-            while rx.changed().await.is_ok() {
+            loop {
+                // a new snapshot, or (when an entry rebuild was held back by ENTRY_EVERY) the
+                // moment it is due, so a throttled change still goes out without another write
+                let pending = seen.iter().any(|(r, s)| rx.borrow().runs.get(r).is_some_and(|c| c.committed[1] != s.committed[1]));
+                if pending {
+                    match tokio::time::timeout(std::time::Duration::from_secs_f64(ENTRY_EVERY), rx.changed()).await {
+                        Ok(Err(_)) => break,
+                        _ => {}
+                    }
+                } else if rx.changed().await.is_err() {
+                    break;
+                }
                 let snap = rx.borrow_and_update().clone();
                 for m in reader.diff(&snap, &mut seen).await {
                     // no receivers is fine
@@ -201,13 +222,21 @@ impl Live {
         };
         for (run, c) in &snap.runs {
             let fresh = !seen.contains_key(run);
-            let prev = seen.get(run).copied().unwrap_or(Seen { committed: [0; 3], finished: false, summary_mtime: None, config_mtime: None, samples: (0, 0) });
+            let prev = seen.get(run).copied().unwrap_or(Seen { committed: [0; 3], finished: false, summary_mtime: None, config_mtime: None, samples: (0, 0), entry_at: 0.0 });
             let cm = mtime(&c.dir.join("config.json"));
             // the entry carries config, the arrays index and last_step: re-send
-            // it when config changes after the first rows or arrays land
-            if fresh || cm != prev.config_mtime || c.committed[1] != prev.committed[1] {
+            // it when config changes after the first rows or arrays land; for array appends
+            // alone at most every ENTRY_EVERY seconds (the change stays pending until then)
+            let mut arrays_seen = c.committed[1];
+            let mut entry_at = prev.entry_at;
+            let arrays_only = !fresh && cm == prev.config_mtime && c.committed[1] != prev.committed[1];
+            if arrays_only && now < prev.entry_at {
+                arrays_seen = prev.committed[1];
+            } else if fresh || cm != prev.config_mtime || c.committed[1] != prev.committed[1] {
+                let t0 = std::time::Instant::now();
                 let entry = self.entry(run).await.unwrap_or(Value::Null);
                 out.push(msg(LiveKind::Run, run, json!({ "entry": entry })));
+                entry_at = now + ENTRY_EVERY.max(ENTRY_COST_FACTOR * t0.elapsed().as_secs_f64());
             }
             let mut resync = false;
             for (i, kind, field) in [(0usize, LiveKind::Rows, "rows"), (2, LiveKind::Events, "events")] {
@@ -258,7 +287,7 @@ impl Live {
                 let summary = std::fs::read(c.dir.join("summary.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
                 out.push(msg(LiveKind::Summary, run, json!({ "finished": c.finished, "summary": summary })));
             }
-            seen.insert(run.clone(), Seen { committed: c.committed, finished: c.finished, summary_mtime: sm, config_mtime: cm, samples });
+            seen.insert(run.clone(), Seen { committed: [c.committed[0], arrays_seen, c.committed[2]], finished: c.finished, summary_mtime: sm, config_mtime: cm, samples, entry_at });
         }
         out
     }

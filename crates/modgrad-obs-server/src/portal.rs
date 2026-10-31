@@ -45,6 +45,8 @@ pub struct Portal {
     limits: Arc<Mutex<Limits>>,
     /// Anonymous project creation: per client address, and in total.
     anon: Arc<Mutex<(HashMap<String, VecDeque<f64>>, VecDeque<f64>)>>,
+    /// Other per-address sliding windows ([`Portal::allow`]), by (what, address).
+    windows: Arc<Mutex<HashMap<(&'static str, String), VecDeque<f64>>>>,
     /// E.g. `ssh -p 2222 modgrad.com login`; None = no SSH door.
     pub ssh_login: Option<String>,
 }
@@ -55,7 +57,30 @@ pub struct Portal {
 pub const ANON_PER_IP_HOUR: usize = 10;
 pub const ANON_TOTAL_HOUR: usize = 600;
 
+/// Sign-in challenges (passkey, zafu) per address per 10 minutes: they are
+/// held in a bounded table, so one client must not be able to fill it.
+pub const CHALLENGES_PER_IP: (usize, f64) = (30, 600.0);
+/// New SSH keys (each one an account and a project) per address per hour.
+pub const NEW_KEYS_PER_IP: (usize, f64) = (5, 3600.0);
+
 impl Portal {
+    /// Count one `what` for `ip` if fewer than `max` happened in the last `window` seconds.
+    pub fn allow(&self, what: &'static str, ip: &str, (max, window): (usize, f64), now: f64) -> bool {
+        let mut m = self.windows.lock().unwrap();
+        if m.len() > 100_000 {
+            m.retain(|_, q| q.back().is_some_and(|t| now - t < 3600.0));
+        }
+        let q = m.entry((what, ip.to_string())).or_default();
+        while q.front().is_some_and(|t| now - t >= window) {
+            q.pop_front();
+        }
+        if q.len() >= max {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+
     /// Count one anonymous project for `ip`, if under both limits.
     pub fn allow_anon(&self, ip: &str, now: f64) -> bool {
         let mut g = self.anon.lock().unwrap();
@@ -85,7 +110,7 @@ impl Portal {
 
 impl Default for Portal {
     fn default() -> Self {
-        Portal { mailer: Arc::new(LogMailer), limits: Arc::default(), anon: Arc::default(), ssh_login: None }
+        Portal { mailer: Arc::new(LogMailer), limits: Arc::default(), anon: Arc::default(), windows: Arc::default(), ssh_login: None }
     }
 }
 
@@ -482,7 +507,16 @@ pub fn zafu_challenge(origin: &str, nonce: &str, expires: u64) -> String {
     format!("modgrad-login-v1\n{origin}\n{nonce}\n{expires}")
 }
 
-async fn zafu_challenge_route(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
+fn challenge_limit(st: &AppState, peer: Option<ConnectInfo<SocketAddr>>, h: &HeaderMap) -> Result<(), PortalError> {
+    if st.portal.allow("challenge", &client_ip(peer.map(|c| c.0), h), CHALLENGES_PER_IP, modgrad_obs::now_unix()) {
+        Ok(())
+    } else {
+        Err(perr(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "too many sign-in attempts from this address; wait a few minutes"))
+    }
+}
+
+async fn zafu_challenge_route(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAddr>>, h: HeaderMap) -> PResult {
+    challenge_limit(&st, peer, &h)?;
     let origin = origin(&st, &h);
     let nonce = B64.encode(crate::auth::Auth::challenge_bytes(32)?);
     let expires = (modgrad_obs::now_unix() + st.auth.portal.challenge_ttl).floor() as u64;
@@ -535,7 +569,8 @@ fn resp_field(v: &Value, k: &str) -> Result<Vec<u8>, PortalError> {
     unb64(v["response"][k].as_str().ok_or_else(|| bad(format!("response.{k} is required")))?, k)
 }
 
-async fn passkey_register_options(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
+async fn passkey_register_options(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAddr>>, h: HeaderMap) -> PResult {
+    challenge_limit(&st, peer, &h)?;
     let me = session(&st, &h).map(|(a, _)| a);
     let challenge = crate::auth::Auth::challenge_bytes(32)?;
     let user = match &me {
@@ -581,7 +616,8 @@ async fn passkey_register_verify(AxState(st): AxState<AppState>, h: HeaderMap, b
     finish(&st, &h, me, CredKind::Passkey { cred_id: B64.encode(&key.cred_id), public_key: B64.encode(&key.public_key_cose), alg: key.alg, sign_count: key.sign_count, label })
 }
 
-async fn passkey_login_options(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
+async fn passkey_login_options(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAddr>>, h: HeaderMap) -> PResult {
+    challenge_limit(&st, peer, &h)?;
     let challenge = crate::auth::Auth::challenge_bytes(32)?;
     st.auth.put_challenge(&challenge, Challenge::PasskeyLogin)?;
     Ok(axum::Json(json!({
@@ -655,6 +691,10 @@ async fn me(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
         })
         .collect();
     let (used, limit) = st.auth.quota.usage(&st.auth, &crate::quota::Payer::Account(account.clone()));
+    // an account without an email address is held to the anonymous allowance per project
+    // (crate::quota::Quota::payer): say so, and how to get the free tier
+    let keys_only = st.auth.quota.cfg.tier_needs_email && !a.creds.iter().any(|c| c.kind.kind() == "email");
+    let (limit, note) = if keys_only { (st.auth.quota.cfg.anon_bytes, Some("per project, until an email address is added to this account (then the account's free tier applies across its projects)")) } else { (limit, None) };
     let mut r = axum::Json(json!({
         "account": { "id": a.id, "created": a.created, "handle": a.handle },
         "creds": creds,
@@ -662,7 +702,7 @@ async fn me(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
         "sessions": st.auth.sessions_json(&account, Some(&c)),
         "tokens": st.auth.tokens_json(&account),
         // storage against the account's limit ([`crate::quota`]); limit null = unlimited
-        "usage": { "bytes": used, "limit_bytes": limit },
+        "usage": { "bytes": used, "limit_bytes": limit, "note": note },
     }))
     .into_response();
     r.headers_mut().insert(header::SET_COOKIE, session_cookie(&st, &c));

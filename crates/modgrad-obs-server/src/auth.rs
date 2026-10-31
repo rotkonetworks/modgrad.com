@@ -659,6 +659,12 @@ impl Auth {
     /// new key gets an auto account that holds it and owns its project
     /// (public, like every anonymous project). A key added on the web and
     /// not yet confirmed is refused ([`AuthError::Unconfirmed`]).
+    /// Has this SSH key been seen (a project, or an account credential)?
+    pub fn ssh_key_known(&self, fingerprint: &str) -> bool {
+        let db = self.db.read().unwrap();
+        db.ssh_keys.contains_key(fingerprint) || db.holder(&format!("ssh:{fingerprint}")).is_some()
+    }
+
     pub fn ssh_key_project_with(&self, fingerprint: &str, public_key: Option<&str>) -> Result<(String, bool), AuthError> {
         let key = format!("ssh:{fingerprint}");
         {

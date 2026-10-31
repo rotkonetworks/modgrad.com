@@ -128,6 +128,8 @@ pub async fn serve(lis: tokio::net::TcpListener, key: PrivateKey, st: AppState, 
         ..Default::default()
     });
     let conns = Arc::new(Semaphore::new(cfg.max_conns));
+    // per address too: one client must not hold every slot with idle pre-auth sockets
+    let per_ip: Arc<Mutex<HashMap<std::net::IpAddr, usize>>> = Arc::default();
     let door = Arc::new(Door { st, cfg, public: public.trim_end_matches('/').to_string(), per_key: Mutex::default() });
     loop {
         let (sock, peer) = match lis.accept().await {
@@ -142,11 +144,21 @@ pub async fn serve(lis: tokio::net::TcpListener, key: PrivateKey, st: AppState, 
             tracing::warn!("ssh: {peer}: connection limit ({}) reached; dropped", door.cfg.max_conns);
             continue;
         };
-        let (door, rcfg) = (door.clone(), rcfg.clone());
+        {
+            let mut m = per_ip.lock().unwrap();
+            let n = m.entry(peer.ip()).or_default();
+            if *n >= MAX_CONNS_PER_IP {
+                tracing::warn!("ssh: {peer}: {MAX_CONNS_PER_IP} connections from this address already; dropped");
+                continue;
+            }
+            *n += 1;
+        }
+        let (door, rcfg, per_ip) = (door.clone(), rcfg.clone(), per_ip.clone());
         tokio::spawn(async move {
             let _permit = permit;
+            let _slot = IpSlot(per_ip, peer.ip());
             let authed = Arc::new(AtomicBool::new(false));
-            let h = Conn { door: door.clone(), fp: None, line: None, project: None, channels: Arc::new(AtomicUsize::new(0)), authed: authed.clone() };
+            let h = Conn { door: door.clone(), fp: None, line: None, project: None, channels: Arc::new(AtomicUsize::new(0)), authed: authed.clone(), peer: peer.ip().to_string() };
             // the version exchange happens in here: bound it like auth
             let session = match tokio::time::timeout(door.cfg.auth_timeout, russh::server::run_stream(rcfg, sock, h)).await {
                 Ok(Ok(s)) => s,
@@ -172,6 +184,23 @@ pub async fn serve(lis: tokio::net::TcpListener, key: PrivateKey, st: AppState, 
     }
 }
 
+/// Connections one address may hold at once.
+pub const MAX_CONNS_PER_IP: usize = 16;
+
+/// A per-address connection slot, given back when the connection ends.
+struct IpSlot(Arc<Mutex<HashMap<std::net::IpAddr, usize>>>, std::net::IpAddr);
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
+
 /// One connection.
 struct Conn {
     door: Arc<Door>,
@@ -182,6 +211,8 @@ struct Conn {
     project: Option<String>,
     channels: Arc<AtomicUsize>,
     authed: Arc<AtomicBool>,
+    /// The client's address (rate limits on new keys).
+    peer: String,
 }
 
 impl Handler for Conn {
@@ -195,6 +226,11 @@ impl Handler for Conn {
     async fn auth_publickey(&mut self, _user: &str, key: &PublicKey) -> Result<SshAuth, Self::Error> {
         let fp = fingerprint(key);
         let line = key.to_openssh().ok();
+        // each new key is an account and a project: a few per address per hour
+        if !self.door.st.auth.ssh_key_known(&fp) && !self.door.st.portal.allow("ssh-new-key", &self.peer, crate::portal::NEW_KEYS_PER_IP, modgrad_obs::now_unix()) {
+            tracing::info!("ssh: {}: new key {fp} refused: too many new keys from this address", self.peer);
+            return Ok(SshAuth::Reject { proceed_with_methods: None, partial_success: false });
+        }
         match self.door.st.auth.ssh_key_project_with(&fp, line.as_deref()) {
             Ok((project, new)) => {
                 if new {

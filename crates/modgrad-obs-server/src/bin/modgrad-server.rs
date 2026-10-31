@@ -70,7 +70,8 @@ const USAGE: &str = "usage:
 --dev accepts writes without a token (local use only). Logging: RUST_LOG=info.
 --quota-*: storage limits (default: none). An owned project counts against its owner's
   --quota-account-mb across all their projects; an unclaimed anonymous project against
-  --quota-anon-mb; operator projects (token add) are not metered.
+  --quota-anon-mb; operator projects (token add) are not metered. Accounts without an email
+  credential get the anonymous allowance (keys cost nothing to make) unless --quota-any-account.
 --anon-retention-days: delete unclaimed anonymous projects with no write for that many days
   (hourly; default: never). --retention-dry-run logs what would be deleted, deletes nothing.
 --public-url is the sign-in origin (cookies, zafu, passkeys); default: the request's Host.
@@ -82,7 +83,7 @@ const VALUED: &[&str] = &[
     "--root", "--listen", "--static", "--anon-expiry-days", "--quota-account-mb", "--quota-anon-mb", "--quota-runs-per-project", "--anon-retention-days", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
     "--ssh", "--ssh-idle", "--ssh-max-conns", "--ssh-max-per-key", "--public-url", "--mail", "--mail-from",
 ];
-const SWITCHES: &[&str] = &["--no-static", "--dev", "--no-anon", "--mcp", "--h3-self-signed", "--json", "--retention-dry-run"];
+const SWITCHES: &[&str] = &["--no-static", "--dev", "--no-anon", "--mcp", "--h3-self-signed", "--json", "--retention-dry-run", "--quota-any-account"];
 
 /// `--help` prints the usage; an unknown flag or a missing value is an error, not something to
 /// ignore while starting a server on the default port
@@ -172,6 +173,7 @@ async fn main() {
         account_bytes: mb("--quota-account-mb"),
         anon_bytes: mb("--quota-anon-mb"),
         runs_per_project: flag("--quota-runs-per-project").and_then(|v| v.parse().ok()),
+        tier_needs_email: !has("--quota-any-account"),
     };
     let auth = auth.with_quota(&root, quota);
     let lis = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| {

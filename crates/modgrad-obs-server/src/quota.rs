@@ -50,6 +50,10 @@ pub struct QuotaConfig {
     pub anon_bytes: Option<u64>,
     /// Runs one project may hold.
     pub runs_per_project: Option<usize>,
+    /// The account tier only for accounts holding an email credential; the
+    /// others (zafu, passkey or SSH keys alone, which cost nothing to make)
+    /// get the anonymous allowance until they add an address.
+    pub tier_needs_email: bool,
 }
 
 impl QuotaConfig {
@@ -85,6 +89,9 @@ impl Quota {
 
     pub fn payer(auth: &Auth, project: &str) -> Payer {
         match auth.owned(project) {
+            // an account made implicitly (an SSH or zafu key never signed in on the web) is as
+            // cheap to make as an anonymous project: it gets that allowance, not the free tier
+            Some(o) if auth.account(&o.owner).is_some_and(|a| a.auto || (auth.quota.cfg.tier_needs_email && !a.creds.iter().any(|c| c.kind.kind() == "email"))) => Payer::Anonymous(project.to_string()),
             Some(o) => Payer::Account(o.owner),
             None if project.starts_with(ANON_PREFIX) => Payer::Anonymous(project.to_string()),
             None => Payer::Unlimited,
@@ -145,7 +152,11 @@ impl Quota {
                     Payer::Account(_) => "this account's storage".to_string(),
                     _ => format!("anonymous project {project:?}"),
                 };
-                let hint = if matches!(payer, Payer::Anonymous(_)) { "sign in and claim the project for the larger free tier, or delete runs" } else { "delete runs or files to make room" };
+                let hint = match (&payer, auth.owned(project).is_some()) {
+                    (Payer::Anonymous(_), true) => "add an email address to the account for the larger free tier, or delete runs",
+                    (Payer::Anonymous(_), false) => "sign in and claim the project for the larger free tier, or delete runs",
+                    _ => "delete runs or files to make room",
+                };
                 return Err(AuthError::Quota(format!("{who} is full: {} of {} used; {hint}", gib(used), gib(limit))));
             }
         }
@@ -198,6 +209,31 @@ mod tests {
         let q = Quota::new(&root, QuotaConfig { anon_bytes: Some(2500), ..Default::default() });
         assert!(q.check(&auth, &anon, 0, false, 1).is_err(), "1000 run bytes + 2000 sweep bytes > 2500");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keys_alone_get_the_anonymous_allowance() {
+        use crate::auth::CredKind;
+        let root = std::env::temp_dir().join(format!("obs-quota-tier-{}", std::process::id()));
+        let auth = Auth::memory(AuthConfig::default()).with_quota(&root, QuotaConfig { tier_needs_email: true, account_bytes: Some(1 << 30), ..Default::default() });
+        // a zafu-only account owning a project
+        let z = auth.sign_in(None, CredKind::Zafu { public_key: "ab".repeat(32) }).unwrap().account;
+        auth.create_project(&z, "zlab", crate::auth::Visibility::Private, false).unwrap();
+        assert_eq!(Quota::payer(&auth, "zlab"), Payer::Anonymous("zlab".into()));
+        // the same account with an email address: the account tier
+        auth.sign_in(Some(&z), CredKind::Email { address: "z@x.org".into() }).unwrap();
+        assert_eq!(Quota::payer(&auth, "zlab"), Payer::Account(z));
+    }
+
+    #[test]
+    fn per_address_windows() {
+        let p = crate::portal::Portal::default();
+        for _ in 0..3 {
+            assert!(p.allow("t", "1.1.1.1", (3, 60.0), 0.0));
+        }
+        assert!(!p.allow("t", "1.1.1.1", (3, 60.0), 1.0));
+        assert!(p.allow("u", "1.1.1.1", (3, 60.0), 1.0), "another kind has its own window");
+        assert!(p.allow("t", "1.1.1.1", (3, 60.0), 61.0), "the window slides");
     }
 
     #[test]

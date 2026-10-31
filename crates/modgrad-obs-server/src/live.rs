@@ -117,9 +117,21 @@ const ENTRY_COST_FACTOR: f64 = 10.0;
 
 /// `(bytes up to the last newline, newline count)` of a run's `samples.jsonl`.
 fn samples_extent(dir: &Path) -> (u64, u64) {
-    match std::fs::read(dir.join(modgrad_obs::SAMPLES_FILE)) {
-        Ok(b) => (b.iter().rposition(|&c| c == b'\n').map_or(0, |i| i as u64 + 1), b.iter().filter(|&&c| c == b'\n').count() as u64),
-        Err(_) => (0, 0),
+    // streamed in 64 KiB chunks: the whole file was read into memory on every large append
+    // (review r13)
+    let Ok(mut f) = std::fs::File::open(dir.join(modgrad_obs::SAMPLES_FILE)) else { return (0, 0) };
+    let (mut buf, mut at, mut end, mut lines) = (vec![0u8; 64 << 10], 0u64, 0u64, 0u64);
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) | Err(_) => return (end, lines),
+            Ok(n) => {
+                if let Some(i) = buf[..n].iter().rposition(|&c| c == b'\n') {
+                    end = at + i as u64 + 1;
+                }
+                lines += buf[..n].iter().filter(|&&c| c == b'\n').count() as u64;
+                at += n as u64;
+            }
+        }
     }
 }
 
@@ -149,7 +161,8 @@ fn new_samples(dir: &Path, from: u64) -> std::io::Result<Option<SamplesDelta>> {
     let Some(end) = buf.iter().rposition(|&c| c == b'\n') else { return Ok(None) };
     let buf = &buf[..=end];
     let n = buf.iter().filter(|&&c| c == b'\n').count() as u64;
-    let lines = buf.split(|&b| b == b'\n').filter(|l| !l.is_empty()).filter_map(|l| serde_json::from_slice(l).ok()).collect();
+    // a stored line whose `meta` is over its limits is not built into a tree (review r13)
+    let lines = buf.split(|&b| b == b'\n').filter(|l| !l.is_empty()).filter(|l| std::str::from_utf8(l).is_ok_and(modgrad_obs::sample_meta_ok)).filter_map(|l| serde_json::from_slice(l).ok()).collect();
     Ok(Some(Ok((lines, end as u64 + 1, n))))
 }
 

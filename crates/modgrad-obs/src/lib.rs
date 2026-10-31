@@ -1338,7 +1338,7 @@ mod tests {
 pub mod export;
 pub mod stream;
 /// The line types, caps and f32 codec live in the no_std format crate (one parser, native and wasm).
-pub use modgrad_obs_format::{ArrayRecord, EventRecord, MAX_ARRAY_ELEMS, MAX_EVENT_TEXT, MAX_META_DEPTH, MAX_SAMPLE_META_BYTES, MAX_SHAPE_DIMS, MetricRow, RESERVED_KEYS, Sample, decode_f32, encode_f32, shape_len};
+pub use modgrad_obs_format::{ArrayRecord, EventRecord, MAX_ARRAY_ELEMS, MAX_EVENT_TEXT, MAX_META_DEPTH, MAX_SAMPLE_META_BYTES, MAX_SHAPE_DIMS, sample_meta_ok, MetricRow, RESERVED_KEYS, Sample, decode_f32, encode_f32, shape_len};
 pub use stream::{ArraySel, EventSel, MetricSel, Parts, read_run_parts};
 pub mod legacy;
 pub mod sink;

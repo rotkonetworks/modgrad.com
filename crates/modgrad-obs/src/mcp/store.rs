@@ -34,7 +34,25 @@ pub trait Store: Send + Sync {
     fn run_names(&self) -> Result<Vec<String>, String>;
     fn info(&self, name: &str) -> Result<RunInfo, String>;
     /// Config, summary and scalar history (no arrays) of one run.
+    ///
+    /// Reads every key. A tool that needs a few keys asks for those ([`Store::load_keys`],
+    /// [`Store::series`]) and learns the names from [`Store::metric_keys`] (review r13: a
+    /// hosted `read_metric` that loaded the keyless history held 482 MB per call).
     fn load(&self, name: &str) -> Result<RunData, String>;
+    /// The metric names of a run, without its history.
+    fn metric_keys(&self, name: &str) -> Result<Vec<String>, String> {
+        self.load(name).map(|d| d.metric_keys())
+    }
+    /// As [`Store::load`] with the history cut to `keys` (rows with none of them are left out).
+    /// Stores that cannot select fall back to a whole load.
+    fn load_keys(&self, name: &str, keys: &[String]) -> Result<RunData, String> {
+        let _ = keys;
+        self.load(name)
+    }
+    /// `(step, value)` of one metric, in step order (NaN for a logged non-finite value).
+    fn series(&self, name: &str, key: &str) -> Result<Vec<(u64, f64)>, String> {
+        Ok(self.load_keys(name, &[key.to_string()])?.series(key))
+    }
     /// Append rows, creating the run when it does not exist. Returns
     /// whether it was created and the run's full name (a remote project
     /// token puts `demo1` into its project: `anon-…/demo1`).
@@ -141,6 +159,15 @@ impl Store for LocalStore {
         load_scalars(&dir).map_err(|e| format!("cannot read run {name}: {e}"))
     }
 
+    fn load_keys(&self, name: &str, keys: &[String]) -> Result<RunData, String> {
+        let dir = self.run_dir(name);
+        if !dir.join("config.json").is_file() {
+            return Err(format!("run {name} does not exist in {}", self.describe()));
+        }
+        let parts = crate::Parts { arrays: crate::ArraySel::None, metrics: crate::MetricSel::Keys(keys.iter().cloned().collect()), ..Default::default() };
+        crate::read_run_parts(&dir, None, &parts).map_err(|e| format!("cannot read run {name}: {e}"))
+    }
+
     fn append(&self, name: &str, rows: &Rows) -> Result<(bool, String), String> {
         if !valid_run_name(name) {
             return Err(format!("invalid run name {name:?}: use letters, digits, '.', '_', '-' and '/' between parts, e.g. \"bkk07/small\""));
@@ -187,7 +214,8 @@ impl Store for LocalStore {
 /// | store call          | HTTP                                              |
 /// |---------------------|---------------------------------------------------|
 /// | `run_names`, `info` | `GET /api/index` (cached ~2 s; token scopes it)   |
-/// | `load`              | `GET /api/v1/runs/<id>/history` + `/config`, `/summary`, `/events` |
+/// | `load`, `load_keys` | `GET /api/v1/runs/<id>/history?keys=&stride=` + `/config`, `/summary`, `/events`; `load` asks for at most 32 of the run's keys |
+/// | `metric_keys`       | the run's index entry (`GET /api/index?filter=<id>`)  |
 /// | `append`            | `POST /api/v1/runs/<id>/log` (auto-creates)       |
 /// | `save_board`        | `PUT /api/v1/boards/<name>`                       |
 ///
@@ -207,6 +235,16 @@ pub struct RemoteStore {
     index: Mutex<Option<(Instant, Vec<Value>)>>,
     /// The token's project, as reported by `/api/index`.
     project: Mutex<Option<String>>,
+}
+
+/// Keys a whole `load` of a remote run asks for, at most.
+const LOAD_KEYS: usize = 32;
+/// History values one remote read asks the server for: the answer is parsed here.
+const REMOTE_CELLS: usize = 200_000;
+
+/// Percent-encode a key for a query value.
+fn pct(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -256,12 +294,51 @@ impl RemoteStore {
         Ok(runs)
     }
 
+    /// One run's config, summary, newest events and history (cut to `keys` and thinned by
+    /// `stride`; no keys = every key).
+    fn fetch(&self, name: &str, keys: &[String], stride: usize) -> Result<RunData, String> {
+        let base = format!("/api/v1/runs/{name}");
+        let mut q = String::new();
+        if !keys.is_empty() {
+            q = format!("?keys={}", keys.iter().map(|k| pct(k)).collect::<Vec<_>>().join(","));
+        }
+        if stride > 1 {
+            q.push_str(if q.is_empty() { "?" } else { "&" });
+            q.push_str(&format!("stride={stride}"));
+        }
+        let h = self.req("GET", &format!("{base}/history{q}"), None).map_err(|e| if e.contains("unknown run") { format!("run {name} does not exist on {}", self.describe()) } else { e })?;
+        let config = self.req("GET", &format!("{base}/config"), None).unwrap_or(Value::Null);
+        let summary = self.req("GET", &format!("{base}/summary"), None).ok().filter(|s| !s.is_null());
+        let events = self
+            .req("GET", &format!("{base}/events"), None)
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| Some(EventRecord { step: v["step"].as_u64()?, t: v["t"].as_f64().unwrap_or(f64::NAN), text: v["text"].as_str()?.to_string() }))
+            .collect();
+        Ok(RunData { dir: PathBuf::from(name), config, metrics: rows_from_history(&h), arrays: vec![], events, summary, skipped: 0 })
+    }
+
     fn forget_index(&self) {
         *self.index.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn entry(&self, name: &str) -> Result<Value, String> {
-        self.index()?.into_iter().find(|e| e["id"].as_str() == Some(name)).ok_or_else(|| format!("run {name} does not exist on {}", self.describe()))
+        // a cached listing when there is one; else only the runs whose id contains the name, not
+        // every run of the project parsed here (review r13)
+        let cached = self.index.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(at, _)| at.elapsed() < INDEX_TTL).map(|(_, v)| v.clone());
+        let runs = match cached {
+            Some(v) => v,
+            None => {
+                let v = self.req("GET", &format!("/api/index?filter={}", pct(name)), None)?;
+                if let Some(p) = v.get("project").and_then(|p| p.as_str()) {
+                    *self.project.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.to_string());
+                }
+                v.get("runs").and_then(|r| r.as_array()).cloned().unwrap_or_default()
+            }
+        };
+        runs.into_iter().find(|e| e["id"].as_str() == Some(name)).ok_or_else(|| format!("run {name} does not exist on {}", self.describe()))
     }
 }
 
@@ -322,20 +399,26 @@ impl Store for RemoteStore {
         })
     }
 
+    fn metric_keys(&self, name: &str) -> Result<Vec<String>, String> {
+        let e = self.entry(name)?;
+        Ok(e["metrics"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default())
+    }
+
+    /// The keyless history is the last resort: only when the run's keys cannot be learned.
+    /// Otherwise at most [`LOAD_KEYS`] keys are asked for.
     fn load(&self, name: &str) -> Result<RunData, String> {
-        let base = format!("/api/v1/runs/{name}");
-        let h = self.req("GET", &format!("{base}/history"), None).map_err(|e| if e.contains("unknown run") { format!("run {name} does not exist on {}", self.describe()) } else { e })?;
-        let config = self.req("GET", &format!("{base}/config"), None).unwrap_or(Value::Null);
-        let summary = self.req("GET", &format!("{base}/summary"), None).ok().filter(|s| !s.is_null());
-        let events = self
-            .req("GET", &format!("{base}/events"), None)
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|v| Some(EventRecord { step: v["step"].as_u64()?, t: v["t"].as_f64().unwrap_or(f64::NAN), text: v["text"].as_str()?.to_string() }))
-            .collect();
-        Ok(RunData { dir: PathBuf::from(name), config, metrics: rows_from_history(&h), arrays: vec![], events, summary, skipped: 0 })
+        match self.metric_keys(name) {
+            Ok(keys) => self.load_keys(name, &keys.into_iter().take(LOAD_KEYS).collect::<Vec<_>>()),
+            Err(_) => self.fetch(name, &[], 1),
+        }
+    }
+
+    fn load_keys(&self, name: &str, keys: &[String]) -> Result<RunData, String> {
+        // the server's answer is parsed in this process: ask for at most REMOTE_CELLS values,
+        // spread evenly over the run (a stride keeps the last row)
+        let rows = self.entry(name).ok().and_then(|e| e["n_rows"].as_u64()).unwrap_or(0) as usize;
+        let stride = (rows.saturating_mul(keys.len().max(1))).div_ceil(REMOTE_CELLS).max(1);
+        self.fetch(name, keys, stride)
     }
 
     fn append(&self, name: &str, rows: &Rows) -> Result<(bool, String), String> {

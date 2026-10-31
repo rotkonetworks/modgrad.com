@@ -653,3 +653,42 @@ async fn forwarded_prefix_without_a_public_url() {
         assert!(v["board"].as_str().unwrap().starts_with(want), "{prefix:?}: {v}");
     }
 }
+
+#[tokio::test]
+async fn public_profile_by_handle() {
+    let t = app("profile");
+    let (cookie, _) = signed_in(&t, "ada@example.org").await;
+    let me = as_cookie(Some(&cookie));
+    for (name, vis) in [("open-lab", "public"), ("closed-lab", "private")] {
+        let (c, _, v) = call(&t, "POST", "/api/v1/me/projects", me.clone(), json!({ "name": name, "visibility": vis })).await;
+        assert_eq!(c, StatusCode::CREATED, "{v}");
+    }
+    // no handle yet: no profile
+    let (c, _, _) = call(&t, "GET", "/api/v1/u/ada", Req::default(), Value::Null).await;
+    assert_eq!(c, StatusCode::NOT_FOUND);
+    // bad and reserved handles
+    for bad in ["ab", "Has Space", "-ada", "ada-", "a--da", "admin", "anon-x", &"x".repeat(33)] {
+        let (c, _, e) = call(&t, "PATCH", "/api/v1/me", me.clone(), json!({ "handle": bad })).await;
+        assert_eq!((c, e["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_name")), "{bad}");
+    }
+    let (c, _, v) = call(&t, "PATCH", "/api/v1/me", me.clone(), json!({ "handle": "Ada" })).await;
+    assert_eq!((c, v["handle"].as_str()), (StatusCode::OK, Some("ada")), "lowercased");
+    // the profile: public projects only, no account id or credentials
+    let (c, _, p) = call(&t, "GET", "/api/v1/u/ada", Req::default(), Value::Null).await;
+    assert_eq!(c, StatusCode::OK, "{p}");
+    let names: Vec<&str> = p["projects"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["open-lab"]);
+    let text = p.to_string();
+    assert!(!text.contains("acct_") && !text.contains("ada@example.org") && !text.contains("closed-lab"), "{text}");
+    // a handle is unique; a cross-site PATCH is refused
+    let (cookie2, _) = signed_in(&t, "bob@example.org").await;
+    let (c, _, e) = call(&t, "PATCH", "/api/v1/me", as_cookie(Some(&cookie2)), json!({ "handle": "ada" })).await;
+    assert_eq!((c, e["code"].as_str()), (StatusCode::CONFLICT, Some("name_taken")));
+    let (c, _, _) = call(&t, "PATCH", "/api/v1/me", Req { cookie: Some(&cookie), origin: Some("https://evil.example"), ..Default::default() }, json!({ "handle": "x-y-z" })).await;
+    assert_eq!(c, StatusCode::FORBIDDEN);
+    // cleared: gone
+    let (c, _, _) = call(&t, "PATCH", "/api/v1/me", me.clone(), json!({ "handle": null })).await;
+    assert_eq!(c, StatusCode::OK);
+    let (c, _, _) = call(&t, "GET", "/api/v1/u/ada", Req::default(), Value::Null).await;
+    assert_eq!(c, StatusCode::NOT_FOUND);
+}

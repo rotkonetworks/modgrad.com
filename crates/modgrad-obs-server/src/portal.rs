@@ -635,7 +635,7 @@ async fn me(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
         .collect();
     let (used, limit) = st.auth.quota.usage(&st.auth, &crate::quota::Payer::Account(account.clone()));
     let mut r = axum::Json(json!({
-        "account": { "id": a.id, "created": a.created },
+        "account": { "id": a.id, "created": a.created, "handle": a.handle },
         "creds": creds,
         "projects": projects,
         "sessions": st.auth.sessions_json(&account, Some(&c)),
@@ -690,6 +690,39 @@ async fn create_project(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) 
     let in_use = st.read.snapshot().runs.keys().any(|r| r.starts_with(&prefix)) || st.boards.as_ref().is_some_and(|d| d.join(name).exists());
     st.auth.create_project(&account, name, vis, in_use)?;
     Ok(json_status(StatusCode::CREATED, json!({ "name": name, "visibility": vis.as_str() })))
+}
+
+/// `PATCH /api/v1/me {handle: "<handle>" | null}`: the public profile handle.
+async fn patch_me(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PResult {
+    let (account, _) = need_session(&st, &h)?;
+    let v = body(&b)?;
+    let Some(x) = v.get("handle") else { return Err(bad("handle is required (a string, or null to remove the profile)")) };
+    let handle = match x {
+        Value::Null => None,
+        Value::String(s) => Some(s.as_str()),
+        _ => return Err(bad("handle is a string or null")),
+    };
+    let set = st.auth.set_handle(&account, handle)?;
+    Ok(axum::Json(json!({ "handle": set })).into_response())
+}
+
+/// `GET /api/v1/u/<handle>`: an account's public profile: its handle and
+/// its public projects (name, runs, last write). Nothing private, no
+/// credential or account id; an unknown handle and one with no public
+/// projects look the same apart from the list.
+async fn profile(AxState(st): AxState<AppState>, Path(handle): Path<String>) -> PResult {
+    let a = st.auth.by_handle(&handle).ok_or_else(|| perr(StatusCode::NOT_FOUND, "not_found", "no profile with that handle"))?;
+    let projects: Vec<Value> = st
+        .auth
+        .projects_of(&a.id)
+        .into_iter()
+        .filter(|(_, o)| o.visibility == Visibility::Public)
+        .map(|(name, o)| {
+            let (runs, last) = project_stats(&st, &name);
+            json!({ "name": name, "runs": runs, "last_unix": last, "created": o.created })
+        })
+        .collect();
+    Ok(axum::Json(json!({ "handle": a.handle, "since": a.created, "projects": projects })).into_response())
 }
 
 async fn patch_project(AxState(st): AxState<AppState>, Path(name): Path<String>, h: HeaderMap, b: Bytes) -> PResult {
@@ -787,7 +820,8 @@ pub fn routes(st: AppState) -> Router<AppState> {
         .route("/api/v1/auth/passkey/register/verify", post(passkey_register_verify))
         .route("/api/v1/auth/passkey/login/options", post(passkey_login_options))
         .route("/api/v1/auth/passkey/login/verify", post(passkey_login_verify))
-        .route("/api/v1/me", get(me).delete(delete_me))
+        .route("/api/v1/me", get(me).delete(delete_me).patch(patch_me))
+        .route("/api/v1/u/:handle", get(profile))
         .route("/api/v1/me/projects", post(create_project))
         .route("/api/v1/me/projects/:name", patch(patch_project))
         .route("/api/v1/me/claim", post(claim))

@@ -197,7 +197,10 @@ Accounts (sign in on the web)
   Signed in (else 401 {"code": "signed_out"}):
   GET    /api/v1/me                {account, creds, projects (each with "bytes"), sessions, tokens,
                                    usage: {bytes, limit_bytes (null = unlimited)}}
+  PATCH  /api/v1/me                {"handle": "<3-32 of a-z 0-9 ->" | null}: the public profile handle; 409 name_taken
   DELETE /api/v1/me                {"confirm": "<account id>"}: account, sessions, tokens, project data
+  GET    /api/v1/u/<handle>        public profile: {handle, since, projects: [{name, runs, last_unix, created}]}
+                                   (public projects only; no sign-in needed)
   POST   /api/v1/me/projects       {"name", "visibility"?: "private"|"public"} -> 201; 409 name_taken; 400 bad_name
                                    name: 3-40 of a-z 0-9 '-', not anon-…, not reserved
   PATCH  /api/v1/me/projects/<name> {"visibility"}

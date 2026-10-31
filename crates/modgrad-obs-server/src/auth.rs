@@ -239,6 +239,10 @@ pub struct Account {
     /// moved into another account (see [`crate::account`]).
     #[serde(default)]
     pub auto: bool,
+    /// The public handle (`/@<handle>`, `GET /api/v1/u/<handle>`), chosen
+    /// by the owner; None = no public profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,7 +500,7 @@ fn migrate_v1(db: &mut Db, now: f64) -> io::Result<()> {
         }
         let id = new_account_id()?;
         let cred = Credential { kind: CredKind::Ssh { fingerprint: fp, public_key: None, label: None, verified: true }, added: now, last_used: None };
-        db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![cred], auto: true });
+        db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![cred], auto: true, handle: None });
         db.owned.entry(project).or_insert(Owned { owner: id, visibility: Visibility::Public, created: now });
     }
     Ok(())
@@ -691,7 +695,7 @@ impl Auth {
             None => {
                 let id = new_account_id().map_err(store_err)?;
                 let cred = Credential { kind: CredKind::Ssh { fingerprint: fingerprint.into(), public_key: public_key.map(String::from), label: None, verified: true }, added: now, last_used: Some(now) };
-                db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![cred], auto: true });
+                db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![cred], auto: true, handle: None });
                 id
             }
         };

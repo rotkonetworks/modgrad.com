@@ -231,7 +231,7 @@ impl Auth {
             }
             (None, None) => {
                 let id = new_account_id().map_err(store)?;
-                db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![Credential { kind: kind.clone(), added: now, last_used: Some(now) }], auto: false });
+                db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![Credential { kind: kind.clone(), added: now, last_used: Some(now) }], auto: false, handle: None });
                 SignIn { account: id, linked: false, created: true }
             }
         };
@@ -589,7 +589,49 @@ impl Auth {
     }
 }
 
+/// Handles that would read as something they are not.
+const RESERVED_HANDLES: &[&str] = &["admin", "administrator", "anon", "api", "app", "account", "auth", "help", "login", "logout", "me", "modgrad", "null", "official", "root", "security", "settings", "signin", "signup", "staff", "support", "system", "u", "www"];
+
+/// A handle: 3-32 of `[a-z0-9-]`, starting with a letter or digit, not
+/// ending in `-`, no `--`, and not reserved.
+pub fn valid_handle(h: &str) -> Result<String, AccountError> {
+    let h = h.trim().to_ascii_lowercase();
+    let ok = (3..=32).contains(&h.len())
+        && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !h.starts_with('-')
+        && !h.ends_with('-')
+        && !h.contains("--");
+    if !ok {
+        return Err(AccountError::BadName("a handle is 3-32 lowercase letters, digits and single hyphens".into()));
+    }
+    if RESERVED_HANDLES.contains(&h.as_str()) || h.starts_with("anon-") {
+        return Err(AccountError::BadName(format!("{h:?} is reserved")));
+    }
+    Ok(h)
+}
+
 impl Auth {
+    /// Set (or clear, with None) an account's public handle; unique.
+    pub fn set_handle(&self, account: &str, handle: Option<&str>) -> Result<Option<String>, AccountError> {
+        let h = handle.map(valid_handle).transpose()?;
+        let mut db = self.db.write().unwrap();
+        if let Some(h) = &h
+            && db.accounts.values().any(|a| a.id != account && a.handle.as_deref() == Some(h))
+        {
+            return Err(AccountError::NameTaken);
+        }
+        let a = db.accounts.get_mut(account).ok_or(AccountError::NotFound("account"))?;
+        a.handle = h.clone();
+        self.persist(&mut db).map_err(store)?;
+        Ok(h)
+    }
+
+    /// The account with this handle.
+    pub fn by_handle(&self, handle: &str) -> Option<Account> {
+        let h = handle.to_ascii_lowercase();
+        self.db.read().unwrap().accounts.values().find(|a| a.handle.as_deref() == Some(h.as_str())).cloned()
+    }
+
     /// Drop every credential for `project` (project tokens, claims, SSH key
     /// mappings, run tokens) without touching any account: what retention
     /// does before it deletes an unclaimed anonymous project's data.

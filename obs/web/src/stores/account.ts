@@ -98,7 +98,15 @@ async function consumePending(asked = false): Promise<void> {
       setConsuming(null);
       setLinkAsk({ kind: t.kind, token: t.token, who: t.kind === 'email' ? String(p.address || '') : String(p.fingerprint || '') });
       return;
-    } catch { /* an expired or used link: the consume below says so */ }
+    } catch (e) {
+      // never fall through to using the link unasked (review r4a): an expired or used link says
+      // so; anything else (a rate limit, a network error) asks to try again
+      setConsuming(null);
+      const err = e as ApiError;
+      if (err instanceof ApiError && err.status === 410) setConsumeError('This sign-in link has expired or was already used. Request a new one below.');
+      else { pendingToken = t; setConsumeError('Could not check this sign-in link (' + ((e as Error).message || e) + '). Reload the page to try again.'); }
+      return;
+    }
   }
   try {
     const r = t.kind === 'email' ? await api.emailConsume(t.token) : await api.sshConsume(t.token);

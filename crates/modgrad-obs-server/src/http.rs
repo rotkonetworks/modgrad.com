@@ -563,6 +563,37 @@ async fn static_file(AxState(st): AxState<AppState>, uri: Uri, h: HeaderMap) -> 
 
 /// The legacy unversioned write routes carry no credentials, so they
 /// exist only in dev mode; the v1 routes (`crate::v1`) are authenticated.
+/// The app's content security policy: its own scripts (and wasm), its own
+/// API, no framing (review r4a: the server sent no headers of its own, so a
+/// self-hosted image had none).
+pub const APP_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+/// Security headers on every response, unless a handler set its own (file
+/// downloads carry a sandboxing CSP): nosniff and a referrer policy always;
+/// the app's CSP and no framing on HTML; no-store on API responses, which
+/// may be authenticated.
+async fn headers_layer(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let api = req.uri().path().contains("/api/") || req.uri().path().starts_with("/graphql") || req.uri().path().starts_with("/files/");
+    let mut r = next.run(req).await;
+    let h = r.headers_mut();
+    let set = |h: &mut HeaderMap, k: header::HeaderName, v: &'static str| {
+        if !h.contains_key(&k) {
+            h.insert(k, header::HeaderValue::from_static(v));
+        }
+    };
+    set(h, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(h, header::REFERRER_POLICY, "strict-origin-when-cross-origin");
+    let html = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/html"));
+    if html {
+        set(h, header::CONTENT_SECURITY_POLICY, APP_CSP);
+        set(h, header::X_FRAME_OPTIONS, "DENY");
+    }
+    if api {
+        set(h, header::CACHE_CONTROL, "no-store");
+    }
+    r
+}
+
 pub fn router(st: AppState) -> Router {
     let mut r = Router::new().route("/api/index", get(index));
     if st.mcp_self.is_some() {
@@ -587,6 +618,7 @@ pub fn router(st: AppState) -> Router {
         .route("/api/runs/:run/metrics/:key", get(metric))
         .route("/api/runs/:run/arrays/:key", get(arrays))
         .fallback(static_file)
+        .layer(axum::middleware::from_fn(headers_layer))
         .layer(axum::middleware::from_fn_with_state(st.clone(), crate::portal::rate_layer))
         .with_state(st)
 }

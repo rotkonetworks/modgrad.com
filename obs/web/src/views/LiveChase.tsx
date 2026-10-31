@@ -1,3 +1,4 @@
+import { sameOrigin } from '@/logic/research';
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { themeVersion } from '@/lib/theme';
 import { svgEl, h, showTip, hideTip } from '@/lib/dom';
@@ -25,7 +26,7 @@ const [playing, setPlaying] = createSignal(false);
 const [logScale, setLogScale] = createSignal(false);
 const [swapA, setSwapA] = createSignal(0);
 const [swapB, setSwapB] = createSignal(1);
-const [url, setUrl] = createSignal(new URLSearchParams(location.search).get('brain') || '');
+const [url, setUrl] = createSignal(sameOrigin(new URLSearchParams(location.search).get('brain')) || '');
 
 async function loadBytes(bytes: Uint8Array, from: string) {
   setBusy(true); setStatus(`loading ${from}…`);

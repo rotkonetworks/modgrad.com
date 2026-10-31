@@ -28,12 +28,19 @@ export interface Ledger {
  *  is read under the project's own rules: a private project's research needs its owner's session
  *  or a token, a public one is open (scripts/research_ledger.py --push uploads it). */
 export const LEDGER_RUN = 'research';
+
+/** a URL on this origin, or null: a link must not make the page show another site's file as this
+ *  site's research (review r4a) */
+export function sameOrigin(u: string | null): string | null {
+  if (!u) return null;
+  try { const x = new URL(u, location.href); return x.origin === location.origin ? x.pathname + x.search : null; } catch { return null; }
+}
 export const LEDGER_FILE = 'research.json';
 
 /** where the ledger is read from: `?research=<url>`, else the open project's research run, else
  *  research.json next to the page (a static export) */
 export function ledgerURL(project: string | null, search = location.search): string {
-  const explicit = new URLSearchParams(search).get('research');
+  const explicit = sameOrigin(new URLSearchParams(search).get('research'));
   if (explicit) return explicit;
   if (project) return `api/v1/runs/${encodeURIComponent(project)}/${LEDGER_RUN}/files/${LEDGER_FILE}`;
   return LEDGER_FILE;

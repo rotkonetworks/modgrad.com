@@ -13,6 +13,12 @@ const PANEL_ID = /^[A-Za-z0-9-]+$/;
 
 export interface HashState { run: string | null; project: string | null; isNew: boolean; board: string | null; view: string | null; panel: string | null; user: string | null }
 const HANDLE = /^[a-z0-9-]{3,32}$/;
+/** a run id as the server accepts it: 1 to 3 "/"-separated segments of [A-Za-z0-9_.-], none
+ *  "." or "..". Anything else is dropped: the value is shown in copy-paste shell commands
+ *  (components/Waiting), so it must never carry shell syntax (review r4a). */
+const RUN_ID = /^[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+){0,2}$/;
+const PROJECT = /^[A-Za-z0-9_.-]+$/;
+const okId = (s: string | null, re: RegExp): string | null => (s && s.length <= 256 && re.test(s) && !s.split('/').some((x) => x === '.' || x === '..') ? s : null);
 export function parseHash(h = location.hash): HashState {
   const raw = h.replace(/^#/, '');
   const legacy = raw.match(/^panel-([A-Za-z0-9-]+)$/);
@@ -20,7 +26,7 @@ export function parseHash(h = location.hash): HashState {
   const p = new URLSearchParams(raw);
   const board = p.get('board'), panel = p.get('panel');
   return {
-    run: p.get('run'), project: p.get('project'), isNew: p.has('new'),
+    run: okId(p.get('run'), RUN_ID), project: okId(p.get('project'), PROJECT), isNew: p.has('new'),
     board: board && BOARD_NAME.test(board) ? board : null,
     view: p.get('view'), panel: panel && PANEL_ID.test(panel) ? panel : null,
     user: (() => { const u = (p.get('u') || '').toLowerCase(); return HANDLE.test(u) ? u : null; })(),

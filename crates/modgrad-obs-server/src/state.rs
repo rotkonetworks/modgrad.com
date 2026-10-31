@@ -137,6 +137,11 @@ impl State {
                 if !self.runs.contains_key(&name) && self.runs.keys().any(|k| nested(k, &name) || nested(&name, k)) {
                     return Err(StateError::InvalidRunName(format!("{name} (nested in or around an existing run)")));
                 }
+                // already open: a second create is a resume of the same run, not a reopen (which
+                // re-read state from disk and reset what the open run tracks: review r11)
+                if self.runs.contains_key(&name) {
+                    return Ok(StateResponse::Created { run: name });
+                }
                 let run = if dir.join("config.json").is_file() {
                     // idempotent: a client reconnecting resumes the run
                     Run::open_existing(&dir)?
@@ -189,11 +194,21 @@ impl State {
                         Record::Sample { step, t, sample } => b.push_sample(if *step == AUTO_STEP { last.unwrap_or(0) } else { *step }, t.unwrap_or(now), sample),
                     }
                 }
-                let have = r.summary_map().len();
-                if have + r.new_metric_keys(&b) > modgrad_obs::MAX_RUN_KEYS {
-                    return Err(StateError::Obs(format!("a run has at most {} distinct metric keys (it has {have}); log per-item values as an array or a table instead", modgrad_obs::MAX_RUN_KEYS)));
+                // metric and array keys both count: readers build an entry per key (review r11)
+                let mut new: Vec<String> = Vec::new();
+                for rec in &records {
+                    match rec {
+                        Record::Log { items, .. } => new.extend(items.iter().map(|(k, it)| format!("{}:{k}", if matches!(it, modgrad_obs::Item::Scalar(_)) { "m" } else { "a" }))),
+                        Record::Array { key, .. } => new.push(format!("a:{key}")),
+                        _ => {}
+                    }
+                }
+                let total = r.key_count_with(&new);
+                if total > modgrad_obs::MAX_RUN_KEYS {
+                    return Err(StateError::Obs(format!("a run has at most {} distinct metric and array keys (this write would make {total}); log per-item values as one array or a table instead", modgrad_obs::MAX_RUN_KEYS)));
                 }
                 r.append_batch(&b)?;
+                r.add_keys(&new)?;
                 if let Some(l) = last {
                     self.last_step.insert(run.clone(), l);
                 }

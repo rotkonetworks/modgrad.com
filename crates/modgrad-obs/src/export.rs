@@ -144,7 +144,11 @@ pub fn metric_json(rd: &RunData, key: &str, range: std::ops::Range<u64>, stride:
 /// The dashboard JSON for one array key: records at evenly strided steps
 /// (at most `max_steps`, last kept), each mean-pooled to its kind's cap.
 pub fn array_json(rd: &RunData, key: &str, max_steps: usize) -> Option<Value> {
-    let recs = rd.array_series(key);
+    array_json_of(&rd.array_series(key), key, max_steps)
+}
+
+/// [`array_json`] over one key's records, already selected.
+fn array_json_of(recs: &[&crate::ArrayRecord], key: &str, max_steps: usize) -> Option<Value> {
     let n = recs.len();
     if n == 0 {
         return None;
@@ -187,6 +191,17 @@ pub fn array_json(rd: &RunData, key: &str, max_steps: usize) -> Option<Value> {
 /// `rel` is the run's path relative to the obs root (e.g. `runs/bkk07/mid`);
 /// file names in the entry are relative to that path.
 pub fn build_run(rd: &RunData, rel: &str, source: &str) -> (Value, Vec<(String, Value)>) {
+    build(rd, rel, source, true)
+}
+
+/// The index entry alone: no plot files are built (what the server's index
+/// needs; building and dropping every file made a cold index read cost
+/// keys x chunks: review r11). Linear in the run's records.
+pub fn build_entry(rd: &RunData, rel: &str, source: &str) -> Value {
+    build(rd, rel, source, false).0
+}
+
+fn build(rd: &RunData, rel: &str, source: &str, with_files: bool) -> (Value, Vec<(String, Value)>) {
     let mut files: Vec<(String, Value)> = Vec::new();
     let rows = merged(rd);
     let keys = rd.metric_keys();
@@ -204,10 +219,12 @@ pub fn build_run(rd: &RunData, rel: &str, source: &str) -> (Value, Vec<(String, 
     for (k, (st, va)) in series {
         let file = format!("metrics/{}.json", key_file(k));
         metric_files.insert(k.to_string(), json!({ "file": file, "n": st.len() }));
-        files.push((file, json!({ "key": k, "step": st, "value": va })));
+        if with_files {
+            files.push((file, json!({ "key": k, "step": st, "value": va })));
+        }
     }
     let has_small = rows.len() > SMALL_THRESHOLD;
-    if has_small {
+    if has_small && with_files {
         let all: Vec<(&u64, &BTreeMap<String, f64>)> = rows.iter().collect();
         let block = all.len().div_ceil(SMALL_ROWS);
         let mut steps = Vec::new();
@@ -229,15 +246,23 @@ pub fn build_run(rd: &RunData, rel: &str, source: &str) -> (Value, Vec<(String, 
         }
         files.push(("metrics.small.json".into(), json!({ "step": steps, "keys": cols, "block": block })));
     }
-    let mut array_index = Map::new();
-    for k in rd.array_keys() {
-        let recs = rd.array_series(&k);
-        let file = format!("arrays/{}.json", key_file(&k));
-        array_index.insert(k.clone(), json!({ "file": file, "kind": recs[0].kind, "shape": recs[recs.len() - 1].shape, "n_steps": recs.len() }));
-        files.push((file, array_json(rd, &k, ARRAY_STEPS).unwrap()));
+    // arrays grouped by key in one pass (a per-key scan was records x keys: review r11)
+    let mut by_key: BTreeMap<&str, Vec<&crate::ArrayRecord>> = BTreeMap::new();
+    for a in &rd.arrays {
+        by_key.entry(a.key.as_str()).or_default().push(a);
     }
-    let ev: Vec<Value> = rd.events.iter().rev().take(200).rev().map(|e| json!({"step": e.step, "t": jnum(e.t), "text": e.text})).collect();
-    files.push(("events.json".into(), json!(ev)));
+    let mut array_index = Map::new();
+    for (k, recs) in &by_key {
+        let file = format!("arrays/{}.json", key_file(k));
+        array_index.insert(k.to_string(), json!({ "file": file, "kind": recs[0].kind, "shape": recs[recs.len() - 1].shape, "n_steps": recs.len() }));
+        if with_files && let Some(v) = array_json_of(recs, k, ARRAY_STEPS) {
+            files.push((file, v));
+        }
+    }
+    if with_files {
+        let ev: Vec<Value> = rd.events.iter().rev().take(200).rev().map(|e| json!({"step": e.step, "t": jnum(e.t), "text": e.text})).collect();
+        files.push(("events.json".into(), json!(ev)));
+    }
 
     let mut cfg = Map::new();
     flatten("", &rd.config["config"], &mut cfg, 3);

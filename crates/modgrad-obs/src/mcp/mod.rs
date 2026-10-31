@@ -172,8 +172,9 @@ impl Server {
         if let Value::Array(batch) = msg {
             // a batch is bounded: each entry is a full answer (review r10: 36,000 tools/list in
             // one 2 MB body made 188 MB of output)
-            if batch.len() > MAX_BATCH {
-                return Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": format!("a batch holds at most {MAX_BATCH} requests")}}));
+            // JSON-RPC has no nested batches: one inside another multiplied the cap (review r11)
+            if batch.len() > MAX_BATCH || batch.iter().any(Value::is_array) {
+                return Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": format!("a batch holds at most {MAX_BATCH} requests, none of them a batch")}}));
             }
             let out: Vec<Value> = batch.iter().filter_map(|m| self.handle(m)).collect();
             return (!out.is_empty()).then_some(Value::Array(out));

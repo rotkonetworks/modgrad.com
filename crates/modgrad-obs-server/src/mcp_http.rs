@@ -33,10 +33,35 @@ pub async fn post_mcp(AxState(st): AxState<AppState>, peer: Option<axum::extract
     // the tool calls below reach this server over loopback: they carry the caller's address so
     // each agent has its own per-client limits (review r4b: all agents shared 127.0.0.1's)
     let client = crate::portal::client_ip(peer.map(|c| c.0), &h);
-    // a few at a time: each holds a blocking thread and its whole answer (review r10)
+    // a few at a time: each holds a blocking thread and its whole answer (review r10); at most
+    // two per client, so one client's slow calls cannot hold every slot (review r11)
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-    let Ok(_slot) = SLOTS.acquire().await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
-    let reply = tokio::task::spawn_blocking(move || {
+    static PER_CLIENT: std::sync::Mutex<Option<std::collections::HashMap<String, usize>>> = std::sync::Mutex::new(None);
+    struct Held(String);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let mut g = PER_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = g.as_mut()
+                && let Some(n) = m.get_mut(&self.0)
+            {
+                *n -= 1;
+                if *n == 0 {
+                    m.remove(&self.0);
+                }
+            }
+        }
+    }
+    let _mine = {
+        let mut g = PER_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+        let n = g.get_or_insert_with(Default::default).entry(client.clone()).or_insert(0);
+        if *n >= MCP_PER_CLIENT {
+            return (StatusCode::TOO_MANY_REQUESTS, axum::Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32000, "message": format!("at most {MCP_PER_CLIENT} MCP requests in flight per client")}}))).into_response();
+        }
+        *n += 1;
+        Held(client.clone())
+    };
+    let Ok(Ok(_slot)) = tokio::time::timeout(MCP_TIMEOUT, SLOTS.acquire()).await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+    let work = tokio::task::spawn_blocking(move || {
         let server = Server::new(Box::new(RemoteStore::new(&internal, token)));
         // URLs in tool output (board links, the store description) name the
         // loopback address; show the caller the address it used instead
@@ -45,14 +70,23 @@ pub async fn post_mcp(AxState(st): AxState<AppState>, peer: Option<axum::extract
             fix_urls(v, &internal, &public);
         }
         r
-    })
-    .await;
+    });
+    // an answer that takes longer is dropped (the blocking work finishes on its own; its reads
+    // are bounded by the read caps)
+    let Ok(reply) = tokio::time::timeout(MCP_TIMEOUT, work).await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32000, "message": "the request took too long; ask for less (fewer runs or keys)"}}))).into_response();
+    };
     match reply {
         Ok(Some(v)) => ([(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response(),
         Ok(None) => StatusCode::ACCEPTED.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
+
+/// MCP requests one client may have in flight.
+const MCP_PER_CLIENT: usize = 2;
+/// Longest an MCP request may take, waiting for a slot included.
+const MCP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// `GET /mcp`: no server-to-client stream is offered (allowed by the spec).
 pub async fn get_mcp() -> Response {

@@ -144,6 +144,8 @@ jobs:
               -p 127.0.0.1:${{ env.APP_SSH_PORT }}:2222 \
               -v ${{ env.APP_VOLUME }}:/data \
               -e MODGRAD_JMAP_URL -e MODGRAD_JMAP_USER -e MODGRAD_JMAP_PASS \
+              --memory 700m --memory-swap 700m --pids-limit 512 \
+              --cap-drop ALL --security-opt no-new-privileges \
               --restart unless-stopped \
               "$APP_IMAGE" \
               --public-url ${{ env.APP_PUBLIC_URL }} \

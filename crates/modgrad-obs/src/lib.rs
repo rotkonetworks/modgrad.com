@@ -148,6 +148,36 @@ pub struct Run {
     /// Run summary (W&B semantics): last value of every logged scalar,
     /// overridable with [`Run::summary`]. Written to `summary.json`.
     summary: Map<String, Value>,
+    /// Every metric (`m:`) and array (`a:`) key the run has, persisted in
+    /// [`KEYS_FILE`]: what [`MAX_RUN_KEYS`] counts. Kept apart from the
+    /// summary, which is only written at finish (review r11: a reopen or a
+    /// restart reset a count taken from the summary).
+    keys: std::collections::BTreeSet<String>,
+}
+
+/// The run's key set (see [`Run::key_count_with`]).
+pub const KEYS_FILE: &str = ".keys.json";
+
+/// Every metric and array key in a run directory, from its files (a run
+/// from before [`KEYS_FILE`]).
+fn scan_keys(dir: &Path) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let lines = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+    for l in lines("metrics.jsonl").lines() {
+        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(l) {
+            out.extend(m.keys().filter(|k| !RESERVED_KEYS.contains(&k.as_str())).map(|k| format!("m:{k}")));
+        }
+    }
+    for l in lines("arrays.jsonl").lines() {
+        #[derive(Deserialize)]
+        struct K {
+            key: String,
+        }
+        if let Ok(k) = serde_json::from_str::<K>(l) {
+            out.insert(format!("a:{}", k.key));
+        }
+    }
+    out
 }
 
 /// One logged value, mirroring W&B's value types: a scalar goes to the
@@ -471,6 +501,7 @@ impl Run {
             t0: Instant::now(),
             start_unix: meta.start_unix,
             summary: Map::new(),
+            keys: Default::default(),
         })
     }
 
@@ -488,6 +519,7 @@ impl Run {
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| v["summary"].as_object().cloned())
             .unwrap_or_default();
+        let keys = std::fs::read(dir.join(KEYS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| scan_keys(dir));
         let behind = (now_unix() - start_unix).max(0.0);
         Ok(Run {
             metrics: open_append(&dir.join("metrics.jsonl"))?,
@@ -498,6 +530,7 @@ impl Run {
             t0: Instant::now().checked_sub(std::time::Duration::from_secs_f64(behind)).unwrap_or_else(Instant::now),
             start_unix,
             summary,
+            keys,
         })
     }
 
@@ -714,10 +747,25 @@ impl Run {
         self.write_summary(None)
     }
 
-    /// Metric keys `b` would add to this run (not yet in its summary).
-    pub fn new_metric_keys(&self, b: &Batch) -> usize {
-        let mut seen = std::collections::HashSet::new();
-        b.last.iter().filter(|(k, _)| !self.summary.contains_key(k) && seen.insert(k.as_str())).count()
+    /// Distinct keys the run would have with `new` added (`m:<metric>`,
+    /// `a:<array>`): checked against [`MAX_RUN_KEYS`] before a write.
+    pub fn key_count_with(&self, new: &[String]) -> usize {
+        let mut extra: Vec<&String> = new.iter().filter(|k| !self.keys.contains(*k)).collect();
+        extra.sort();
+        extra.dedup();
+        self.keys.len() + extra.len()
+    }
+
+    /// Record keys a write added; persisted when the set grew.
+    pub fn add_keys(&mut self, new: &[String]) -> io::Result<()> {
+        let before = self.keys.len();
+        self.keys.extend(new.iter().cloned());
+        if self.keys.len() == before {
+            return Ok(());
+        }
+        let tmp = self.dir.join(".keys.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&self.keys)?)?;
+        std::fs::rename(tmp, self.dir.join(KEYS_FILE))
     }
 
     /// Current in-memory summary.

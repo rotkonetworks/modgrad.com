@@ -107,31 +107,51 @@ fn commit<'a>(snap: &'a Snapshot, run: &str) -> Result<&'a RunCommit, ReadError>
 /// every request (review r3b).
 fn index_entry(name: &str, c: &RunCommit) -> Result<Value, ReadError> {
     type Key = ([u64; 3], bool, [Option<(u64, std::time::SystemTime)>; 3]);
+    type Cache = std::collections::HashMap<std::path::PathBuf, (Key, std::sync::Arc<Value>, usize)>;
     // keyed by the run's directory: several servers in one process (tests) never share an entry
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (Key, Value)>>> = std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(Cache, usize)>> = std::sync::OnceLock::new();
+    // one build per run at a time: concurrent misses wait for it instead of each building (review r11)
+    static BUILDING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
     let stamp = |f: &str| std::fs::metadata(c.dir.join(f)).ok().and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
     let key: Key = (c.committed, c.finished, [stamp("config.json"), stamp("summary.json"), stamp("samples.jsonl")]);
     let cache = CACHE.get_or_init(Default::default);
-    if let Some((k, v)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&c.dir) {
-        if *k == key {
-            return Ok(v.clone());
-        }
+    let hit = || cache.lock().unwrap_or_else(|e| e.into_inner()).0.get(&c.dir).filter(|(k, _, _)| *k == key).map(|(_, v, _)| (**v).clone());
+    if let Some(v) = hit() {
+        return Ok(v);
+    }
+    let gate = BUILDING.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).entry(c.dir.clone()).or_default().clone();
+    let _building = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = hit() {
+        return Ok(v);
     }
     let rd = load(c)?;
     let rel = format!("runs/{name}");
     let source = modgrad_obs::export::source_of(&rd, Some(name));
-    let mut entry = modgrad_obs::export::build_run(&rd, &rel, &source).0;
+    let mut entry = modgrad_obs::export::build_entry(&rd, &rel, &source);
     entry["n_samples"] = serde_json::json!(modgrad_obs::count_samples(&c.dir));
-    let mut m = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 20_000 {
-        m.clear();
+    let size = serde_json::to_vec(&entry).map_or(0, |b| b.len());
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let (m, bytes) = &mut *g;
+    // bounded by bytes, not entries (review r11: entries of 10k array keys each)
+    if let Some((_, _, old)) = m.remove(&c.dir) {
+        *bytes -= old;
     }
-    m.insert(c.dir.clone(), (key, entry.clone()));
+    if *bytes + size > INDEX_CACHE_BYTES || m.len() >= 20_000 {
+        m.clear();
+        *bytes = 0;
+    }
+    if size <= INDEX_CACHE_BYTES / 4 {
+        m.insert(c.dir.clone(), (key, std::sync::Arc::new(entry.clone()), size));
+        *bytes += size;
+    }
     Ok(entry)
 }
 
 /// Values one history read may build (keys x rows).
 pub const MAX_HISTORY_CELLS: usize = 4_000_000;
+
+/// Bytes of index entries kept in memory.
+const INDEX_CACHE_BYTES: usize = 64 << 20;
 
 fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
     match req {
@@ -159,12 +179,20 @@ fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
             let known = rd.metric_keys();
             // only keys the run has get a column (an unknown key was a full column of NaN: review r8)
             // de-duplicated and capped here, so every caller (v1, the W&B door, MCP) gets it (review r10)
+            let known_set: std::collections::HashSet<&str> = known.iter().map(String::as_str).collect();
             let mut seen = std::collections::HashSet::new();
             let keys: Vec<String> = if keys.is_empty() {
                 known.clone()
             } else {
-                keys.into_iter().filter(|k| known.contains(k) && seen.insert(k.clone())).take(crate::http::MAX_HISTORY_KEYS).collect()
+                keys.into_iter().take(crate::http::MAX_HISTORY_KEYS * 4).filter(|k| known_set.contains(k.as_str()) && seen.insert(k.clone())).take(crate::http::MAX_HISTORY_KEYS).collect()
             };
+            // refused before the merge (which was rows x keys of work ahead of the cap: review r11)
+            let rows_in: usize = rd.metrics.iter().filter(|r| range.contains(&r.step)).map(|r| r.step).collect::<std::collections::HashSet<u64>>().len();
+            let bound = rows_in.div_ceil(stride.max(1)).saturating_mul(keys.len().max(1));
+            if bound > MAX_HISTORY_CELLS {
+                return Err(ReadError::TooLarge { cells: bound, cap: MAX_HISTORY_CELLS });
+            }
+            let want: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
             // merge rows by step (later wins), as the static export does
             let mut rows: std::collections::BTreeMap<u64, (f64, std::collections::BTreeMap<&str, f64>)> = Default::default();
             for r in &rd.metrics {
@@ -173,9 +201,10 @@ fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
                 }
                 let e = rows.entry(r.step).or_insert((r.t, Default::default()));
                 e.0 = r.t;
-                for k in &keys {
-                    if let Some(v) = r.values.get(k) {
-                        e.1.insert(k.as_str(), *v);
+                // the record's own values against the wanted set: O(values), not O(keys)
+                for (k, v) in &r.values {
+                    if let Some(k) = want.get(k.as_str()) {
+                        e.1.insert(*k, *v);
                     }
                 }
             }

@@ -297,6 +297,11 @@ async fn file_store_with_tokens_and_rejections() {
     assert_eq!(put("/api/v1/runs/p/r/files/page.html", Some(&a.p), b"<script>alert(1)</script>".to_vec()).await, StatusCode::OK);
     let (c, _, _) = raw(&a.r, "GET", "/runs/p/r/files/page.html", None, &[], vec![]).await;
     assert_eq!(c, StatusCode::NOT_FOUND, "the static root does not serve uploaded files");
+    // ...under any spelling of the path (review r1: `//` and `/./` slipped past the checks)
+    for alt in ["/runs/p/r//files/page.html", "/runs/p/r/./files/page.html", "/runs/p//r/files/page.html", "/runs//p/r/files/page.html", "/./runs/p/r/files/page.html"] {
+        let (c, _, _) = raw(&a.r, "GET", alt, None, &[], vec![]).await;
+        assert_eq!(c, StatusCode::NOT_FOUND, "{alt}");
+    }
     let (_, h, _) = raw(&a.r, "GET", "/api/v1/runs/p/r/files/page.html", None, &[], vec![]).await;
     assert_eq!(h["content-type"], "application/octet-stream");
     // no credential, a wrong one, another project's

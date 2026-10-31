@@ -504,6 +504,12 @@ async fn static_file(AxState(st): AxState<AppState>, uri: Uri, h: HeaderMap) -> 
         return Ok(crate::onboard::quickstart(&st, &h));
     }
     let Some(root) = &st.static_dir else { return Err(ApiError::NotFound) };
+    // one spelling per file: no empty, `.` or `..` segments, before any check reads the path
+    // (`Path::components` drops `//` and `/./`, so `runs/p/r//files/x.html` would pass the
+    // checks below as written and still open the file)
+    if !rel.is_empty() && rel.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
+        return Err(ApiError::NotFound);
+    }
     // `/`: the obs root's dashboard.html, or the app's own index.html (obs/web/dist)
     let rel = if !rel.is_empty() && !APP_PATHS.contains(&rel) { rel } else if root.join("dashboard.html").is_file() { "dashboard.html" } else { "index.html" };
     // a store root served as files: its runs and boards read like the API

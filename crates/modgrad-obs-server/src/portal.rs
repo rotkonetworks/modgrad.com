@@ -240,6 +240,11 @@ pub fn viewer(st: &AppState, h: &HeaderMap) -> Viewer {
 /// May this request read `project`? Looks at the session and token only
 /// when the project is private.
 pub fn access(st: &AppState, h: &HeaderMap, project: &str) -> Access {
+    // no project is no permission (a run path with an empty first segment
+    // must not read as an open, unowned project)
+    if project.is_empty() {
+        return Access::Denied;
+    }
     match st.auth.owned(project) {
         Some(o) if o.visibility == Visibility::Private => st.auth.readable(project, &viewer(st, h)),
         _ => Access::Open,

@@ -168,6 +168,10 @@ export default function Panel(props: { panel: PanelT; inFocus?: boolean }) {
     const when = <T,>(c: boolean, items: T[]): T[] => (c ? items : []);
     openMenu(anchor, [
       { label: 'ema .9 (smoothing)', run: st('ema', 'ema .9') },
+      { label: 'roll 50 (trailing mean of 50 points)', run: st('roll', 'roll 50') },
+      { label: 'roll 50 max (running max)', run: st('roll', 'roll 50 max') },
+      { label: 'diff (change per point)', run: st('diff', 'diff') },
+      { label: 'rate (change per unit of x)', run: st('diff', 'rate') },
       ...when(vf.includes('seed') || hasReplicates(runs), [{ label: 'mean±sd over seed', run: st('agg', 'mean±sd over seed') }]),
       ...vf.slice(0, 6).map((f) => ({ label: `colour by ${f}`, run: st('by', `by ${f}`) })),
       ...when(metrics.length > 1, [{ label: 'split by metric', run: st('split', 'split metric') }]),

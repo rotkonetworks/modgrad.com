@@ -6,7 +6,7 @@ import type { Board, BoardVar, Chip, Lineage, Panel, PanelView, Parsed } from '@
 import { validSummaries } from '@/logic/summaries';
 
 export const BOARD_VERSION = 2;
-export const STAGE_KINDS = ['ema', 'by', 'agg', 'split', 'x', 'forecast', 'log', 'norm', 'baseline', 'align', 'show', 'heatmap', 'stitch'];
+export const STAGE_KINDS = ['ema', 'roll', 'diff', 'by', 'agg', 'split', 'x', 'forecast', 'log', 'norm', 'baseline', 'align', 'show', 'heatmap', 'stitch'];
 
 export const uid = (): string => 'p' + Math.random().toString(36).slice(2, 10).replace(/[^a-z0-9]/g, '0');
 export const quote = (s: unknown): string => '"' + String(s).replace(/"/g, '') + '"';

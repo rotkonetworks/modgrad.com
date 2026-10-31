@@ -21,6 +21,14 @@
 //!   offsets must be contiguous (a gap answers [`Ingest::Refetch`], an
 //!   overlap is trimmed), a line cut by the end of a range is carried to the
 //!   next call.
+//! * **Threaded.** With the `threads` feature a metrics range of at least two
+//!   pieces is cut at line boundaries, the pieces are parsed in parallel
+//!   (each by its own scanner, cells resolved to column indices), and the
+//!   rows are applied in order: the same store as one thread makes, which a
+//!   test pins ([`RunStore::set_piece_bytes`]).
+//! * **Counted.** [`RowStats`]: rows, newest step and time of the metrics
+//!   stream, as the same pass sees them; [`Census`] is the full count (keys,
+//!   array records, events) for a run the dashboard has not opened.
 //! * **Accounted.** [`RunStore::mem_bytes`] is what the store holds, so the
 //!   tab can enforce a budget across runs.
 //!
@@ -41,6 +49,10 @@ pub const GAP: f32 = f32::from_bits(0x7fc0_0001);
 pub fn is_gap(x: f32) -> bool {
     x.to_bits() == GAP.to_bits()
 }
+
+/// Piece size of the threaded metrics parse: small enough to spread an 8 MiB
+/// page over every core, large enough that a piece outweighs its task.
+pub const DEFAULT_PIECE_BYTES: usize = 256 << 10;
 
 /// Events kept (the newest), by count and by text bytes.
 pub const EVENTS_KEEP: usize = 2000;
@@ -135,6 +147,15 @@ impl Rows {
     }
 
     fn put(&mut self, intern: &Interner, step: u64, t: f64, cells: &[(std::borrow::Cow<'_, str>, f64)]) {
+        // the lookup table is borrowed while the columns are written: move it out for the call
+        let col_of = std::mem::take(&mut self.col_of);
+        self.put_resolved(step, t, cells.len(), cells.iter().map(|(k, v)| (intern.get(k).and_then(|id| col_of.get(id as usize).copied().flatten()), *v)));
+        self.col_of = col_of;
+    }
+
+    /// `put` with the cells already resolved to column indices (`None`: a key
+    /// with no column, which still makes the row non-empty).
+    fn put_resolved(&mut self, step: u64, t: f64, n_cells: usize, cells: impl Iterator<Item = (Option<usize>, f64)>) {
         let slot = match self.steps.last() {
             Some(&last) if step > last => None,
             None => None,
@@ -142,7 +163,7 @@ impl Rows {
         };
         let at = match slot {
             None => {
-                if cells.is_empty() {
+                if n_cells == 0 {
                     return;
                 }
                 self.steps.push(step);
@@ -157,7 +178,7 @@ impl Rows {
                 i
             }
             Some(Err(i)) => {
-                if cells.is_empty() {
+                if n_cells == 0 {
                     return;
                 }
                 self.steps.insert(i, step);
@@ -168,9 +189,9 @@ impl Rows {
                 i
             }
         };
-        for (k, v) in cells {
-            let Some(c) = intern.get(k).and_then(|id| self.col_of.get(id as usize).copied().flatten()) else { continue };
-            self.cols[c].1[at] = if v.is_nan() { f32::NAN } else { *v as f32 };
+        for (c, v) in cells {
+            let Some(c) = c else { continue };
+            self.cols[c].1[at] = if v.is_nan() { f32::NAN } else { v as f32 };
         }
     }
 
@@ -228,6 +249,203 @@ pub struct Chart {
     pub n: usize,
 }
 
+/// What the metrics stream's rows add up to, counted by the pass that
+/// materialises the columns (no extra parse). `n_rows` counts a row whenever
+/// its step differs from the previous row's (the index entry's rule);
+/// `disordered` says a step went backwards, in which case `n_rows` counts a
+/// returning step again.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RowStats {
+    pub n_rows: usize,
+    pub last_step: Option<u64>,
+    pub last_t: Option<f64>,
+    pub disordered: bool,
+    prev: Option<u64>,
+}
+
+impl RowStats {
+    fn note(&mut self, step: u64, t: f64) {
+        if self.prev != Some(step) {
+            self.n_rows += 1;
+        }
+        self.disordered |= self.prev.is_some_and(|p| step < p);
+        self.prev = Some(step);
+        self.last_step = self.last_step.max(Some(step));
+        if t.is_finite() {
+            self.last_t = Some(self.last_t.map_or(t, |a| a.max(t)));
+        }
+    }
+}
+
+/// Rows of one piece of a metrics range, cells resolved to column indices
+/// (`u32::MAX`: no column).
+#[derive(Default)]
+struct PieceRows {
+    skipped: usize,
+    steps: Vec<u64>,
+    ts: Vec<f64>,
+    /// end of each row's cells in `cells`
+    ends: Vec<usize>,
+    cells: Vec<(u32, f64)>,
+}
+
+fn parse_piece(piece: &[u8], sel: &MetricSel, intern: &Interner, col_of: &[Option<usize>]) -> PieceRows {
+    let mut sc = ChunkScanner::default();
+    let mut out = PieceRows::default();
+    sc.metrics(piece, sel, |step, t, cells| {
+        out.steps.push(step);
+        out.ts.push(t);
+        for (k, v) in cells {
+            let c = intern.get(k).and_then(|id| col_of.get(id as usize).copied().flatten()).map_or(u32::MAX, |c| c as u32);
+            out.cells.push((c, *v));
+        }
+        out.ends.push(out.cells.len());
+    });
+    out.skipped = sc.skipped;
+    out
+}
+
+/// `bytes` cut after newlines into pieces of about `piece` bytes; `bytes`
+/// must end with a newline.
+fn split_lines(bytes: &[u8], piece: usize) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let mut end = (at + piece.max(1)).min(bytes.len());
+        if end < bytes.len() {
+            end += bytes[end - 1..].iter().position(|&b| b == b'\n').map_or(bytes.len() - end, |i| i);
+        }
+        out.push(&bytes[at..end]);
+        at = end;
+    }
+    out
+}
+
+/// The part of `bytes` (which start at `offset`) that a stream read up to
+/// `next` has not seen; `Err` is the answer when there is none (a gap, or
+/// nothing new).
+fn fresh(next: u64, offset: u64, bytes: &[u8]) -> Result<&[u8], Ingest> {
+    if offset > next {
+        return Err(Ingest::Refetch { from: next });
+    }
+    let chunk = &bytes[((next - offset) as usize).min(bytes.len())..];
+    if chunk.is_empty() { Err(Ingest::Ok { next }) } else { Ok(chunk) }
+}
+
+/// The full count of a run, for the dashboard's run list: every metric key
+/// with its number of points, the array keys with record count, kind and
+/// newest shape, the number of events, and the [`RowStats`]. One streaming
+/// pass over the three streams with nothing kept but the counts (it parses
+/// every key of every row, so it is the slow way to learn a run; the
+/// [`RunStore`] learns the rows, the newest step and its wanted keys' counts
+/// from the pass that fills its columns). A key's count is exact for a
+/// history whose steps never decrease (the index entry's in-order count).
+#[derive(Default)]
+pub struct Census {
+    metrics: Cursor,
+    arrays: Cursor,
+    events: Cursor,
+    /// key -> (points, newest step counted)
+    keys: HashMap<String, (usize, Option<u64>)>,
+    stats: RowStats,
+    /// key -> (kind, newest shape, records)
+    by_array: std::collections::BTreeMap<String, (String, Vec<usize>, usize)>,
+    array_step: Option<u64>,
+    n_events: usize,
+    scratch: Vec<u8>,
+    skipped: usize,
+}
+
+impl Census {
+    pub fn new() -> Census {
+        Census::default()
+    }
+
+    pub fn next_offset(&self, s: Stream) -> u64 {
+        match s {
+            Stream::Metrics => self.metrics.next,
+            Stream::Arrays => self.arrays.next,
+            Stream::Events => self.events.next,
+        }
+    }
+
+    /// As [`RunStore::ingest`].
+    pub fn ingest(&mut self, stream: Stream, offset: u64, bytes: &[u8]) -> Ingest {
+        let chunk = match fresh(self.next_offset(stream), offset, bytes) {
+            Ok(c) => c,
+            Err(done) => return done,
+        };
+        match stream {
+            Stream::Metrics => {
+                self.metrics.next += chunk.len() as u64;
+                let (keys, stats) = (&mut self.keys, &mut self.stats);
+                self.metrics.scan.metrics(chunk, &MetricSel::All, |step, t, cells| {
+                    stats.note(step, t);
+                    for (k, _) in cells {
+                        let e = match keys.get_mut(&**k) {
+                            Some(e) => e,
+                            None => keys.entry(k.to_string()).or_insert((0, None)),
+                        };
+                        if e.1 != Some(step) {
+                            e.0 += 1;
+                            e.1 = Some(step);
+                        }
+                    }
+                });
+            }
+            Stream::Arrays => {
+                self.arrays.next += chunk.len() as u64;
+                let (by, last, scratch) = (&mut self.by_array, &mut self.array_step, &mut self.scratch);
+                self.arrays.scan.lines(chunk, |line| {
+                    parse_array_line(line, scratch, |_, _| true, false, |v| {
+                        *last = (*last).max(Some(v.step));
+                        match by.get_mut(v.key) {
+                            Some((kind, shape, n)) => {
+                                *kind = v.kind.to_string();
+                                shape.clone_from(&v.shape);
+                                *n += 1;
+                            }
+                            None => {
+                                by.insert(v.key.to_string(), (v.kind.to_string(), v.shape.clone(), 1));
+                            }
+                        }
+                    })
+                });
+            }
+            Stream::Events => {
+                self.events.next += chunk.len() as u64;
+                let n = &mut self.n_events;
+                self.events.scan.events(chunk, |_, _, _| *n += 1);
+            }
+        }
+        Ingest::Ok { next: self.next_offset(stream) }
+    }
+
+    pub fn row_stats(&self) -> RowStats {
+        self.stats
+    }
+    /// Newest step over rows and array records.
+    pub fn last_step(&self) -> Option<u64> {
+        self.stats.last_step.max(self.array_step)
+    }
+    /// `(key, points)` in name order.
+    pub fn metric_counts(&self) -> Vec<(&str, usize)> {
+        let mut v: Vec<(&str, usize)> = self.keys.iter().map(|(k, e)| (k.as_str(), e.0)).collect();
+        v.sort_unstable();
+        v
+    }
+    /// Array keys in name order.
+    pub fn array_infos(&self) -> Vec<ArrayKeyInfo> {
+        self.by_array.iter().map(|(k, (kind, shape, n))| ArrayKeyInfo { key: k.clone(), kind: kind.clone(), n_steps: *n, shape: shape.clone(), open: false }).collect()
+    }
+    pub fn n_events(&self) -> usize {
+        self.n_events
+    }
+    pub fn skipped_lines(&self) -> usize {
+        self.skipped + self.metrics.scan.skipped + self.arrays.scan.skipped + self.events.scan.skipped
+    }
+}
+
 pub struct RunStore {
     intern: Interner,
     want: BTreeSet<String>,
@@ -240,6 +458,9 @@ pub struct RunStore {
     awant: BTreeSet<u32>,
     adata: HashMap<u32, Vec<ArrayRec>>,
     scratch: Vec<u8>,
+    stats: RowStats,
+    /// metrics ranges of at least two of these are parsed in pieces (0: never)
+    piece_bytes: usize,
     ev: VecDeque<EventRec>,
     ev_bytes: usize,
     ev_total: u64,
@@ -267,6 +488,8 @@ impl RunStore {
             awant: BTreeSet::new(),
             adata: HashMap::new(),
             scratch: Vec::new(),
+            stats: RowStats::default(),
+            piece_bytes: if cfg!(feature = "threads") { DEFAULT_PIECE_BYTES } else { 0 },
             ev: VecDeque::new(),
             ev_bytes: 0,
             ev_total: 0,
@@ -293,7 +516,10 @@ impl RunStore {
     /// gone: use [`RunStore::clear`] for that.
     pub fn reset_stream(&mut self, s: Stream) {
         match s {
-            Stream::Metrics => self.metrics.reset(),
+            Stream::Metrics => {
+                self.metrics.reset();
+                self.stats = RowStats::default();
+            }
             Stream::Arrays => {
                 self.arrays.reset();
                 self.ameta.clear();
@@ -337,7 +563,7 @@ impl RunStore {
         }
         self.sel = MetricSel::Keys(self.want.clone());
         if self.metrics.next > 0 {
-            self.metrics.reset();
+            self.reset_stream(Stream::Metrics);
             Some(0)
         } else {
             None
@@ -371,20 +597,14 @@ impl RunStore {
 
     /// Feed bytes `[offset, offset + bytes.len())` of `stream`.
     pub fn ingest(&mut self, stream: Stream, offset: u64, bytes: &[u8]) -> Ingest {
-        let next = self.cursor(stream).next;
-        if offset > next {
-            return Ingest::Refetch { from: next };
-        }
-        let skip = ((next - offset) as usize).min(bytes.len());
-        let chunk = &bytes[skip..];
-        if chunk.is_empty() {
-            return Ingest::Ok { next };
-        }
+        let chunk = match fresh(self.cursor(stream).next, offset, bytes) {
+            Ok(c) => c,
+            Err(done) => return done,
+        };
         match stream {
             Stream::Metrics => {
                 self.metrics.next += chunk.len() as u64;
-                let (rows, intern) = (&mut self.rows, &self.intern);
-                self.metrics.scan.metrics(chunk, &self.sel, |step, t, cells| rows.put(intern, step, t, cells));
+                self.ingest_metrics(chunk);
             }
             Stream::Events => {
                 self.events.next += chunk.len() as u64;
@@ -423,6 +643,76 @@ impl RunStore {
         }
         let c = self.cursor(stream);
         Ingest::Ok { next: c.next }
+    }
+
+    /// Cells of a metrics range, in order, through the carrying scanner.
+    fn metrics_serial(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let (rows, intern, stats) = (&mut self.rows, &self.intern, &mut self.stats);
+        self.metrics.scan.metrics(chunk, &self.sel, |step, t, cells| {
+            stats.note(step, t);
+            rows.put(intern, step, t, cells);
+        });
+    }
+
+    /// A metrics range. A large one is cut at line boundaries: the first line
+    /// (which may complete a carried one) and the unfinished tail go through
+    /// the scanner, the whole lines between them are split into pieces that
+    /// parse independently (in parallel with `threads`) and are applied in
+    /// order. A piece ends with a newline, so its scanner never carries and
+    /// sees each line as a whole, which is what the carrying scanner does to
+    /// a line inside one chunk: the rows, the skipped count and the store
+    /// are those of [`RunStore::metrics_serial`].
+    fn ingest_metrics(&mut self, chunk: &[u8]) {
+        let piece = self.piece_bytes;
+        if piece == 0 || chunk.len() < 2 * piece {
+            return self.metrics_serial(chunk);
+        }
+        let Some(first) = chunk.iter().position(|&b| b == b'\n') else { return self.metrics_serial(chunk) };
+        let (head, rest) = chunk.split_at(first + 1);
+        let Some(last) = rest.iter().rposition(|&b| b == b'\n') else { return self.metrics_serial(chunk) };
+        let (mid, tail) = rest.split_at(last + 1);
+        self.metrics_serial(head);
+        let pieces = split_lines(mid, piece);
+        let (sel, intern, col_of) = (&self.sel, &self.intern, &self.rows.col_of[..]);
+        let parse = |p: &&[u8]| parse_piece(p, sel, intern, col_of);
+        #[cfg(feature = "threads")]
+        let parsed: Vec<PieceRows> = {
+            use rayon::prelude::*;
+            pieces.par_iter().map(parse).collect()
+        };
+        #[cfg(not(feature = "threads"))]
+        let parsed: Vec<PieceRows> = pieces.iter().map(parse).collect();
+        for p in parsed {
+            self.skipped += p.skipped;
+            let mut from = 0;
+            for (i, &end) in p.ends.iter().enumerate() {
+                let cells = &p.cells[from..end];
+                from = end;
+                self.stats.note(p.steps[i], p.ts[i]);
+                self.rows.put_resolved(p.steps[i], p.ts[i], cells.len(), cells.iter().map(|&(c, v)| ((c != u32::MAX).then_some(c as usize), v)));
+            }
+        }
+        self.metrics_serial(tail);
+    }
+
+    /// Cut metrics ranges of at least `2 * bytes` into pieces of about
+    /// `bytes` (0: never). Parsing in pieces gives the same store; the knob
+    /// exists for the tests and for a build that wants no pieces.
+    pub fn set_piece_bytes(&mut self, bytes: usize) {
+        self.piece_bytes = bytes;
+    }
+
+    /// Rows, newest step and time of the metrics stream read so far.
+    pub fn row_stats(&self) -> RowStats {
+        self.stats
+    }
+
+    /// Points of a wanted key: the rows that carry it (a logged null counts).
+    pub fn key_count(&self, key: &str) -> Option<usize> {
+        self.column(key).map(|c| c.iter().filter(|&&x| !is_gap(x)).count())
     }
 
     /// Lines skipped so far in all streams (unparsable, overlong).
@@ -777,5 +1067,165 @@ mod tests {
         let last = s.events_last(3);
         assert_eq!(last.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), vec![format!("e{}", EVENTS_KEEP + 47), format!("e{}", EVENTS_KEEP + 48), format!("e{}", EVENTS_KEEP + 49)]);
         assert_eq!(s.events_last(usize::MAX).len(), EVENTS_KEEP);
+    }
+
+    fn feed(s: &mut RunStore, bytes: &[u8], page: impl Fn(usize) -> usize) {
+        let (mut at, mut i) = (0, 0);
+        while at < bytes.len() {
+            let n = page(i).clamp(1, bytes.len() - at);
+            assert_eq!(s.ingest(Stream::Metrics, at as u64, &bytes[at..at + n]), Ingest::Ok { next: (at + n) as u64 });
+            at += n;
+            i += 1;
+        }
+    }
+
+    /// Equal by value (not by capacity): the rows, the columns, what was skipped, the counts.
+    fn assert_same(a: &RunStore, b: &RunStore, keys: &[&str], what: &str) {
+        assert_eq!(a.steps(), b.steps(), "{what}: steps");
+        assert!(same(&a.times().iter().map(|&t| t as f32).collect::<Vec<_>>(), &b.times().iter().map(|&t| t as f32).collect::<Vec<_>>()) && a.times().len() == b.times().len(), "{what}: times");
+        for k in keys {
+            assert!(same(a.column(k).unwrap(), b.column(k).unwrap()), "{what}: column {k}");
+        }
+        assert_eq!(a.skipped_lines(), b.skipped_lines(), "{what}: skipped");
+        assert_eq!(a.row_stats(), b.row_stats(), "{what}: stats");
+        assert_eq!(a.next_offset(Stream::Metrics), b.next_offset(Stream::Metrics), "{what}: next");
+    }
+
+    #[test]
+    fn pieces_make_the_serial_store() {
+        let keys = ["loss", "lr", "grad/norm", "sparse", "nan", "missing"];
+        for seed in 0..6u64 {
+            let mut bytes = metrics_fixture(seed, 1500);
+            let whole = bytes.len();
+            if seed % 2 == 1 {
+                bytes.extend_from_slice(b"{\"step\":99999,\"loss\":1"); // a torn tail
+            }
+            let mut one = RunStore::new();
+            one.want_keys(keys.iter().copied());
+            one.set_piece_bytes(0);
+            feed(&mut one, &bytes, |_| 1 << 20);
+            check(&one, &bytes[..whole], &keys);
+            for piece in [1, 40, 300, 4096] {
+                for (name, page) in [("one page", 1usize << 30), ("pages of 5000", 5000), ("pages of 1777", 1777)] {
+                    let mut many = RunStore::new();
+                    many.want_keys(keys.iter().copied());
+                    many.set_piece_bytes(piece);
+                    feed(&mut many, &bytes, |_| page);
+                    assert_same(&one, &many, &keys, &format!("seed {seed}, piece {piece}, {name}"));
+                }
+                // ragged pages: lines cut anywhere, including inside the first and the last line of a page
+                let mut rng = Lcg(seed * 7 + piece as u64);
+                let sizes: Vec<usize> = (0..bytes.len()).map(|_| 1 + rng.below(9000) as usize).collect();
+                let mut many = RunStore::new();
+                many.want_keys(keys.iter().copied());
+                many.set_piece_bytes(piece);
+                feed(&mut many, &bytes, |i| sizes[i % sizes.len()]);
+                assert_same(&one, &many, &keys, &format!("seed {seed}, piece {piece}, ragged"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_overlong_line_is_skipped_the_same_in_pieces() {
+        let mut bytes = Vec::new();
+        for i in 0..200 {
+            bytes.extend_from_slice(format!("{{\"step\":{i},\"loss\":{i}.5}}\n").as_bytes());
+            if i == 100 {
+                bytes.extend_from_slice(b"{\"step\":100,\"pad\":\"");
+                bytes.resize(bytes.len() + modgrad_obs_format::MAX_LINE_BYTES + 10, b'x');
+                bytes.extend_from_slice(b"\",\"loss\":-1}\n");
+            }
+        }
+        let mut one = RunStore::new();
+        one.want_keys(["loss"]);
+        one.set_piece_bytes(0);
+        feed(&mut one, &bytes, |_| 3 << 20);
+        let mut many = RunStore::new();
+        many.want_keys(["loss"]);
+        many.set_piece_bytes(512);
+        feed(&mut many, &bytes, |_| 3 << 20);
+        assert_eq!(one.skipped_lines(), 1);
+        assert_same(&one, &many, &["loss"], "overlong");
+        assert_eq!(many.n_rows(), 200);
+    }
+
+    #[test]
+    fn row_stats_and_the_census_count_what_the_index_entry_counts() {
+        let bytes = metrics_fixture(3, 600);
+        let mut s = RunStore::new();
+        s.want_keys(["loss", "acc"]);
+        feed(&mut s, &bytes, |_| 700);
+        let mut c = Census::new();
+        for ch in bytes.chunks(555).enumerate() {
+            c.ingest(Stream::Metrics, ch.0 as u64 * 555, ch.1);
+        }
+        assert_eq!(s.row_stats(), c.row_stats());
+        // the in-order rule, by hand
+        let mut sc = ChunkScanner::default();
+        let (mut n, mut prev, mut last) = (0, None, None);
+        let mut per: BTreeMap<String, (usize, Option<u64>)> = BTreeMap::new();
+        sc.metrics(&bytes, &MetricSel::All, |step, _, cells| {
+            if prev != Some(step) {
+                n += 1;
+            }
+            prev = Some(step);
+            last = last.max(Some(step));
+            for (k, _) in cells {
+                let e = per.entry(k.to_string()).or_insert((0, None));
+                if e.1 != Some(step) {
+                    e.0 += 1;
+                    e.1 = Some(step);
+                }
+            }
+        });
+        assert_eq!((c.row_stats().n_rows, c.row_stats().last_step), (n, last));
+        assert_eq!(c.metric_counts(), per.iter().map(|(k, v)| (k.as_str(), v.0)).collect::<Vec<_>>());
+        assert!(c.row_stats().disordered, "the fixture goes backwards");
+        // an in-order history: a wanted key's count is the census's, and rows with no wanted key still count
+        let ordered: String = (0..50).map(|i| format!("{{\"step\":{i},\"t\":{i}.5,\"a\":1{}}}\n", if i % 3 == 0 { ",\"b\":2" } else { "" })).collect();
+        let mut s = RunStore::new();
+        s.want_keys(["b"]);
+        s.ingest(Stream::Metrics, 0, ordered.as_bytes());
+        let mut c = Census::new();
+        c.ingest(Stream::Metrics, 0, ordered.as_bytes());
+        assert_eq!((s.n_rows(), s.row_stats().n_rows, c.row_stats().n_rows), (17, 50, 50));
+        assert_eq!((s.key_count("b"), c.metric_counts()), (Some(17), vec![("a", 50), ("b", 17)]));
+        assert_eq!((c.row_stats().last_step, c.row_stats().last_t, c.row_stats().disordered), (Some(49), Some(49.5), false));
+        // a replay (a key wanted late) restarts the stats
+        assert_eq!(s.want_keys(["a"]), Some(0));
+        assert_eq!(s.row_stats(), RowStats::default());
+        // arrays and events
+        let mut text = String::new();
+        for i in 0..5u64 {
+            text += &array_line("w", i * 2, &[2], &[1.0, 2.0]);
+        }
+        text += &array_line("w", 12, &[3], &[1.0, 2.0, 3.0]);
+        text += &array_line("z", 3, &[1], &[1.0]);
+        let mut c = Census::new();
+        c.ingest(Stream::Arrays, 0, text.as_bytes());
+        let evs: &[u8] = b"{\"step\":1,\"t\":1.0,\"text\":\"a\"}\nbad\n{\"step\":2,\"t\":1.0,\"text\":\"b\"}\n";
+        c.ingest(Stream::Events, 0, evs);
+        let infos = c.array_infos();
+        assert_eq!(infos.iter().map(|k| (k.key.as_str(), k.n_steps, k.shape.clone(), k.kind.as_str())).collect::<Vec<_>>(), vec![("w", 6, vec![3], "tensor"), ("z", 1, vec![1], "tensor")]);
+        assert_eq!((c.last_step(), c.n_events(), c.skipped_lines()), (Some(12), 2, 1));
+        assert_eq!(c.ingest(Stream::Events, 100, b"x"), Ingest::Refetch { from: evs.len() as u64 });
+    }
+
+    #[cfg(feature = "threads")]
+    #[test]
+    fn rayon_pieces_make_the_serial_store_too() {
+        // the same comparison with the real pool (cargo test --features threads)
+        let keys = ["loss", "lr", "grad/norm", "sparse", "nan"];
+        let bytes = metrics_fixture(11, 6000);
+        let mut one = RunStore::new();
+        one.want_keys(keys.iter().copied());
+        one.set_piece_bytes(0);
+        feed(&mut one, &bytes, |_| 1 << 20);
+        let mut many = RunStore::new();
+        many.want_keys(keys.iter().copied());
+        many.set_piece_bytes(2000);
+        feed(&mut many, &bytes, |_| 100_000);
+        assert!(rayon::current_num_threads() >= 1);
+        assert_same(&one, &many, &keys, "rayon");
     }
 }

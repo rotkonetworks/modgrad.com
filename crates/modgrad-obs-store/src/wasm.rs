@@ -5,6 +5,25 @@
 use crate::{Ingest, Stream};
 use wasm_bindgen::prelude::*;
 
+// The multithreaded module: `init_thread_pool(n)` (called once, by the run worker, before any
+// ingest) starts n Web Workers over the shared memory. wasm-bindgen-rayon's helper worker
+// imports this module again, so the build script points it at this file's name.
+#[cfg(feature = "parallel")]
+pub use wasm_bindgen_rayon::init_thread_pool;
+
+/// Threads a parse can use: the rayon pool of the multithreaded module, else 1.
+#[wasm_bindgen]
+pub fn threads() -> usize {
+    #[cfg(feature = "threads")]
+    {
+        rayon::current_num_threads()
+    }
+    #[cfg(not(feature = "threads"))]
+    {
+        1
+    }
+}
+
 fn stream(s: &str) -> Result<Stream, JsError> {
     Stream::parse(s).ok_or_else(|| JsError::new(&format!("unknown stream {s:?} (metrics | arrays | events)")))
 }
@@ -112,6 +131,23 @@ impl RunStore {
         self.inner.n_rows()
     }
 
+    /// Cut metrics ranges of at least twice this many bytes into pieces of about this size and
+    /// parse the pieces in parallel (0: never). The default is 256 KiB with threads, else never.
+    pub fn set_piece_bytes(&mut self, bytes: usize) {
+        self.inner.set_piece_bytes(bytes);
+    }
+
+    /// Rows, newest step and time of the metrics stream, counted by the pass that fills the
+    /// columns: JSON `{"n_rows","last_step","last_t","disordered"}` (null when none).
+    pub fn row_stats_json(&self) -> String {
+        row_stats_value(&self.inner.row_stats()).to_string()
+    }
+
+    /// Points of a wanted key (a logged null counts), or undefined.
+    pub fn key_count(&self, key: &str) -> Option<usize> {
+        self.inner.key_count(key)
+    }
+
     pub fn steps(&self) -> Vec<f64> {
         self.inner.steps().iter().map(|&s| s as f64).collect()
     }
@@ -176,5 +212,57 @@ impl RunStore {
 
     pub fn skipped_lines(&self) -> f64 {
         self.inner.skipped_lines() as f64
+    }
+}
+
+fn row_stats_value(r: &crate::RowStats) -> serde_json::Value {
+    serde_json::json!({ "n_rows": r.n_rows, "last_step": r.last_step, "last_t": r.last_t, "disordered": r.disordered })
+}
+
+/// The full count of a run (every key's points, array records, events), one streaming pass.
+#[wasm_bindgen]
+pub struct Census {
+    inner: crate::Census,
+}
+
+impl Default for Census {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[wasm_bindgen]
+impl Census {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Census {
+        Census { inner: crate::Census::new() }
+    }
+
+    pub fn ingest(&mut self, stream_name: &str, offset: f64, bytes: &[u8]) -> Result<IngestOut, JsError> {
+        if !(offset >= 0.0 && offset.fract() == 0.0) {
+            return Err(JsError::new("offset must be a non-negative integer"));
+        }
+        Ok(match self.inner.ingest(stream(stream_name)?, offset as u64, bytes) {
+            Ingest::Ok { next } => IngestOut { ok: true, at: next as f64 },
+            Ingest::Refetch { from } => IngestOut { ok: false, at: from as f64 },
+        })
+    }
+
+    pub fn next_offset(&self, stream_name: &str) -> Result<f64, JsError> {
+        Ok(self.inner.next_offset(stream(stream_name)?) as f64)
+    }
+
+    /// `{"n_rows","last_step","last_t","n_events","skipped_lines","disordered","metrics":{key:n},
+    /// "arrays":{key:{"kind","shape","n_steps"}}}`; `last_step` covers array records too.
+    pub fn json(&self) -> String {
+        let mut v = row_stats_value(&self.inner.row_stats());
+        v["last_step"] = serde_json::json!(self.inner.last_step());
+        v["n_events"] = serde_json::json!(self.inner.n_events());
+        v["skipped_lines"] = serde_json::json!(self.inner.skipped_lines());
+        let metrics: serde_json::Map<String, serde_json::Value> = self.inner.metric_counts().into_iter().map(|(k, n)| (k.to_string(), serde_json::json!(n))).collect();
+        v["metrics"] = serde_json::Value::Object(metrics);
+        let arrays: serde_json::Map<String, serde_json::Value> = self.inner.array_infos().into_iter().map(|k| (k.key, serde_json::json!({ "kind": k.kind, "shape": k.shape, "n_steps": k.n_steps }))).collect();
+        v["arrays"] = serde_json::Value::Object(arrays);
+        v.to_string()
     }
 }

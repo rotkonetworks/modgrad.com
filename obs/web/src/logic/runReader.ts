@@ -20,8 +20,25 @@ export function readerWanted(): boolean {
   return lsGet('obs-reader') !== 'server';
 }
 
+/** `?threads=off` (or a pool size) sets and remembers how the worker parses; default: threads when the page is isolated */
+export function readerThreads(): string {
+  const q = new URLSearchParams(location.search).get('threads');
+  if (q !== null) lsSet('obs-threads', q);
+  return q ?? lsGet('obs-threads') ?? 'auto';
+}
+
+/** counted by the pass that fills a run's columns */
+export interface RowStats { n_rows: number; last_step: number | null; last_t: number | null; disordered: boolean }
+/** the full count of a run (worker op `census`) */
+export interface Census extends RowStats {
+  n_events: number; skipped_lines: number; metrics: Record<string, number>;
+  arrays: Record<string, { kind: string; shape: number[]; n_steps: number }>; committed: Record<string, number>; finished: boolean;
+}
 export interface ReaderSeries { steps: Float64Array; mean: Float64Array; min: Float64Array; max: Float64Array; n: number }
-export interface ReaderStats { budget: number; total: number; runs: { run: string; bytes: number; rows: number; keys: number; truncated: boolean; committed: Record<string, number> }[] }
+export interface ReaderStats {
+  budget: number; total: number; build: 'st' | 'mt'; threads: number; note: string;
+  runs: { run: string; bytes: number; rows: number; keys: number; truncated: boolean; committed: Record<string, number>; fetchMs: number; parseMs: number; parsed: number }[];
+}
 export interface ReaderHooks {
   /** new bytes of these streams were ingested for `run` */
   updated?: (run: string, streams: string[]) => void;
@@ -65,7 +82,7 @@ function call<T>(op: string, body: Record<string, unknown> = {}): Promise<T> {
   const w = getWorker();
   if (!w) return Promise.reject(new Error('no worker'));
   const id = ++seq;
-  return new Promise<T>((ok, fail) => { pending.set(id, { ok: ok as (v: unknown) => void, fail }); w.postMessage({ id, op, base: serverURL() + '/', ...body }); });
+  return new Promise<T>((ok, fail) => { pending.set(id, { ok: ok as (v: unknown) => void, fail }); w.postMessage({ id, op, base: serverURL() + '/', threads: readerThreads(), ...body }); });
 }
 
 const BUDGET = 512 << 20;
@@ -77,11 +94,16 @@ function configure(): void {
 }
 
 /** one metric of one run, at most `maxPoints` (block means; every point below that) */
-export async function readSeries(run: string, key: string, maxPoints = MAX_POINTS): Promise<{ steps: number[]; values: number[] } | null> {
+export async function readSeries(run: string, key: string, maxPoints = MAX_POINTS): Promise<{ steps: number[]; values: number[]; n: number; rows: RowStats | null } | null> {
   configure();
-  const r = await call<Partial<ReaderSeries> & { empty?: boolean }>('series', { run, key, maxPoints });
+  const r = await call<Partial<ReaderSeries> & { empty?: boolean; rows?: RowStats }>('series', { run, key, maxPoints });
   if (r.empty || !r.steps || !r.mean) return null;
-  return { steps: Array.from(r.steps), values: Array.from(r.mean) };
+  return { steps: Array.from(r.steps), values: Array.from(r.mean), n: r.n ?? r.steps.length, rows: r.rows ?? null };
+}
+/** count a run's streams (rows, newest step, per-key points, array records, events) without opening it */
+export function readerCensus(run: string): Promise<Census> {
+  configure();
+  return call<Census>('census', { run });
 }
 export async function readEvents(run: string): Promise<RunEvent[]> {
   configure();

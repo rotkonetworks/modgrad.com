@@ -11,9 +11,19 @@ license = "MIT"
 [features]
 default = []
 wasm = ["dep:wasm-bindgen"]
+# threads: a metrics page is cut at line boundaries and the pieces are parsed in parallel with
+# rayon (the merge is in order, so the result is the single-threaded one). Native builds use
+# rayon's own pool.
+threads = ["dep:rayon"]
+# parallel: the multithreaded browser module (modgrad_obs_store_mt): threads on a
+# wasm-bindgen-rayon Web Worker pool over shared memory. Needs nightly, +atomics and build-std
+# (scripts/build_obs_wasm.sh); it is only used when the page is cross-origin isolated.
+parallel = ["wasm", "threads", "dep:wasm-bindgen-rayon"]
 
 [dependencies]
 modgrad-obs-format = { path = "../modgrad-obs-format" }
 modgrad-obs-analysis = { path = "../modgrad-obs-analysis" }
 serde_json = "1"
 wasm-bindgen = { version = "0.2.126", optional = true }
+rayon = { version = "1", optional = true }
+wasm-bindgen-rayon = { version = "1.2", optional = true }

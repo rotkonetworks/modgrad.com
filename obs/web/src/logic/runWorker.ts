@@ -9,14 +9,45 @@
 //   {type: 'updated', run, streams}   new bytes were ingested (charts of that run are stale)
 //   {type: 'evicted', run}            the run's store was dropped to stay in the budget
 //   {type: 'notice', run, text}       a run alone exceeds the budget: it stops growing
-// Ops: open, series, events, array, committed, refresh, drop, config, stats.
+// Ops: open, series, events, array, committed, refresh, drop, config, stats, census.
 //
 // Budget: the stores together stay under `budget` bytes (default 512 MiB, op `config`); over it, the
 // least recently asked-for runs without a request in flight are dropped (they reload on demand).
-// Single-threaded; the rayon pool is slice 4.
-import init, { RunStore } from '@pkg/modgrad_obs_store.js';
+//
+// Threads (design §4.3): a cross-origin isolated page (COOP/COEP from modgrad-server) loads the
+// multithreaded build of the same module (pkg-mt/, copied next to the bundle by vite.config.ts),
+// starts a wasm-bindgen-rayon pool and the store parses each fetched page in parallel pieces; any
+// failure, or a page that is not isolated, runs the single-threaded module instead. The result is
+// the same either way (crates/modgrad-obs-store tests). `threads` on a request: 'off' forces the
+// single-threaded build, a number sets the pool size, otherwise min(cores, 8).
+//
+// Census: the run list is built from manifests, which hold no row counts. `census` reads a run's
+// three streams once, counting only (rows, newest step, per-key points, array records, events), for
+// runs the user has not opened; an opened run reports the same from the pass that fills its columns
+// (the `series` reply). One census at a time.
+import init, { RunStore, Census } from '@pkg/modgrad_obs_store.js';
 
-const ready = init();
+type Wasm = { RunStore: typeof RunStore; Census: typeof Census; threads: () => number };
+let wasm: Wasm = { RunStore, Census, threads: () => 1 };
+let build: 'st' | 'mt' = 'st', poolThreads = 1, bootNote = '';
+let booting: Promise<void> | null = null;
+/** the multithreaded build and its pool when the page is isolated and `want` allows it, else the plain module */
+function boot(want: string): Promise<void> {
+  return booting ??= (async () => {
+    const n = want === 'off' ? 1 : Number(want) > 0 ? Math.floor(Number(want)) : Math.min(navigator.hardwareConcurrency || 1, 8);
+    if (n > 1 && self.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined') {
+      try {
+        // not a static import: the file exists only when scripts/build_obs_wasm.sh built it
+        const m = await import(/* @vite-ignore */ new URL(['..', 'pkg-mt', 'modgrad_obs_store_mt.js'].join('/'), import.meta.url).href);
+        await m.default();
+        await m.initThreadPool(n);
+        wasm = m as Wasm; build = 'mt'; poolThreads = m.threads();
+        return;
+      } catch (err) { bootNote = 'threads unavailable: ' + String((err as Error)?.message || err); }
+    } else if (n > 1) bootNote = self.crossOriginIsolated ? 'no SharedArrayBuffer' : 'page is not cross-origin isolated';
+    await init();
+  })();
+}
 const post = (m: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(m, transfer);
 
 type Stream = 'metrics' | 'arrays' | 'events';
@@ -32,11 +63,14 @@ interface Entry {
   keys: Set<string>; arrKeys: Set<string>; eventsOpen: boolean;
   pend: { keys: Set<string>; arrKeys: Set<string> }; flush: { keys: Promise<void> | null; arrKeys: Promise<void> | null };
   used: number; busy: number; chain: Promise<unknown>; truncated: boolean;
+  /** time spent in fetch and in ingest (the parse), bytes ingested */
+  fetchMs: number; parseMs: number; parsed: number;
 }
 const entries = new Map<string, Entry>();
 
 const enc = (run: string) => run.split('/').map(encodeURIComponent).join('/');
-const url = (e: Entry, tail: string) => `${e.base}api/v1/runs/${enc(e.run)}/${tail}`;
+type Ref = { run: string; base: string };
+const url = (e: Ref, tail: string) => `${e.base}api/v1/runs/${enc(e.run)}/${tail}`;
 
 /** run `fn` after everything queued for the run; the run is not evicted meanwhile */
 function enqueue<T>(e: Entry, fn: () => Promise<T>): Promise<T> {
@@ -47,22 +81,24 @@ function enqueue<T>(e: Entry, fn: () => Promise<T>): Promise<T> {
 }
 const live = (e: Entry): RunStore => { if (!e.store) throw new Error('run store was evicted'); return e.store; };
 
-async function loadManifest(e: Entry): Promise<void> {
+async function fetchManifest(e: Ref): Promise<{ epoch: number | string; finished: boolean; committed: Record<string, number> }> {
   const r = await fetch(url(e, 'manifest'), { cache: 'no-store' });
   if (!r.ok) throw new Error(`manifest of ${e.run}: HTTP ${r.status}`);
-  const m = await r.json() as { epoch: number | string; finished: boolean; committed: Record<string, number> };
+  return r.json();
+}
+async function loadManifest(e: Entry): Promise<void> {
+  const m = await fetchManifest(e);
   e.epoch = String(m.epoch); e.finished = !!m.finished;
   for (const s of STREAMS) e.committed[s] = m.committed[s] || 0;
 }
 
 async function openEntry(run: string, base: string): Promise<Entry> {
-  await ready;
   let e = entries.get(run);
   if (!e) {
     e = {
-      run, base, store: new RunStore(), committed: { metrics: 0, arrays: 0, events: 0 }, epoch: '', finished: false,
+      run, base, store: new wasm.RunStore(), committed: { metrics: 0, arrays: 0, events: 0 }, epoch: '', finished: false,
       keys: new Set(), arrKeys: new Set(), eventsOpen: false, pend: { keys: new Set(), arrKeys: new Set() }, flush: { keys: null, arrKeys: null },
-      used: 0, busy: 0, chain: Promise.resolve(), truncated: false,
+      used: 0, busy: 0, chain: Promise.resolve(), truncated: false, fetchMs: 0, parseMs: 0, parsed: 0,
     };
     entries.set(run, e);
     const made = e;
@@ -97,7 +133,7 @@ function enforce(keep: Entry): void {
 }
 
 interface Page { bytes: Uint8Array; committed: number; epoch: string }
-async function page(e: Entry, s: Stream, from: number): Promise<Page> {
+async function page(e: Ref, s: Stream, from: number): Promise<Page> {
   const r = await fetch(url(e, `raw/${s}`), { headers: { Range: `bytes=${from}-` }, cache: 'no-store' });
   const committed = Number(r.headers.get('x-obs-committed') ?? NaN);
   const epoch = (r.headers.get('etag') || '').replace(/"/g, '').split('-')[0];
@@ -112,7 +148,9 @@ async function sync(e: Entry, s: Stream): Promise<boolean> {
   for (;;) {
     const st = live(e), next = st.next_offset(s);
     if (next >= e.committed[s] || (e.truncated && s === 'metrics')) return grew;
+    const t0 = performance.now();
     const p = await page(e, s, next);
+    e.fetchMs += performance.now() - t0;
     if (e.epoch && p.epoch && p.epoch !== e.epoch) {
       // visibility, claim or token change: what was read may not be readable now; start over
       st.clear();
@@ -123,7 +161,9 @@ async function sync(e: Entry, s: Stream): Promise<boolean> {
     if (Number.isFinite(p.committed)) e.committed[s] = p.committed;
     if (e.committed[s] < next) { st.reset_stream(s); grew = true; continue; } // the stream shrank: reread
     if (!p.bytes.length) return grew;
+    const t1 = performance.now();
     const out = st.ingest(s, next, p.bytes);
+    e.parseMs += performance.now() - t1; e.parsed += p.bytes.length;
     out.free();
     grew = true;
     enforce(e);
@@ -156,7 +196,36 @@ function want(e: Entry, kind: 'keys' | 'arrKeys', ks: string[]): Promise<void> {
   });
 }
 
-type Msg = { id: number; op: string; base?: string; run?: string; key?: string; from?: number; to?: number; maxPoints?: number; n?: number; maxSteps?: number; stream?: string; committed?: number; finished?: boolean; bytes?: number };
+interface RowStats { n_rows: number; last_step: number | null; last_t: number | null; disordered: boolean }
+let censusChain: Promise<unknown> = Promise.resolve();
+/** count a run's three streams once (module doc); a run is read to the committed lengths of its manifest */
+function census(ref: Ref): Promise<unknown> {
+  const p = censusChain.then(async () => {
+    const m = await fetchManifest(ref);
+    const c = new wasm.Census();
+    const e = { ...ref, epoch: String(m.epoch) };
+    try {
+      for (const s of STREAMS) {
+        const end = m.committed[s] || 0;
+        for (;;) {
+          const next = c.next_offset(s);
+          if (next >= end) break;
+          const pg = await page(e, s, next);
+          if (pg.epoch && pg.epoch !== e.epoch) throw new Error(`${ref.run}: changed while it was counted`);
+          if (!pg.bytes.length) break;
+          const out = c.ingest(s, next, pg.bytes);
+          const ok = out.ok; out.free();
+          if (!ok) throw new Error(`${ref.run}: ${s} offsets out of order`);
+        }
+      }
+      return { ...JSON.parse(c.json()), committed: m.committed, finished: !!m.finished };
+    } finally { c.free(); }
+  });
+  censusChain = p.catch(() => {});
+  return p;
+}
+
+type Msg = { id: number; op: string; base?: string; run?: string; key?: string; from?: number; to?: number; maxPoints?: number; n?: number; maxSteps?: number; stream?: string; committed?: number; finished?: boolean; bytes?: number; threads?: string };
 
 async function handle(m: Msg): Promise<{ out: unknown; transfer?: Transferable[] }> {
   switch (m.op) {
@@ -164,7 +233,7 @@ async function handle(m: Msg): Promise<{ out: unknown; transfer?: Transferable[]
       budget = Math.max(1 << 20, m.bytes || DEFAULT_BUDGET);
       return { out: { budget } };
     case 'stats':
-      return { out: { budget, total: total(), runs: [...entries.values()].map((e) => ({ run: e.run, bytes: e.store ? e.store.mem_bytes() : 0, rows: e.store ? e.store.rows() : 0, keys: e.keys.size, truncated: e.truncated, committed: { ...e.committed } })) } };
+      return { out: { budget, total: total(), build, threads: poolThreads, note: bootNote, runs: [...entries.values()].map((e) => ({ run: e.run, bytes: e.store ? e.store.mem_bytes() : 0, rows: e.store ? e.store.rows() : 0, keys: e.keys.size, truncated: e.truncated, committed: { ...e.committed }, fetchMs: e.fetchMs, parseMs: e.parseMs, parsed: e.parsed })) } };
     case 'drop': {
       const e = entries.get(m.run!);
       if (e) await e.chain.catch(() => {});
@@ -187,6 +256,8 @@ async function handle(m: Msg): Promise<{ out: unknown; transfer?: Transferable[]
       return { out: { known: true, grew } };
     }
   }
+  await boot(m.threads ?? 'auto');
+  if (m.op === 'census') return { out: await census({ run: m.run!, base: m.base! }) };
   const e = await openEntry(m.run!, m.base!);
   switch (m.op) {
     case 'open':
@@ -199,7 +270,9 @@ async function handle(m: Msg): Promise<{ out: unknown; transfer?: Transferable[]
         if (!c || !c.n) { c?.free(); return { out: { empty: true, truncated: e.truncated } }; }
         const steps = c.steps(), mean = c.mean(), min = c.min(), max = c.max(), n = c.n;
         c.free();
-        return { out: { steps, mean, min, max, n, truncated: e.truncated }, transfer: [steps.buffer, mean.buffer, min.buffer, max.buffer] };
+        // what the pass that filled the column counted on the way
+        const rows = JSON.parse(live(e).row_stats_json()) as RowStats;
+        return { out: { steps, mean, min, max, n, truncated: e.truncated, rows }, transfer: [steps.buffer, mean.buffer, min.buffer, max.buffer] };
       });
     }
     case 'events':

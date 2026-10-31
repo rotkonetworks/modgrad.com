@@ -598,10 +598,16 @@ async fn static_file(AxState(st): AxState<AppState>, uri: Uri, h: HeaderMap) -> 
 /// self-hosted image had none).
 pub const APP_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
+const COOP: header::HeaderName = header::HeaderName::from_static("cross-origin-opener-policy");
+const COEP: header::HeaderName = header::HeaderName::from_static("cross-origin-embedder-policy");
+const CORP: header::HeaderName = header::HeaderName::from_static("cross-origin-resource-policy");
+
 /// Security headers on every response, unless a handler set its own (file
 /// downloads carry a sandboxing CSP): nosniff and a referrer policy always;
-/// the app's CSP and no framing on HTML; no-store on API responses, which
-/// may be authenticated.
+/// the app's CSP, no framing and cross-origin isolation (COOP `same-origin`
+/// with COEP `require-corp`, which the wasm reader's thread pool needs) on
+/// HTML; COEP and CORP `same-origin` on the app's files; no-store on API
+/// responses, which may be authenticated.
 async fn headers_layer(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let api = req.uri().path().contains("/api/") || req.uri().path().starts_with("/graphql") || req.uri().path().starts_with("/files/");
     let mut r = next.run(req).await;
@@ -615,8 +621,21 @@ async fn headers_layer(req: axum::extract::Request, next: axum::middleware::Next
     set(h, header::REFERRER_POLICY, "strict-origin-when-cross-origin");
     let html = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("text/html"));
     if html {
+        // the app's own page (a handler that set a CSP of its own, e.g. a file download, is not it)
+        let app_page = !h.contains_key(header::CONTENT_SECURITY_POLICY);
         set(h, header::CONTENT_SECURITY_POLICY, APP_CSP);
         set(h, header::X_FRAME_OPTIONS, "DENY");
+        if app_page {
+            // cross-origin isolation: the run worker's thread pool needs SharedArrayBuffer
+            set(h, COOP, "same-origin");
+        }
+    }
+    // COEP on everything the app serves, not only its HTML: a worker (and the workers it starts)
+    // must itself carry it, and its script is a static file. CORP says the app's own files are
+    // for its own origin; the API is read by other origins' clients, so it is left alone.
+    set(h, COEP, "require-corp");
+    if !api {
+        set(h, CORP, "same-origin");
     }
     if api {
         set(h, header::CACHE_CONTROL, "no-store");

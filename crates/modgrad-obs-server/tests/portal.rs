@@ -397,7 +397,9 @@ async fn claim_an_anonymous_project() {
     assert_eq!(call(&t, "GET", &uri, Req { token: Some(&token), ..Default::default() }, Value::Null).await.0, StatusCode::OK);
     let (_, _, me) = call(&t, "GET", "/api/v1/me", as_cookie(Some(&cookie)), Value::Null).await;
     assert_eq!((me["projects"][0]["name"].as_str(), me["projects"][0]["anon"].as_bool()), (Some(project.as_str()), Some(true)));
-    assert!(me["tokens"][0]["expires"].is_null(), "a claimed project does not expire");
+    // the project is the account's now (it never expires); the token handed out while it was
+    // anonymous keeps its expiry and is listed for the owner (review r3b)
+    assert!(!me["tokens"][0]["expires"].is_null(), "a pre-claim token keeps its expiry");
     let (other, _) = signed_in(&t, "you@x.org").await;
     let (c, _, e) = call(&t, "POST", "/api/v1/me/claim", as_cookie(Some(&other)), json!({ "project": project, "token": token })).await;
     assert_eq!((c, e["code"].as_str()), (StatusCode::CONFLICT, Some("already_owned")));

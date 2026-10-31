@@ -658,6 +658,10 @@ async fn samples(st: &AppState, run: String, q: &HashMap<String, String>) -> Api
 /// dashboard reads `{title, panels: [{query, metric, runs}]}`). A project
 /// token stores it as `<project>/<name>`; a tokenless write needs `--dev`.
 /// The server only keeps the JSON; it never evaluates the queries.
+/// Largest board (bytes) and most boards per project.
+pub const MAX_BOARD: usize = 1 << 20;
+pub const MAX_BOARDS: usize = 200;
+
 async fn put_board(AxState(st): AxState<AppState>, Path(name): Path<String>, h: HeaderMap, body: Bytes) -> ApiResult {
     let teach = |status, error: String| ApiError::Teach { status, error, example: EX_BOARD };
     let Some(dir) = st.boards.clone() else { return Err(teach(StatusCode::NOT_FOUND, "this server does not store boards".into())) };
@@ -670,11 +674,24 @@ async fn put_board(AxState(st): AxState<AppState>, Path(name): Path<String>, h: 
         crate::auth::Cred::None => return Err(ApiError::Auth(crate::AuthError::Unauthorized)),
         crate::auth::Cred::Run(_) => return Err(ApiError::Auth(crate::AuthError::Forbidden("boards need a project token (obsp_…), not a run token".into()))),
     };
+    if body.len() > MAX_BOARD {
+        return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("a board is at most {} KiB", MAX_BOARD >> 10)));
+    }
     let b = parse_body(&body)?;
     if !b.is_object() {
         return Err(teach(StatusCode::BAD_REQUEST, format!("a board body is a JSON object, got {}", if b.is_null() { "nothing".into() } else { b.to_string().chars().take(80).collect::<String>() })));
     }
     let path = dir.join(format!("{id}.json"));
+    // boards count against the project's storage, and a project holds a bounded number
+    if let Some((project, _)) = id.split_once('/') {
+        let pdir = dir.join(project);
+        let n = std::fs::read_dir(&pdir).map(|r| r.count()).unwrap_or(0);
+        if !path.exists() && n >= MAX_BOARDS {
+            return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("a project holds at most {MAX_BOARDS} boards")));
+        }
+        st.auth.quota.check(&st.auth, project, body.len() as u64, false, 0).map_err(ApiError::Auth)?;
+        st.auth.quota.note(project, body.len() as u64);
+    }
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap_or(&dir))?;
         let tmp = path.with_extension("json.tmp");

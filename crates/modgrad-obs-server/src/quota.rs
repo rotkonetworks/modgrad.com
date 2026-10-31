@@ -149,7 +149,7 @@ impl Quota {
                 return *b;
             }
         }
-        let b = dir_size(&root.join("runs").join(project)) + dir_size(&root.join(".wandb-sweeps").join(project));
+        let b = dir_size(&root.join("runs").join(project)) + dir_size(&root.join(".wandb-sweeps").join(project)) + dir_size(&root.join("boards").join(project));
         self.cache.lock().unwrap().insert(project.to_string(), (b, Instant::now()));
         b
     }

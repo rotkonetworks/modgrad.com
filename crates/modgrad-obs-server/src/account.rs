@@ -571,9 +571,10 @@ impl Auth {
             None => {}
         }
         db.owned.insert(project.into(), Owned { owner: account.into(), visibility: Visibility::Private, created: now });
-        for p in db.projects.values_mut().filter(|p| p.project == project) {
-            p.expires_unix = None;
-        }
+        // tokens issued while it was anonymous keep their expiry (they may have been shared while
+        // the project was unlisted-but-open; review r3b): the owner mints lasting ones; the
+        // claim links are spent
+        db.claims.retain(|_, p| p != project);
         self.persist(&mut db).map_err(store)
     }
 
@@ -690,6 +691,10 @@ impl Auth {
     /// does before it deletes an unclaimed anonymous project's data.
     pub fn forget_project(&self, project: &str) -> Result<(), AccountError> {
         let mut db = self.db.write().unwrap();
+        // retention: a project claimed since it was picked is not anonymous any more (review r3b)
+        if db.owned.contains_key(project) {
+            return Err(AccountError::AlreadyOwned(format!("{project} was claimed")));
+        }
         db.projects.retain(|_, p| p.project != project);
         db.claims.retain(|_, p| p != project);
         db.ssh_keys.retain(|_, p| p != project);
@@ -900,10 +905,11 @@ mod tests {
         a.claim(&me, &p.project, &p.token).unwrap();
         let o = a.owned(&p.project).unwrap();
         assert_eq!((o.owner.as_str(), o.visibility), (me.as_str(), Visibility::Private));
-        assert!(a.tokens_json(&me)[0]["expires"].is_null(), "claimed projects stop expiring");
+        // tokens issued while it was anonymous keep their expiry (review r3b); the claim link is spent
+        assert!(!a.tokens_json(&me)[0]["expires"].is_null(), "pre-claim tokens still expire");
         let you = a.sign_in(None, email("you@x.org")).unwrap().account;
-        assert!(matches!(a.claim(&you, &p.project, &p.claim), Err(AccountError::AlreadyOwned(_))));
-        a.claim(&me, &p.project, &p.claim).unwrap();
+        assert!(matches!(a.claim(&you, &p.project, &p.claim), Err(AccountError::Forbidden(_))), "the claim link was used up");
+        a.claim(&me, &p.project, &p.token).unwrap();
     }
 
     #[test]

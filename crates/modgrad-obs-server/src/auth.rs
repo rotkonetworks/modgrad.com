@@ -841,12 +841,6 @@ pub struct Authed {
     pub inner: IngestService,
 }
 
-/// Bytes committed so far to a run's metrics/arrays/events files, plus its
-/// samples file (not in the snapshot's committed lengths).
-fn committed(read: &ReadState, run: &str) -> u64 {
-    read.snapshot().runs.get(run).map_or(0, |c| c.committed.iter().sum::<u64>() + std::fs::metadata(c.dir.join("samples.jsonl")).map_or(0, |m| m.len()))
-}
-
 fn set_run(req: &mut IngestRequest, id: String) {
     match req {
         IngestRequest::CreateRun { name, .. } => *name = id,
@@ -905,8 +899,11 @@ impl Service<AuthedRequest> for Authed {
             let p = crate::account::project_of(&id).to_string();
             if !matches!(req, IngestRequest::Finish { .. }) && !auth.quota.cfg.is_off() {
                 let runs = if exists { 0 } else { read.snapshot().runs.keys().filter(|r| crate::account::project_of(r) == p).count() };
-                // the request's own size counts before it is written (review r3b)
-                auth.quota.check(&auth, &p, crate::quota::approx_bytes(&req).max(merged.unwrap_or(0) as u64), !exists, runs)?;
+                // the request's own size counts before it is written, and is reserved at once so
+                // concurrent writes see it (review r3b); the next walk settles the true size
+                let n = crate::quota::approx_bytes(&req).max(merged.unwrap_or(0) as u64);
+                auth.quota.check(&auth, &p, n, !exists, runs)?;
+                auth.quota.note(&p, n);
             }
             let mut token = None;
             match req {
@@ -932,11 +929,7 @@ impl Service<AuthedRequest> for Authed {
                     if !auth.known(&id) {
                         token = auth.register_run(&id, anonymous)?;
                     }
-                    let before = committed(&read, &id);
                     let resp = inner.oneshot(other).await?;
-                    // count what this write committed against the quota until the next walk
-                    // (merges rewrite config/summary files: count their size)
-                    auth.quota.note(&p, committed(&read, &id).saturating_sub(before) + merged.unwrap_or(0) as u64);
                     Ok(AuthedResponse { run: id, created: !exists, token, resp })
                 }
             }

@@ -89,6 +89,7 @@ pub async fn sweep(st: &AppState, root: &Path, cfg: RetentionConfig) -> usize {
             continue;
         }
         let _ = std::fs::remove_dir_all(root.join(".wandb-sweeps").join(p));
+        let _ = std::fs::remove_dir_all(root.join("boards").join(p));
         tracing::info!(project = %p, idle_days = format!("{idle:.1}"), "retention: deleted an unclaimed anonymous project");
     }
     gone.len()

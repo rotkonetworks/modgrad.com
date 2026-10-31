@@ -348,7 +348,22 @@ fn local_proxy(ip: std::net::IpAddr) -> bool {
 
 /// The client address for rate limits: the peer, unless it is a local
 /// reverse proxy (see [`local_proxy`]), in which case the address it forwarded.
+/// The key per-client limits use: an IPv4 address, or an IPv6 address's /64
+/// (one host is usually given a whole /64, so per-address keys would be free
+/// to multiply; review r3b).
 pub(crate) fn client_ip(peer: Option<SocketAddr>, h: &HeaderMap) -> String {
+    let ip = client_addr(peer, h);
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v)) if v.to_ipv4_mapped().is_none() => {
+            let s = v.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        Ok(std::net::IpAddr::V6(v)) => v.to_ipv4_mapped().unwrap().to_string(),
+        _ => ip,
+    }
+}
+
+fn client_addr(peer: Option<SocketAddr>, h: &HeaderMap) -> String {
     let forwarded = || {
         h.get("x-real-ip").and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string()).or_else(|| h.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit(',').next()).map(|s| s.trim().to_string()))
     };
@@ -998,7 +1013,8 @@ mod tests {
         assert!(in_cidr("10.89.0.7".parse().unwrap(), ("10.0.0.0".parse().unwrap(), 8)));
         assert!(!in_cidr("11.0.0.1".parse().unwrap(), ("10.0.0.0".parse().unwrap(), 8)));
         assert!(in_cidr("fd00::7".parse().unwrap(), ("fc00::".parse().unwrap(), 7)));
-        assert_eq!(client_ip(Some("[2001:db8::1]:1".parse().unwrap()), &h), "2001:db8::1");
+        assert_eq!(client_ip(Some("[2001:db8::1]:1".parse().unwrap()), &h), "2001:db8:0:0::/64", "IPv6 by /64");
+        assert_eq!(client_ip(Some("[2001:db8::ffff:1]:1".parse().unwrap()), &h), client_ip(Some("[2001:db8::2]:1".parse().unwrap()), &h));
         assert_eq!(client_ip(None, &HeaderMap::new()), "unknown");
     }
 }

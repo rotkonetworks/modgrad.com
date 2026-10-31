@@ -121,7 +121,7 @@ export const api = {
   logout: () => call<void>('POST', 'auth/logout'),
   emailRequest: (email: string) => call<void>('POST', 'auth/email', { email }),
   emailConsume: (token: string) => call<SignedIn>('POST', 'auth/email/consume', { token }),
-  sshConsume: (token: string, confirm_link = false) => call<SignedIn>('POST', 'auth/ssh/consume', confirm_link ? { token, confirm_link } : { token }),
+  sshConsume: (token: string) => call<SignedIn>('POST', 'auth/ssh/consume', { token }),
   zafuChallenge: () => call<ZafuChallenge>('POST', 'auth/zafu/challenge'),
   zafuVerify: (b: { challenge_hex: string; signature: string; public_key: string }) => call<SignedIn>('POST', 'auth/zafu/verify', b),
   passkeyRegisterOptions: () => call<unknown>('POST', 'auth/passkey/register/options'),

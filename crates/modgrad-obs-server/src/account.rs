@@ -257,6 +257,19 @@ impl Auth {
         Ok(id)
     }
 
+    /// [`Auth::readable`] for one run: a run token also reads its own run.
+    pub fn readable_run(&self, run: &str, v: &Viewer) -> Access {
+        if matches!(&v.cred, Cred::Run(r) if r == run) {
+            return Access::Allowed;
+        }
+        self.readable(project_of(run), v)
+    }
+
+    /// Does `account` hold the SSH key `fingerprint` as added on the web and not yet proven?
+    pub fn has_unconfirmed_ssh(&self, account: &str, fingerprint: &str) -> bool {
+        self.db.read().unwrap().accounts.get(account).is_some_and(|a| a.creds.iter().any(|c| matches!(&c.kind, CredKind::Ssh { fingerprint: f, verified: false, .. } if f == fingerprint)))
+    }
+
     pub fn account(&self, id: &str) -> Option<Account> {
         self.db.read().unwrap().accounts.get(id).cloned()
     }
@@ -458,10 +471,11 @@ impl Auth {
         if o.visibility == Visibility::Public {
             return Access::Open;
         }
+        // a run token writes its run only; it reads nothing of a private project but that run
+        // ([`Auth::readable_run`]), so it never covers the project as a whole
         let token_covers = match &v.cred {
             Cred::Project(p) => p == project,
-            Cred::Run(r) => project_of(r) == project,
-            Cred::None => false,
+            Cred::Run(_) | Cred::None => false,
         };
         if token_covers || v.account.as_deref() == Some(o.owner.as_str()) {
             Access::Allowed
@@ -835,7 +849,10 @@ mod tests {
         assert_eq!(mine(Some(&you), Cred::None), Access::Denied);
         assert_eq!(mine(Some(&me), Cred::None), Access::Allowed);
         assert_eq!(mine(None, Cred::Project("mine".into())), Access::Allowed);
-        assert_eq!(mine(None, Cred::Run("mine/r".into())), Access::Allowed);
+        // a run token reads its own run only (review r3), not the rest of a private project
+        assert_eq!(mine(None, Cred::Run("mine/r".into())), Access::Denied);
+        assert_eq!(a.readable_run("mine/r", &Viewer { account: None, cred: Cred::Run("mine/r".into()) }), Access::Allowed);
+        assert_eq!(a.readable_run("mine/other", &Viewer { account: None, cred: Cred::Run("mine/r".into()) }), Access::Denied);
         assert_eq!(mine(None, Cred::Project("ops".into())), Access::Denied);
         assert_eq!(a.readable("ops", &Viewer::nobody()), Access::Open);
         assert_eq!(a.set_visibility(&you, "mine", Visibility::Public), Err(AccountError::NotFound("project")));

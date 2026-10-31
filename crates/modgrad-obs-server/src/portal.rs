@@ -491,12 +491,14 @@ async fn ssh_consume(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> 
     let v = body(&b)?;
     let token = field(&v, "token")?;
     let current = session(&st, &h);
-    // an `ssh login` link has no web session to bind to: opened while signed in it would add the
-    // key to this account, so that needs an explicit confirmation of the key shown first (a link
-    // someone else sent must not quietly add their key); not used up until confirmed
-    if current.is_some() && v.get("confirm_link").and_then(Value::as_bool) != Some(true) {
+    // an `ssh login` link has no web session to bind to: opened while signed in it may only prove
+    // a key this account already added on its account page (unconfirmed), never bring in a key of
+    // its own, so a link someone else sent cannot attach their key here; not used up when refused
+    if let Some((cur, _)) = &current {
         let fp = st.auth.ssh_token_fingerprint(token).map_err(gone)?;
-        return Ok((StatusCode::CONFLICT, axum::Json(json!({ "code": "confirm_link", "fingerprint": fp, "error": format!("add the SSH key {fp} to this account? Only if you just ran `ssh … login` yourself; repeat with \"confirm_link\": true") }))).into_response());
+        if !st.auth.has_unconfirmed_ssh(cur, &fp) {
+            return Err(perr(StatusCode::CONFLICT, "paste_key_first", format!("to add the SSH key {fp} to this account, paste its public key on the account page first, then run `ssh … login` from it again; to sign in to the key's own account instead, sign out first")));
+        }
     }
     let (fingerprint, line) = st.auth.consume_ssh_login(token).map_err(gone)?;
     finish(&st, &h, current, CredKind::Ssh { fingerprint, public_key: Some(line), label: None, verified: true })

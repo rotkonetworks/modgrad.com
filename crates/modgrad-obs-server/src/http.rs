@@ -80,6 +80,11 @@ impl AppState {
     pub fn guard(&self, h: &HeaderMap, run_or_project: &str) -> Result<(), ApiError> {
         use crate::account::Access;
         let project = crate::account::project_of(run_or_project);
+        // a run token reads its own run of a private project (and nothing else of it)
+        let viewer = crate::portal::viewer(self, h);
+        if run_or_project.contains('/') && matches!(&viewer.cred, crate::auth::Cred::Run(r) if r == run_or_project) {
+            return Ok(());
+        }
         match crate::portal::access(self, h, project) {
             Access::Open | Access::Allowed => Ok(()),
             a => Err(ApiError::Private { project: project.to_string(), signed_out: a == Access::SignedOut }),
@@ -319,7 +324,7 @@ pub(crate) async fn index(AxState(st): AxState<AppState>, Query(q): Query<HashMa
             Some(p) => id.strip_prefix(p.as_str()).is_some_and(|r| r.starts_with('/')),
             None => !id.starts_with(crate::auth::ANON_PREFIX),
         };
-        listed && st.auth.readable(crate::account::project_of(id), &viewer).ok()
+        listed && st.auth.readable_run(id, &viewer).ok()
     };
     let filter = q.get("filter").cloned().or_else(|| project.as_ref().map(|p| format!("{p}/")));
     match read(&st, ReadRequest::ListRuns { filter }).await? {

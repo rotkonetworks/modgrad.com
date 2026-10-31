@@ -37,16 +37,7 @@ const [me, setMe] = createSignal<Me | null>(null);
 const [meError, setMeError] = createSignal('');
 const [consuming, setConsuming] = createSignal<'email' | 'ssh' | null>(null);
 const [consumeError, setConsumeError] = createSignal('');
-/** an `ssh login` link opened while signed in: the key it would add, waiting for a yes */
-const [sshConfirm, setSshConfirm] = createSignal<{ token: string; fingerprint: string } | null>(null);
-export { methods, available, me, meError, consuming, consumeError, sshConfirm };
-/** add the waiting SSH key to this account (the user saw its fingerprint and said yes) */
-export async function confirmSshLink(yes: boolean): Promise<void> {
-  const c = sshConfirm(); setSshConfirm(null);
-  if (!c || !yes) return;
-  try { await signedIn(await api.sshConsume(c.token, true), 'SSH key'); }
-  catch (e) { setConsumeError((e as Error).message); }
-}
+export { methods, available, me, meError, consuming, consumeError };
 /** the signed-in account id (from /me, or from /auth/methods before /me has loaded) */
 export const accountId = (): string | null => me()?.account.id ?? methods()?.account?.id ?? null;
 /** what the header shows: the account's email (or first credential), else its id */
@@ -95,8 +86,8 @@ async function consumePending(): Promise<void> {
   } catch (e) {
     setConsuming(null);
     const err = e as ApiError;
-    if (err instanceof ApiError && err.code === 'confirm_link' && t.kind === 'ssh') {
-      setSshConfirm({ token: t.token, fingerprint: String(err.detail.fingerprint || '') });
+    if (err instanceof ApiError && err.code === 'paste_key_first') {
+      setConsumeError('This SSH key is not on your account. To add it, paste its public key on the account page first, then run ssh … login from it again. To sign in to that key\'s own account instead, sign out first.');
       return;
     }
     if (err instanceof ApiError && err.code === 'link_other_session') {

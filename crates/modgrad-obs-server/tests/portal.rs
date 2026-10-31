@@ -285,20 +285,21 @@ async fn ssh_login_link() {
     assert!(me["projects"][0]["last_unix"].is_null());
     let (c, _, e) = call(&t, "POST", "/api/v1/auth/ssh/consume", Req::default(), json!({ "token": tok })).await;
     assert_eq!((c, e["code"].as_str()), (StatusCode::GONE, Some("token_expired")), "single use");
-    // a second key, never signed in on the web, joins an email account with its project
+    // signed in, an ssh link may only prove a key this account pasted on its page (review r3):
+    // a key the account never added is refused, and the link is not used up
     let (cookie2, acct2) = signed_in(&t, "me@x.org").await;
-    let (p2, _) = t.auth.ssh_key_project_with("SHA256:def", Some("ssh-ed25519 AAAA def")).unwrap();
+    let (_p2, _) = t.auth.ssh_key_project_with("SHA256:def", Some("ssh-ed25519 AAAA def")).unwrap();
     let tok = t.auth.ssh_login_token("SHA256:def", "ssh-ed25519 AAAA def").unwrap();
-    // signed in, the key is only added after an explicit confirmation of the key shown
     let (c, _, v) = call(&t, "POST", "/api/v1/auth/ssh/consume", as_cookie(Some(&cookie2)), json!({ "token": tok })).await;
-    assert_eq!((c, v["code"].as_str(), v["fingerprint"].as_str()), (StatusCode::CONFLICT, Some("confirm_link"), Some("SHA256:def")), "{v}");
-    let (c, _, v) = call(&t, "POST", "/api/v1/auth/ssh/consume", as_cookie(Some(&cookie2)), json!({ "token": tok, "confirm_link": true })).await;
-    assert_eq!((c, v["linked"].as_bool(), v["account"]["id"].as_str()), (StatusCode::OK, Some(true), Some(acct2.as_str())), "the unconfirmed call did not use the link up: {v}");
-    assert_eq!(t.auth.owned(&p2).unwrap().owner, acct2);
-    // the first key's account has signed in on the web: linking it elsewhere is 409
-    let tok = t.auth.ssh_login_token("SHA256:abc", "ssh-ed25519 AAAA abc").unwrap();
-    let (c, _, v) = call(&t, "POST", "/api/v1/auth/ssh/consume", as_cookie(Some(&cookie2)), json!({ "token": tok, "confirm_link": true })).await;
-    assert_eq!((c, v["code"].as_str()), (StatusCode::CONFLICT, Some("cred_taken")));
+    assert_eq!((c, v["code"].as_str()), (StatusCode::CONFLICT, Some("paste_key_first")), "{v}");
+    let (c, _, v) = call(&t, "POST", "/api/v1/auth/ssh/consume", Req::default(), json!({ "token": tok })).await;
+    assert_eq!(c, StatusCode::OK, "still usable signed out, for the key's own account: {v}");
+    assert_ne!(v["account"]["id"].as_str(), Some(acct2.as_str()));
+    // a key pasted on the account page first is proven by its link and joins the account
+    t.auth.add_ssh_key(&acct2, "SHA256:ghi", "ssh-ed25519 AAAA ghi", None).unwrap();
+    let tok = t.auth.ssh_login_token("SHA256:ghi", "ssh-ed25519 AAAA ghi").unwrap();
+    let (c, _, v) = call(&t, "POST", "/api/v1/auth/ssh/consume", as_cookie(Some(&cookie2)), json!({ "token": tok })).await;
+    assert_eq!((c, v["linked"].as_bool(), v["account"]["id"].as_str()), (StatusCode::OK, Some(true), Some(acct2.as_str())), "{v}");
 }
 
 #[cfg(feature = "ssh")]

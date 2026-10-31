@@ -575,7 +575,7 @@ fn sse(st: &AppState, filter: Filter, viewer: crate::account::Viewer) -> Respons
     use tokio::sync::broadcast::error::RecvError;
     let mut rx = st.live.subscribe(); // before hello, so nothing falls in between
     let auth = st.auth.clone();
-    let filter = move |r: &str| filter.keeps(r) && auth.readable(crate::account::project_of(r), &viewer).ok();
+    let filter = move |r: &str| filter.keeps(r) && auth.readable_run(r, &viewer).ok();
     let f2 = filter.clone();
     let hello = st.live.hello(&move |r: &str| f2(r));
     let stream = async_stream::stream! {

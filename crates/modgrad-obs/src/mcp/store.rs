@@ -7,7 +7,7 @@
 //! Analysis never goes through the store: the tools pull rows and compute
 //! locally, also in remote mode. The server only stores and selects.
 
-use crate::{EventRecord, Meta, MetricRow, Run, RunData, export, net, now_unix, read_jsonl};
+use crate::{EventRecord, Meta, MetricRow, Run, RunData, export, net, now_unix};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -97,37 +97,10 @@ fn mtime_age(p: &Path) -> Option<f64> {
     Some((now_unix() - t).max(0.0))
 }
 
-/// Config + summary + metrics + events. `read_run` would also decode every
-/// array record, which can be large and is never needed here.
+/// Config + summary + metrics + events. Arrays are never needed here, and
+/// are not read (review r12: `read_run` decoded every record).
 fn load_scalars(dir: &Path) -> std::io::Result<RunData> {
-    let mut rd = RunData { dir: dir.to_path_buf(), ..Default::default() };
-    rd.config = std::fs::read(dir.join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-    rd.summary = std::fs::read(dir.join("summary.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    let (lines, s) = read_jsonl(&dir.join("metrics.jsonl"))?;
-    rd.skipped = s;
-    for v in lines {
-        let Some(step) = v.get("step").and_then(|s| s.as_u64()) else {
-            rd.skipped += 1;
-            continue;
-        };
-        let t = v.get("t").and_then(|x| x.as_f64()).unwrap_or(f64::NAN);
-        let values = v
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(k, _)| !crate::RESERVED_KEYS.contains(&k.as_str()))
-            .filter_map(|(k, v)| if v.is_null() { Some((k.clone(), f64::NAN)) } else { v.as_f64().map(|x| (k.clone(), x)) })
-            .collect();
-        rd.metrics.push(MetricRow { step, t, values });
-    }
-    if let Ok((lines, _)) = read_jsonl(&dir.join("events.jsonl")) {
-        for v in lines {
-            if let (Some(step), Some(text)) = (v.get("step").and_then(|x| x.as_u64()), v.get("text").and_then(|x| x.as_str())) {
-                rd.events.push(EventRecord { step, t: v.get("t").and_then(|x| x.as_f64()).unwrap_or(f64::NAN), text: text.into() });
-            }
-        }
-    }
-    Ok(rd)
+    crate::read_run_parts(dir, None, &crate::Parts { arrays: crate::ArraySel::None, ..Default::default() })
 }
 
 /// A run name is a relative path of `[A-Za-z0-9._-]` components.

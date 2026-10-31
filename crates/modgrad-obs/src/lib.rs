@@ -1051,7 +1051,7 @@ pub fn read_samples(dir: &Path) -> io::Result<Vec<Value>> {
 /// Number of complete samples (newline count of [`SAMPLES_FILE`]): cheap
 /// enough for an index entry.
 pub fn count_samples(dir: &Path) -> usize {
-    std::fs::read(dir.join(SAMPLES_FILE)).map(|b| b.iter().filter(|&&c| c == b'\n').count()).unwrap_or(0)
+    stream::count_lines(&dir.join(SAMPLES_FILE))
 }
 
 /// Read a run directory written by [`Run`].
@@ -1061,54 +1061,10 @@ pub fn read_run(dir: &Path) -> io::Result<RunData> {
 
 /// Read a run, each JSONL file only up to the given committed byte length
 /// ([`JSONL_FILES`] order) — a consistent snapshot while a writer appends.
+/// Everything is loaded; a reader that needs less uses [`read_run_parts`]
+/// (review r12).
 pub fn read_run_limited(dir: &Path, limits: Option<[u64; 3]>) -> io::Result<RunData> {
-    let lim = |i: usize| limits.map(|l| l[i]);
-    let mut rd = RunData { dir: dir.to_path_buf(), ..Default::default() };
-    rd.config = std::fs::read(dir.join("config.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or(Value::Null);
-    rd.summary = std::fs::read(dir.join("summary.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-
-    let (lines, s) = read_jsonl_limited(&dir.join("metrics.jsonl"), lim(0))?;
-    rd.skipped += s;
-    for v in lines {
-        let Some(step) = v.get("step").and_then(|s| s.as_u64()) else {
-            rd.skipped += 1;
-            continue;
-        };
-        let t = v.get("t").map(num).unwrap_or(f64::NAN);
-        let values = v
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| !RESERVED_KEYS.contains(&k.as_str()))
-            .filter(|(_, v)| v.is_number() || v.is_null())
-            .map(|(k, v)| (k.clone(), num(v)))
-            .collect();
-        rd.metrics.push(MetricRow { step, t, values });
-    }
-
-    let (lines, s) = read_jsonl_limited(&dir.join("arrays.jsonl"), lim(1))?;
-    rd.skipped += s;
-    for v in lines {
-        match array_record(&v) {
-            Some(r) => rd.arrays.push(r),
-            None => rd.skipped += 1,
-        }
-    }
-
-    let (lines, s) = read_jsonl_limited(&dir.join("events.jsonl"), lim(2))?;
-    rd.skipped += s;
-    for v in lines {
-        match (v.get("step").and_then(|x| x.as_u64()), v.get("text").and_then(|x| x.as_str())) {
-            (Some(step), Some(text)) => {
-                rd.events.push(EventRecord { step, t: v.get("t").map(num).unwrap_or(f64::NAN), text: text.into() })
-            }
-            _ => rd.skipped += 1,
-        }
-    }
-    Ok(rd)
+    read_run_parts(dir, limits, &Parts::all())
 }
 
 #[cfg(test)]
@@ -1308,6 +1264,8 @@ mod tests {
 }
 
 pub mod export;
+pub mod stream;
+pub use stream::{ArraySel, EventSel, MetricSel, Parts, read_run_parts};
 pub mod legacy;
 pub mod sink;
 pub mod spark;

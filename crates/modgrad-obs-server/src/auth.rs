@@ -285,6 +285,9 @@ pub struct Session {
     pub expires: f64,
     #[serde(default)]
     pub ua: String,
+    /// The key of the credential that opened it (removing that credential ends it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cred: Option<String>,
     /// `last_seen` as last written to disk.
     #[serde(skip)]
     pub(crate) written: f64,
@@ -341,6 +344,8 @@ pub(crate) struct Db {
     pub email_tokens: BTreeMap<String, EmailTok>,
     /// `ssh login` token hash -> key
     pub ssh_tokens: BTreeMap<String, SshTok>,
+    /// handle -> (account that let it go, until when others may not take it)
+    pub released_handles: BTreeMap<String, (String, f64)>,
     /// challenge hash -> (what for, expires); never written to disk
     pub challenges: HashMap<String, (Challenge, f64)>,
 }
@@ -351,6 +356,7 @@ impl Db {
         self.sessions.retain(|_, s| s.expires > now);
         self.email_tokens.retain(|_, t| t.expires > now);
         self.ssh_tokens.retain(|_, t| t.expires > now);
+        self.released_handles.retain(|_, (_, until)| *until > now);
         self.challenges.retain(|_, (_, e)| *e > now);
     }
 
@@ -501,6 +507,7 @@ fn load(v: &Value) -> io::Result<(Db, u64)> {
     }
     db.email_tokens = section(v, "email_tokens")?;
     db.ssh_tokens = section(v, "ssh_tokens")?;
+    db.released_handles = section(v, "released_handles")?;
     if version < 2 {
         migrate_v1(&mut db, modgrad_obs::now_unix())?;
     }
@@ -607,6 +614,7 @@ impl Auth {
             "sessions": db.sessions,
             "email_tokens": db.email_tokens,
             "ssh_tokens": db.ssh_tokens,
+            "released_handles": db.released_handles,
         });
         meta.save(&v)
     }

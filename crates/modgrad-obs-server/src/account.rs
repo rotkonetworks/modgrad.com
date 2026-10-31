@@ -45,6 +45,8 @@ pub enum AccountError {
     BadToken,
     #[error("too many sign-in attempts in flight; retry shortly")]
     Busy,
+    #[error("{0}")]
+    RateLimited(String),
     #[error("auth store: {0}")]
     Store(String),
 }
@@ -62,6 +64,7 @@ impl AccountError {
             AccountError::Forbidden(_) => "forbidden",
             AccountError::BadToken => "bad_token",
             AccountError::Busy => "busy",
+            AccountError::RateLimited(_) => "rate_limited",
             AccountError::Store(_) => "store",
         }
     }
@@ -73,6 +76,7 @@ impl AccountError {
             AccountError::Forbidden(_) => 403,
             AccountError::BadToken => 401,
             AccountError::Busy => 503,
+            AccountError::RateLimited(_) => 429,
             AccountError::Store(_) => 500,
         }
     }
@@ -176,6 +180,12 @@ impl Auth {
     /// Present a proven credential (the caller verified it), signed in as
     /// `current` or not. See the module docs for the linking rule.
     pub fn sign_in(&self, current: Option<&str>, kind: CredKind) -> Result<SignIn, AccountError> {
+        self.sign_in_gated(current, kind, || true)
+    }
+
+    /// [`Auth::sign_in`], asking `may_create` before making a new account
+    /// (the web's per-address and global account-creation limits: review r6).
+    pub fn sign_in_gated(&self, current: Option<&str>, kind: CredKind, may_create: impl FnOnce() -> bool) -> Result<SignIn, AccountError> {
         let now = Self::now();
         let key = kind.key();
         let mut db = self.db.write().unwrap();
@@ -185,6 +195,13 @@ impl Auth {
             return Err(AccountError::NotFound("account"));
         }
         let mut holder = db.holder(&key).map(|(a, c)| (a.id.clone(), a.auto, a.creds.len(), c.kind.clone()));
+        // a passkey proven against a key read before this lock must still be the stored one: removed
+        // and registered again (by anyone) in between, it is not the credential that was verified
+        if let (Some((_, _, _, CredKind::Passkey { public_key: stored, .. })), CredKind::Passkey { public_key: proven, .. }) = (&holder, &kind)
+            && stored != proven
+        {
+            return Err(AccountError::CredTaken);
+        }
         // a web-added SSH key that is now proven
         if let Some((hid, _, _, CredKind::Ssh { verified: false, .. })) = &holder {
             let hid = hid.clone();
@@ -230,6 +247,9 @@ impl Auth {
                 SignIn { account: cur.to_string(), linked: true, created: false }
             }
             (None, None) => {
+                if !may_create() {
+                    return Err(AccountError::RateLimited("too many new accounts; try again later".into()));
+                }
                 let id = new_account_id().map_err(store)?;
                 db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![Credential { kind: kind.clone(), added: now, last_used: Some(now) }], auto: false, handle: None });
                 SignIn { account: id, linked: false, created: true }
@@ -324,6 +344,9 @@ impl Auth {
             return Err(AccountError::LastCred);
         }
         let c = acct.creds.remove(i);
+        // whoever signed in with it is signed out (a stolen credential, removed, takes its sessions)
+        let k = c.kind.key();
+        db.sessions.retain(|_, s| s.cred.as_deref() != Some(k.as_str()));
         // the key no longer routes to the account's project
         if let CredKind::Ssh { fingerprint, .. } = &c.kind {
             db.ssh_keys.remove(fingerprint);
@@ -337,13 +360,19 @@ impl Auth {
     /// A new browser session; returns the cookie value (32 random bytes,
     /// b64url), which is stored only as its hash.
     pub fn new_session(&self, account: &str, ua: &str) -> Result<String, AccountError> {
+        self.new_session_with(account, ua, None)
+    }
+
+    /// A session opened by the credential `cred` (its [`CredKind::key`]):
+    /// removing that credential ends it.
+    pub fn new_session_with(&self, account: &str, ua: &str, cred: Option<&CredKind>) -> Result<String, AccountError> {
         let cookie = random_b64url(32).map_err(store)?;
         let now = Self::now();
         let mut db = self.db.write().unwrap();
         let acct = db.accounts.get_mut(account).ok_or(AccountError::NotFound("account"))?;
         acct.auto = false;
         let ua: String = ua.chars().filter(|c| !c.is_control()).take(200).collect();
-        db.sessions.insert(hash(&cookie), Session { account: account.into(), created: now, last_seen: now, expires: now + self.portal.session_days * 86400.0, ua, written: now });
+        db.sessions.insert(hash(&cookie), Session { account: account.into(), created: now, last_seen: now, expires: now + self.portal.session_days * 86400.0, ua, cred: cred.map(CredKind::key), written: now });
         self.persist(&mut db).map_err(store)?;
         Ok(cookie)
     }
@@ -657,6 +686,9 @@ impl Auth {
     pub fn delete_account(&self, account: &str) -> Result<Vec<String>, AccountError> {
         let mut db = self.db.write().unwrap();
         let acct = db.accounts.remove(account).ok_or(AccountError::NotFound("account"))?;
+        if let Some(h) = &acct.handle {
+            db.released_handles.insert(h.clone(), (acct.id.clone(), Self::now() + HANDLE_COOLDOWN));
+        }
         let projects: Vec<String> = db.owned.iter().filter(|(_, o)| o.owner == account).map(|(n, _)| n.clone()).collect();
         for p in &projects {
             crate::files::bump_epoch(p);
@@ -682,6 +714,9 @@ impl Auth {
         Ok(projects)
     }
 }
+
+/// Seconds a released handle (changed or its account deleted) is kept from others.
+pub const HANDLE_COOLDOWN: f64 = 30.0 * 86400.0;
 
 /// Projects one account may own.
 pub const MAX_PROJECTS_PER_ACCOUNT: usize = 50;
@@ -712,13 +747,25 @@ impl Auth {
     pub fn set_handle(&self, account: &str, handle: Option<&str>) -> Result<Option<String>, AccountError> {
         let h = handle.map(valid_handle).transpose()?;
         let mut db = self.db.write().unwrap();
+        let now = Self::now();
         if let Some(h) = &h
-            && db.accounts.values().any(|a| a.id != account && a.handle.as_deref() == Some(h))
+            && (db.accounts.values().any(|a| a.id != account && a.handle.as_deref() == Some(h))
+                // a handle let go stays with its last holder for a while: links to /u/<h> must not
+                // turn into someone else's profile overnight (review r6)
+                || db.released_handles.get(h).is_some_and(|(by, until)| by != account && *until > now))
         {
             return Err(AccountError::NameTaken);
         }
         let a = db.accounts.get_mut(account).ok_or(AccountError::NotFound("account"))?;
-        a.handle = h.clone();
+        let old = std::mem::replace(&mut a.handle, h.clone());
+        if let Some(o) = old
+            && Some(&o) != h.as_ref()
+        {
+            db.released_handles.insert(o, (account.to_string(), now + HANDLE_COOLDOWN));
+        }
+        if let Some(h) = &h {
+            db.released_handles.remove(h);
+        }
         self.persist(&mut db).map_err(store)?;
         Ok(h)
     }
@@ -978,6 +1025,35 @@ mod tests {
         }
         assert!(check_project_name("my-proj-1").is_ok());
         assert_eq!(project_of("p/r/x"), "p");
+    }
+
+    #[test]
+    fn review_r6_account_rules() {
+        let a = Auth::memory(AuthConfig::default());
+        // creation can be refused; signing in to an existing account cannot
+        assert!(matches!(a.sign_in_gated(None, email("new@x.org"), || false), Err(AccountError::RateLimited(_))));
+        let me = a.sign_in(None, email("me@x.org")).unwrap().account;
+        assert_eq!(a.sign_in_gated(None, email("me@x.org"), || false).unwrap().account, me);
+        // a passkey proven against another key than the stored one
+        let pk = |k: &str| CredKind::Passkey { cred_id: "c1".into(), public_key: k.into(), alg: -8, sign_count: 0, label: None };
+        a.sign_in(Some(&me), pk("K1")).unwrap();
+        assert_eq!(a.sign_in(None, pk("K2")), Err(AccountError::CredTaken));
+        assert_eq!(a.sign_in(None, pk("K1")).unwrap().account, me);
+        // a session opened by a credential ends with it; others stay
+        let by_key = a.new_session_with(&me, "", Some(&pk("K1"))).unwrap();
+        let by_mail = a.new_session_with(&me, "", Some(&email("me@x.org"))).unwrap();
+        a.remove_cred(&me, &pk("K1").id()).unwrap();
+        assert_eq!(a.session(&by_key), None);
+        assert_eq!(a.session(&by_mail).as_deref(), Some(me.as_str()));
+        // a released handle waits for its last holder
+        let you = a.sign_in(None, email("you@x.org")).unwrap().account;
+        a.set_handle(&me, Some("alice")).unwrap();
+        a.set_handle(&me, Some("alice2")).unwrap();
+        assert_eq!(a.set_handle(&you, Some("alice")), Err(AccountError::NameTaken));
+        a.set_handle(&me, Some("alice")).unwrap();
+        a.delete_account(&me).unwrap();
+        assert_eq!(a.set_handle(&you, Some("alice")), Err(AccountError::NameTaken));
+        assert_eq!(a.set_handle(&you, Some("alice2")), Err(AccountError::NameTaken));
     }
 
     #[test]

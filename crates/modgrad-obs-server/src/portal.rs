@@ -108,6 +108,9 @@ impl Drop for StreamSlot {
 /// Sign-in challenges (passkey, zafu) per address per 10 minutes: they are
 /// held in a bounded table, so one client must not be able to fill it.
 pub const CHALLENGES_PER_IP: (usize, f64) = (30, 600.0);
+/// New accounts per client address, and overall, per hour.
+pub const ACCOUNTS_PER_IP: (usize, f64) = (5, 3600.0);
+pub const ACCOUNTS_TOTAL: (usize, f64) = (300, 3600.0);
 /// New SSH keys (each one an account and a project) per address per hour.
 pub const NEW_KEYS_PER_IP: (usize, f64) = (5, 3600.0);
 
@@ -459,15 +462,49 @@ fn json_status(status: StatusCode, v: Value) -> Response {
 
 /// After a proven credential: link or sign in, and start a session when
 /// there was none. `{account: {id, created}, linked, created}`.
-fn finish(st: &AppState, h: &HeaderMap, current: Option<(String, String)>, kind: CredKind) -> PResult {
-    let SignIn { account, linked, created } = st.auth.sign_in(current.as_ref().map(|(a, _)| a.as_str()), kind)?;
-    let created_at = st.auth.account(&account).map(|a| a.created);
-    let mut r = json_status(StatusCode::OK, json!({ "account": { "id": account, "created": created_at }, "linked": linked, "created": created }));
+fn finish(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, current: Option<(String, String)>, kind: CredKind) -> PResult {
+    let ip = client_ip(peer.map(|c| c.0), h);
+    let now = modgrad_obs::now_unix();
+    // new accounts are metered per address and overall (each one gets a free tier: review r6)
+    let may_create = || st.portal.allow("account", &ip, ACCOUNTS_PER_IP, now) && st.portal.allow("account", "*", ACCOUNTS_TOTAL, now);
+    let SignIn { account, linked, created } = st.auth.sign_in_gated(current.as_ref().map(|(a, _)| a.as_str()), kind.clone(), may_create)?;
+    let acct = st.auth.account(&account);
+    if linked && let Some(a) = &acct {
+        cred_added_notice(st, h, a, &kind);
+    }
+    let mut r = json_status(StatusCode::OK, json!({ "account": { "id": account, "created": acct.as_ref().map(|a| a.created) }, "linked": linked, "created": created }));
     if current.is_none() {
-        let c = st.auth.new_session(&account, &ua(h))?;
+        let c = st.auth.new_session_with(&account, &ua(h), Some(&kind))?;
         r.headers_mut().insert(header::SET_COOKIE, session_cookie(st, h, &c));
     }
     Ok(r)
+}
+
+/// Tell an account's email addresses that a sign-in method was added, so a
+/// session in the wrong hands cannot quietly add its own way back in.
+fn cred_added_notice(st: &AppState, h: &HeaderMap, a: &crate::auth::Account, added: &CredKind) {
+    let to: Vec<String> = a.creds.iter().filter_map(|c| match &c.kind {
+        CredKind::Email { address } if c.kind.key() != added.key() => Some(address.clone()),
+        _ => None,
+    }).collect();
+    if to.is_empty() {
+        return;
+    }
+    let what = format!("{} ({})", added.kind(), added.label());
+    let settings = format!("{}/account", st.base_url(h));
+    let mailer = st.portal.mailer.clone();
+    tokio::task::spawn_blocking(move || {
+        for t in to {
+            let m = crate::mail::Mail {
+                to: t,
+                subject: "A sign-in method was added to your modgrad account".into(),
+                body: format!("A new way to sign in was added to your modgrad account: {what}.\n\nIf this was you, there is nothing to do. If not, remove it at {settings} and sign out other sessions.\n"),
+            };
+            if let Err(e) = mailer.send(&m) {
+                tracing::warn!("credential notice to {} failed: {e}", m.to);
+            }
+        }
+    });
 }
 
 // ------------------------------------------------------------ auth routes
@@ -566,7 +603,7 @@ fn gone(e: AccountError) -> PortalError {
     }
 }
 
-async fn email_consume(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PResult {
+async fn email_consume(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAddr>>, h: HeaderMap, b: Bytes) -> PResult {
     let v = body(&b)?;
     let token = field(&v, "token")?;
     let current = session(&st, &h);
@@ -579,10 +616,10 @@ async fn email_consume(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -
         return Err(perr(StatusCode::CONFLICT, "link_other_session", "this sign-in link was not requested from this signed-in session, so it cannot add its address to this account; sign out first to use it to sign in"));
     }
     let address = st.auth.consume_email(token).map_err(gone)?;
-    finish(&st, &h, current, CredKind::Email { address })
+    finish(&st, &h, peer, current, CredKind::Email { address })
 }
 
-async fn ssh_consume(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PResult {
+async fn ssh_consume(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAddr>>, h: HeaderMap, b: Bytes) -> PResult {
     let v = body(&b)?;
     let token = field(&v, "token")?;
     let current = session(&st, &h);
@@ -596,7 +633,7 @@ async fn ssh_consume(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> 
         }
     }
     let (fingerprint, line) = st.auth.consume_ssh_login(token).map_err(gone)?;
-    finish(&st, &h, current, CredKind::Ssh { fingerprint, public_key: Some(line), label: None, verified: true })
+    finish(&st, &h, peer, current, CredKind::Ssh { fingerprint, public_key: Some(line), label: None, verified: true })
 }
 
 /// The bytes a zafu wallet signs.
@@ -622,7 +659,7 @@ async fn zafu_challenge_route(AxState(st): AxState<AppState>, peer: Option<Conne
     Ok(axum::Json(json!({ "challenge_hex": hex(text.as_bytes()), "statement": format!("Sign in to modgrad at {origin}"), "expires": expires })).into_response())
 }
 
-async fn zafu_verify(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PResult {
+async fn zafu_verify(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAddr>>, h: HeaderMap, b: Bytes) -> PResult {
     let v = body(&b)?;
     let msg = unhex(field(&v, "challenge_hex")?, "challenge_hex")?;
     let sig = unhex(field(&v, "signature")?, "signature")?;
@@ -650,7 +687,7 @@ async fn zafu_verify(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> 
         return Err(perr(StatusCode::BAD_REQUEST, "bad_key", "that is not a usable Ed25519 public key"));
     }
     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pk).verify(&msg, &sig).map_err(|_| perr(StatusCode::UNAUTHORIZED, "bad_signature", "the signature does not verify for this key and challenge"))?;
-    finish(&st, &h, session(&st, &h), CredKind::Zafu { public_key: hex(&pk) })
+    finish(&st, &h, peer, session(&st, &h), CredKind::Zafu { public_key: hex(&pk) })
 }
 
 // ------------------------------------------------------------ passkeys
@@ -702,7 +739,7 @@ async fn passkey_register_options(AxState(st): AxState<AppState>, peer: Option<C
     .into_response())
 }
 
-async fn passkey_register_verify(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PResult {
+async fn passkey_register_verify(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAddr>>, h: HeaderMap, b: Bytes) -> PResult {
     let v = body(&b)?;
     let cdj = resp_field(&v, "clientDataJSON")?;
     let att = resp_field(&v, "attestationObject")?;
@@ -724,7 +761,7 @@ async fn passkey_register_verify(AxState(st): AxState<AppState>, h: HeaderMap, b
     if st.auth.cred_registered(&kind) {
         return Err(perr(StatusCode::CONFLICT, "cred_taken", "this passkey is already registered; sign in with it instead"));
     }
-    finish(&st, &h, me, kind)
+    finish(&st, &h, peer, me, kind)
 }
 
 async fn passkey_login_options(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAddr>>, h: HeaderMap) -> PResult {
@@ -741,7 +778,7 @@ async fn passkey_login_options(AxState(st): AxState<AppState>, peer: Option<Conn
     .into_response())
 }
 
-async fn passkey_login_verify(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PResult {
+async fn passkey_login_verify(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAddr>>, h: HeaderMap, b: Bytes) -> PResult {
     let v = body(&b)?;
     let cdj = resp_field(&v, "clientDataJSON")?;
     let ad = resp_field(&v, "authenticatorData")?;
@@ -755,7 +792,7 @@ async fn passkey_login_verify(AxState(st): AxState<AppState>, h: HeaderMap, b: B
     let (_, cose, alg, count) = st.auth.passkey(&cred_id).ok_or_else(|| perr(StatusCode::UNAUTHORIZED, "unknown_passkey", "this passkey is not registered here"))?;
     let origin = origin(&st, &h);
     let n = crate::webauthn::verify_assertion(&unb64(&cose, "key")?, alg, count, &cdj, &ad, &sig, &challenge, &rp_id(&origin), &origin).map_err(webauthn_err)?;
-    finish(&st, &h, session(&st, &h), CredKind::Passkey { cred_id, public_key: cose, alg, sign_count: n, label: None })
+    finish(&st, &h, peer, session(&st, &h), CredKind::Passkey { cred_id, public_key: cose, alg, sign_count: n, label: None })
 }
 
 // ------------------------------------------------------------ me

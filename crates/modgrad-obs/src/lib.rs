@@ -48,6 +48,8 @@ pub enum ObsError {
     ShapeMismatch { key: String, shape: Vec<usize>, len: usize },
     /// A metric key collides with `step` or `t`.
     ReservedKey(String),
+    /// An array declared more than [`MAX_SHAPE_DIMS`] dimensions (review r13).
+    TooManyDims { key: String, dims: usize, cap: usize },
 }
 
 impl std::fmt::Display for ObsError {
@@ -58,6 +60,7 @@ impl std::fmt::Display for ObsError {
                 write!(f, "array {key}: {elems} elements exceeds cap {cap}; use modgrad_obs::downsample")
             }
             ObsError::ShapeMismatch { key, shape, len } => write!(f, "array {key}: shape {shape:?} != len {len}"),
+            ObsError::TooManyDims { key, dims, cap } => write!(f, "array {key}: {dims} dimensions exceeds the cap of {cap}; reshape (drop size-1 dimensions)"),
             ObsError::ReservedKey(k) => write!(f, "metric key {k:?} is reserved"),
         }
     }
@@ -303,6 +306,10 @@ pub fn metric_line(step: u64, t: f64, kv: &[(&str, f64)]) -> Result<String, ObsE
 #[allow(clippy::too_many_arguments)]
 pub fn array_line(step: u64, t: f64, key: &str, kind: &str, shape: &[usize], data: &[f32], labels: Option<&[f32]>, edges: Option<&[f64]>) -> Result<String, ObsError> {
     let mismatch = || ObsError::ShapeMismatch { key: key.into(), shape: shape.to_vec(), len: data.len() };
+    // before anything is built from the shape: readers multiply by it (review r13)
+    if shape.len() > MAX_SHAPE_DIMS {
+        return Err(ObsError::TooManyDims { key: key.into(), dims: shape.len(), cap: MAX_SHAPE_DIMS });
+    }
     if shape_len(shape) != Some(data.len()) {
         return Err(mismatch());
     }
@@ -330,8 +337,34 @@ pub fn array_line(step: u64, t: f64, key: &str, kind: &str, shape: &[usize], dat
     Ok(line.to_string())
 }
 
+/// `text` is cut at [`MAX_EVENT_TEXT`] bytes (at a character boundary, with a marker saying how
+/// much went): readers hold the newest 200 events whole (review r13).
 pub fn event_line(step: u64, t: f64, text: &str) -> String {
+    let cut;
+    let text = if text.len() > MAX_EVENT_TEXT {
+        let mut end = MAX_EVENT_TEXT - 64;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        cut = format!("{}… [{} more bytes cut]", &text[..end], text.len() - end);
+        cut.as_str()
+    } else {
+        text
+    };
     json!({ "step": step, "t": round6(t), "text": text }).to_string()
+}
+
+/// Whether a sample `meta` is within [`MAX_SAMPLE_META_BYTES`] serialised and [`MAX_META_DEPTH`]
+/// deep (review r13). Checked before it is written; the depth walk stops at the limit.
+pub fn meta_within_limits(v: &Value) -> bool {
+    fn deep(v: &Value, d: usize) -> bool {
+        match v {
+            Value::Array(a) => d < MAX_META_DEPTH && a.iter().all(|x| deep(x, d + 1)),
+            Value::Object(o) => d < MAX_META_DEPTH && o.values().all(|x| deep(x, d + 1)),
+            _ => true,
+        }
+    }
+    deep(v, 0) && serde_json::to_vec(v).is_ok_and(|b| b.len() <= MAX_SAMPLE_META_BYTES)
 }
 
 /// Text samples (generations) of a run: one line of [`SAMPLES_FILE`] each.
@@ -354,7 +387,17 @@ pub fn sample_line(step: u64, t: f64, s: &Sample) -> String {
             m.insert(k.into(), json!(x));
         }
     }
-    match &s.meta {
+    // a `meta` over the limits is replaced by a note: the writer cannot refuse here, and the
+    // ingest layer has already (review r13)
+    let wrapped;
+    let meta = match &s.meta {
+        Some(v) if !meta_within_limits(v) => {
+            wrapped = json!({ "dropped": "meta over 64 KiB or 16 levels deep" });
+            Some(&wrapped)
+        }
+        other => other.as_ref(),
+    };
+    match meta {
         None | Some(Value::Null) => {}
         Some(v @ Value::Object(_)) => {
             m.insert("meta".into(), v.clone());
@@ -947,7 +990,7 @@ fn num(v: &Value) -> f64 {
 
 /// One parsed `arrays.jsonl` line (`None` if malformed).
 pub fn array_record(v: &Value) -> Option<ArrayRecord> {
-    let shape: Vec<usize> = v.get("shape")?.as_array()?.iter().map(|x| x.as_u64().map(|u| u as usize)).collect::<Option<_>>()?;
+    let shape: Vec<usize> = v.get("shape")?.as_array().filter(|a| a.len() <= MAX_SHAPE_DIMS)?.iter().map(|x| x.as_u64().map(|u| u as usize)).collect::<Option<_>>()?;
     let data = decode_f32(v.get("b64")?.as_str()?)?;
     if shape_len(&shape) != Some(data.len()) {
         return None;
@@ -991,6 +1034,18 @@ pub fn read_run_limited(dir: &Path, limits: Option<[u64; 3]>) -> io::Result<RunD
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn writers_bound_dims_event_text_and_meta() {
+        let shape = vec![1usize; MAX_SHAPE_DIMS + 1];
+        assert!(matches!(array_line(0, 0.0, "k", "tensor", &shape, &[1.0], None, None), Err(ObsError::TooManyDims { .. })));
+        assert!(array_line(0, 0.0, "k", "tensor", &shape[..MAX_SHAPE_DIMS], &[1.0], None, None).is_ok());
+        let line = event_line(1, 0.0, &"é".repeat(MAX_EVENT_TEXT));
+        assert!(line.len() < MAX_EVENT_TEXT + 200 && line.contains("more bytes cut"));
+        assert_eq!(event_line(1, 0.0, "short"), r#"{"step":1,"t":0.0,"text":"short"}"#);
+        let big = Sample { completion: "c".into(), meta: Some(json!({"z": vec![0; 40_000]})), ..Default::default() };
+        assert!(sample_line(1, 0.0, &big).contains("dropped"));
+    }
+
     use super::*;
 
     fn tmpdir(tag: &str) -> PathBuf {
@@ -1188,7 +1243,7 @@ mod tests {
 pub mod export;
 pub mod stream;
 /// The line types, caps and f32 codec live in the no_std format crate (one parser, native and wasm).
-pub use modgrad_obs_format::{ArrayRecord, EventRecord, MAX_ARRAY_ELEMS, MetricRow, RESERVED_KEYS, Sample, decode_f32, encode_f32, shape_len};
+pub use modgrad_obs_format::{ArrayRecord, EventRecord, MAX_ARRAY_ELEMS, MAX_EVENT_TEXT, MAX_META_DEPTH, MAX_SAMPLE_META_BYTES, MAX_SHAPE_DIMS, MetricRow, RESERVED_KEYS, Sample, decode_f32, encode_f32, shape_len};
 pub use stream::{ArraySel, EventSel, MetricSel, Parts, read_run_parts};
 pub mod legacy;
 pub mod sink;

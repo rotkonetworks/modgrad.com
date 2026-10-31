@@ -401,6 +401,10 @@ pub fn parse_array_line(line: &str, scratch: &mut Vec<u8>, want: impl Fn(&str, u
     if !want(&key, step) {
         return true;
     }
+    // a stored record over the dimension cap is dropped (review r13)
+    if shape.len() > crate::MAX_SHAPE_DIMS {
+        return false;
+    }
     let shape: Vec<usize> = shape.into_iter().map(|u| u as usize).collect();
     scratch.clear();
     if B64.decode_vec(b64.as_bytes(), scratch).is_err() || scratch.len() % 4 != 0 || shape_len(&shape) != Some(scratch.len() / 4) {
@@ -439,6 +443,8 @@ pub fn parse_event_line(line: &str, f: impl FnOnce(u64, f64, &str)) -> bool {
     }
     let Ok(e) = serde_json::from_str::<EventLine>(line) else { return false };
     match (e.step.and_then(Scalar::as_u64), e.text.0) {
+        // a stored event over the text cap is dropped (review r13)
+        (Some(_), Some(text)) if text.len() > crate::MAX_EVENT_TEXT => false,
         (Some(step), Some(text)) => {
             f(step, e.t.map_or(f64::NAN, Scalar::num), &text);
             true
@@ -461,11 +467,91 @@ struct SampleHead<'a> {
 /// prompt and completion are skipped unallocated). `None` when the line is
 /// not an object; `step` is `None` when absent or not a non-negative integer.
 pub fn parse_sample_head(line: &str) -> Option<(Option<u64>, Option<String>)> {
-    if !line.trim_start().starts_with('{') {
+    if !line.trim_start().starts_with('{') || !sample_meta_ok(line) {
         return None;
     }
     let h = serde_json::from_str::<SampleHead>(line).ok()?;
     Some((h.step.and_then(Scalar::as_u64), h.key.0.map(|k| k.to_string())))
+}
+
+/// Whether a sample line's top-level `meta` value is within
+/// [`crate::MAX_SAMPLE_META_BYTES`] and [`crate::MAX_META_DEPTH`] (review r13). A byte scan, no
+/// parse and no allocation, so a stored line over the limits is dropped without being built.
+/// Lines without a `meta` pass.
+pub fn sample_meta_ok(line: &str) -> bool {
+    let b = line.as_bytes();
+    let (mut i, mut depth, mut in_str, mut esc) = (0usize, 0usize, false, false);
+    let (mut key_start, mut want_value) = (0usize, false);
+    // (start byte of the meta value, depth at its start, deepest level seen inside it)
+    let mut meta: Option<(usize, usize, usize)> = None;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                in_str = false;
+                if depth == 1 && meta.is_none() {
+                    let mut j = i + 1;
+                    while j < b.len() && b[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < b.len() && b[j] == b':' && &b[key_start..i] == b"meta" {
+                        want_value = true;
+                        i = j;
+                    }
+                }
+            }
+        } else {
+            match c {
+                b'"' => {
+                    in_str = true;
+                    key_start = i + 1;
+                    if want_value {
+                        meta = Some((i, depth, depth));
+                        want_value = false;
+                    }
+                }
+                b'{' | b'[' => {
+                    if want_value {
+                        meta = Some((i, depth, depth));
+                        want_value = false;
+                    }
+                    depth += 1;
+                    if let Some((_, base, deepest)) = meta.as_mut() {
+                        *deepest = (*deepest).max(depth);
+                        if depth - *base > crate::MAX_META_DEPTH {
+                            return false;
+                        }
+                    }
+                }
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    if let Some((start, base, _)) = meta {
+                        if depth == base {
+                            return i + 1 - start <= crate::MAX_SAMPLE_META_BYTES;
+                        }
+                    }
+                }
+                b',' if depth == 1 => {
+                    if let Some((start, _, _)) = meta {
+                        return i - start <= crate::MAX_SAMPLE_META_BYTES;
+                    }
+                }
+                b' ' | b'\t' | b'\n' | b'\r' => {}
+                _ => {
+                    if want_value {
+                        meta = Some((i, depth, depth));
+                        want_value = false;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    true
 }
 
 // ---------------------------------------------------------- chunk scanner
@@ -587,5 +673,36 @@ impl ChunkScanner {
     /// Valid events to `f(step, t, text)`.
     pub fn events(&mut self, chunk: &[u8], mut f: impl FnMut(u64, f64, &str)) {
         self.lines(chunk, |line| parse_event_line(line, |s, t, x| f(s, t, x)));
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use alloc::{format, vec, vec::Vec};
+
+    #[test]
+    fn sample_meta_bounds_are_checked_without_parsing() {
+        assert!(sample_meta_ok(r#"{"step":1,"prompt":"meta","meta":{"a":[1,2]},"completion":"x"}"#));
+        assert!(sample_meta_ok(r#"{"step":1,"completion":"x"}"#));
+        let zeros = format!(r#"{{"step":1,"meta":[{}],"completion":"x"}}"#, vec!["0"; 40_000].join(","));
+        assert!(!sample_meta_ok(&zeros), "80 KB of meta");
+        let deep = format!(r#"{{"step":1,"meta":{}1{},"completion":"x"}}"#, "[".repeat(20), "]".repeat(20));
+        assert!(!sample_meta_ok(&deep), "20 levels");
+        let ok = format!(r#"{{"step":1,"meta":{}1{}}}"#, "[".repeat(15), "]".repeat(15));
+        assert!(sample_meta_ok(&ok));
+        assert!(parse_sample_head(&zeros).is_none());
+    }
+
+    #[test]
+    fn a_stored_event_or_array_over_its_cap_is_dropped() {
+        let big = "a".repeat(crate::MAX_EVENT_TEXT + 1);
+        assert!(!parse_event_line(&format!(r#"{{"step":1,"text":"{big}"}}"#), |_, _, _| {}));
+        assert!(parse_event_line(r#"{"step":1,"text":"ok"}"#, |_, _, _| {}));
+        let dims = vec!["1"; 9].join(",");
+        let line = format!(r#"{{"step":1,"key":"k","kind":"tensor","shape":[{dims}],"dtype":"f32le","b64":"AAAAAA=="}}"#);
+        assert!(!parse_array_line(&line, &mut Vec::new(), |_, _| true, true, |_| {}));
+        let line = line.replace(&dims, &vec!["1"; 8].join(","));
+        assert!(parse_array_line(&line, &mut Vec::new(), |_, _| true, true, |_| {}));
     }
 }

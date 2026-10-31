@@ -86,6 +86,10 @@ pub async fn post_mcp(AxState(st): AxState<AppState>, peer: Option<axum::extract
     }
 }
 
+/// Most bytes of one `/mcp` request body (review r13: 32 parallel tokenless 2 MiB bodies held
+/// about 0.5 GB while parsed).
+pub const MAX_MCP_BODY: usize = 256 << 10;
+
 /// MCP requests one client may have in flight.
 const MCP_PER_CLIENT: usize = 2;
 /// Longest an MCP request may take, waiting for a slot included.

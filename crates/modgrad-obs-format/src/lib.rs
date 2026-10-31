@@ -22,7 +22,7 @@ extern crate alloc;
 pub mod parse;
 pub mod split;
 
-pub use parse::{ArraySel, ArrayView, ChunkScanner, EventSel, MAX_LINE_BYTES, MetricSel, f32s, parse_array_line, parse_event_line, parse_sample_head};
+pub use parse::{ArraySel, ArrayView, ChunkScanner, EventSel, MAX_LINE_BYTES, MetricSel, sample_meta_ok, f32s, parse_array_line, parse_event_line, parse_sample_head};
 pub use split::{LineSplitter, Piece};
 
 use alloc::collections::BTreeMap;
@@ -36,6 +36,19 @@ use serde_json::Value;
 /// Maximum number of f32 elements accepted by one array record (256 Ki
 /// elements = 1 MiB raw, ~1.4 MiB as base64).
 pub const MAX_ARRAY_ELEMS: usize = 256 * 1024;
+
+/// Dimensions one array record may declare (review r13: a shape of a million
+/// size-1 dimensions has one element but becomes a million-entry list in every
+/// index entry and arrays answer). Readers drop a record over it; writers refuse it.
+pub const MAX_SHAPE_DIMS: usize = 8;
+
+/// Bytes of an event's text (review r13). Writers cut longer text; readers drop a stored
+/// event over it, so one event cannot be multiplied by the 200-event window.
+pub const MAX_EVENT_TEXT: usize = 64 << 10;
+
+/// Bytes of a sample's `meta` once serialised, and its nesting depth (review r13).
+pub const MAX_SAMPLE_META_BYTES: usize = 64 << 10;
+pub const MAX_META_DEPTH: usize = 16;
 
 /// Reserved metric keys: `step` and `t` are not metrics.
 pub const RESERVED_KEYS: [&str; 2] = ["step", "t"];

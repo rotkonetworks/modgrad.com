@@ -273,6 +273,10 @@ pub fn sample_record(v: &Value) -> Result<Record, ApiError> {
     for (k, x) in o.iter().filter(|(k, _)| !used.contains(&k.as_str())) {
         meta.insert(k.clone(), x.clone());
     }
+    // review r13: a `meta` of a million zeros was a 2 MB line and a 32 MB tree in every reader
+    if !meta.is_empty() && !modgrad_obs::meta_within_limits(&Value::Object(meta.clone())) {
+        return Err(bad_sample(format!("meta (and the extra keys kept under it) may be at most {} KiB serialised and {} levels deep; put large payloads in a file (PUT .../files/<name>) and keep a reference in meta", modgrad_obs::MAX_SAMPLE_META_BYTES >> 10, modgrad_obs::MAX_META_DEPTH)));
+    }
     let [completion, prompt, key] = text;
     let sample = modgrad_obs::Sample { key: key.unwrap_or_default(), prompt: prompt.unwrap_or_default(), completion: completion.unwrap_or_default(), reward, score, meta: (!meta.is_empty()).then_some(Value::Object(meta)) };
     Ok(Record::Sample { step, t, sample })

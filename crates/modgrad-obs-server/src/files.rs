@@ -43,8 +43,10 @@ const MAX_IMAGE_ELEMS: usize = 262_144;
 /// A table event's text cap (as the Python client).
 const MAX_TABLE_TEXT: usize = 64 << 10;
 /// Largest table upload also turned into a data record (bigger ones are
-/// stored as files only: parsing is the cost, not the text kept).
-const MAX_TABLE_PARSE: usize = 4 << 20;
+/// stored as files only: parsing is the cost, not the text kept). A parsed table is about 45x
+/// its text as a `Value` tree (review r13: a 4 MB table added 185 MB), so this keeps one parse
+/// under about 25 MB.
+const MAX_TABLE_PARSE: usize = 512 << 10;
 /// What a new file is charged at least (bytes): its block and directories.
 pub const MIN_FILE_CHARGE: u64 = 4096;
 /// Most files under one run's `files/`.

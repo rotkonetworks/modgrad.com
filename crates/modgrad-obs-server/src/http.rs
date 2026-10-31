@@ -212,6 +212,9 @@ pub(crate) fn parse_item(v: &Value) -> Result<Item, ApiError> {
     }
     if let Some(t) = v.get("tensor") {
         let shape: Vec<usize> = serde_json::from_value(t["shape"].clone()).map_err(|e| ApiError::Bad(format!("tensor.shape: {e}")))?;
+        if shape.len() > modgrad_obs::MAX_SHAPE_DIMS {
+            return Err(ApiError::Bad(format!("tensor.shape has {} dimensions, over the cap of {}; drop size-1 dimensions (review r13)", shape.len(), modgrad_obs::MAX_SHAPE_DIMS)));
+        }
         return Ok(Item::Tensor(Tensor { shape, data: parse_data(t)? }));
     }
     Err(ApiError::Bad(format!("unsupported item value: {v}")))
@@ -670,7 +673,8 @@ async fn headers_layer(req: axum::extract::Request, next: axum::middleware::Next
 pub fn router(st: AppState) -> Router {
     let mut r = Router::new().route("/api/index", get(index));
     if st.mcp_self.is_some() {
-        r = r.route("/mcp", post(crate::mcp_http::post_mcp).get(crate::mcp_http::get_mcp));
+        // a tool call is a few hundred bytes; the cap bounds what 32 parallel callers hold (review r13)
+        r = r.route("/mcp", post(crate::mcp_http::post_mcp).get(crate::mcp_http::get_mcp).layer(axum::extract::DefaultBodyLimit::max(crate::mcp_http::MAX_MCP_BODY)));
     }
     if st.auth.dev() {
         r = r

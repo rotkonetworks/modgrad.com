@@ -1,6 +1,6 @@
-import { createEffect, createMemo, createResource, createSignal, For, Show } from 'solid-js';
+import { createEffect, createMemo, createResource, createSignal, For, onMount, Show } from 'solid-js';
 import { fmt } from '@/lib/fmt';
-import { S, runsVersion, selection, setSelection, eventsOf, fmtConfig } from '@/stores/runs';
+import { S, runsVersion, selection, setSelection, eventsOf, fmtConfig, countRun } from '@/stores/runs';
 import { liveBadge } from '@/stores/live';
 import { lineage, parentDraft, setParentDraft } from '@/stores/lineage';
 import { openLineage, setRunParent } from '@/stores/board';
@@ -140,11 +140,13 @@ function ParentEditor(props: { run: string; parent: string | null }) {
 
 function Details(props: { run: Run }) {
   const r = props.run;
+  onMount(() => { void countRun(r); }); // a run from the manifest catalogue is counted when its details open
+  const counts = () => { runsVersion(); return r.partial ? 'not counted yet' : `step ${r.last_step ?? '-'}, ${r.n_rows ?? 0} rows, ${r.n_events ?? 0} events${r.skipped_lines ? ', ' + r.skipped_lines + ' skipped lines' : ''}`; };
   const [ev] = createResource(() => r.id, (id) => eventsOf(id));
   const meta = r.meta || {};
   return (
     <details class="run" open>
-      <summary>{`${r.id}  (step ${r.last_step ?? '-'}, ${r.n_rows ?? 0} rows, ${r.n_events ?? 0} events${r.skipped_lines ? ', ' + r.skipped_lines + ' skipped lines' : ''})`}</summary>
+      <summary>{`${r.id}  (${counts()})`}</summary>
       <pre>{`git ${meta.git || '-'}  host ${meta.hostname || '-'}  start ${meta.start_unix ? new Date(meta.start_unix * 1000).toISOString().replace('.000', '') : '-'}${meta.legacy_log ? '\nimported from ' + meta.legacy_log : ''}`}</pre>
       <div class="dh">config</div>
       <div class="kv"><For each={Object.entries(r.config)}>{([k, v]) => <div><span>{k}</span><span>{fmtConfig(v)}</span></div>}</For></div>

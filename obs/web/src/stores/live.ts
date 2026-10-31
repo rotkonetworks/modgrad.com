@@ -6,10 +6,12 @@ import { LiveClient, type HelloEv, type RowsEv, type CommittedEv, type RunEv, ty
 import { ssGet, ssSet } from '@/lib/storage';
 import { hash, setHash } from '@/lib/hash';
 import { ago } from '@/lib/fmt';
-import { DATA, dataURL } from '@/lib/base';
+import { DATA, dataURL, serverURL } from '@/lib/base';
+import { fetchEntry } from '@/logic/catalogue';
+import type { Run } from '@/logic/types';
 import { S, appendRows, upsertRuns, reloadIndex, indexURL, touchRuns, runsVersion, invalidateEvents, bumpRun, setSelection, changed } from '@/stores/runs';
 import { appendSamples } from '@/stores/samples';
-import { readerCommitted, readerRefresh } from '@/logic/runReader';
+import { readerCommitted, readerRefresh, readerUsable } from '@/logic/runReader';
 
 const tokenKey = (p: string) => 'obs-anon-token:' + p;
 export const recallToken = (project: string): string | null => ssGet(tokenKey(project));
@@ -55,7 +57,7 @@ export function liveBadge(id: string): { text: string; on: boolean; title: strin
 let client: LiveClient | null = null;
 export function attachLive(): LiveClient {
   const t = hash();
-  const opts = t.run && t.run.startsWith('anon-') ? { runs: [t.run] } : t.project ? { project: t.project } : {};
+  const opts = { manifests: () => S.catalogue === 'manifests' && readerUsable(), ...(t.run && t.run.startsWith('anon-') ? { runs: [t.run] } : t.project ? { project: t.project } : {}) };
   const c = client = new LiveClient({ ...opts, base: DATA });
   setStatus('live: connecting');
   setInterval(() => setTick(Date.now() / 1000), 1000);
@@ -77,13 +79,21 @@ export function attachLive(): LiveClient {
     for (const r of S.runs) if (!r.finished && !r.local) c.watch(r.id, r.last_step ?? -1); // dropped runs live only in this browser
     touchRuns();
   });
-  c.addEventListener('run', (e) => {
-    const d = (e as CustomEvent).detail as RunEv, entry = d.entry;
-    if (!entry || !entry.id) { reloadIndex(indexURL(hash().project, hash().run)); return; }
+  // a new run, or one whose config changed. With a manifest catalogue the entry is the run's manifest
+  // (the stream's own entry is the server's parsed one); counts the manifest lacks stay as they are
+  const applyEntry = (d: RunEv, entry: Run) => {
     updated.set(d.run, d.unix);
     const known = S.byId.get(entry.id);
     if (wanted(entry.id) && !entry.config.synthetic) setSelection((s) => { s.add(entry.id); });
-    if (known) {
+    if (known && entry.partial) {
+      // metadata and facts; the counted fields (rows, keys, arrays, events) are the worker's
+      const { metrics: _m, arrays: _a, n_rows: _n, last_step: _s, last_t: _t, n_events: _e, skipped_lines: _k, partial: _p, n_samples, ...meta } = entry;
+      Object.assign(known, meta);
+      if ((n_samples || 0) > (known.n_samples || 0)) known.n_samples = n_samples;
+      for (const k of Object.keys(entry.metrics)) if (!known.metrics[k]) known.metrics[k] = known.partial ? {} : { n: 0 };
+      for (const k of Object.keys(entry.arrays)) if (!known.arrays[k]) known.arrays[k] = known.partial ? {} : { kind: '', shape: [], n_steps: 0 };
+      changed({ added: [], updated: [] });
+    } else if (known) {
       // a re-sent entry (config changed, arrays landed): take its metadata; row counts and
       // series stay with the `rows` events so nothing is counted twice
       const { metrics: _m, n_rows: _n, last_step, last_t: _t, ...meta } = entry;
@@ -93,6 +103,17 @@ export function attachLive(): LiveClient {
     }
     else upsertRuns([entry], { select: wanted(entry.id) });
     c.watch(entry.id, entry.last_step ?? -1);
+  };
+  c.addEventListener('run', (e) => {
+    const d = (e as CustomEvent).detail as RunEv, entry = d.entry;
+    if (S.catalogue === 'manifests' && d.run && readerUsable()) {
+      fetchEntry(serverURL() + '/', d.run, (u) => fetch(u, { cache: 'no-store' })).then(
+        (en) => { if (en) applyEntry(d, en); else if (entry && entry.id) applyEntry(d, entry); else reloadIndex(indexURL(hash().project, hash().run)); },
+        () => { if (entry && entry.id) applyEntry(d, entry); else reloadIndex(indexURL(hash().project, hash().run)); });
+      return;
+    }
+    if (!entry || !entry.id) { reloadIndex(indexURL(hash().project, hash().run)); return; }
+    applyEntry(d, entry);
   });
   c.addEventListener('rows', (e) => {
     const { run, rows, unix } = (e as CustomEvent).detail as RowsEv;

@@ -2,8 +2,10 @@
 import type { SummarySpec } from '@/logic/summaries';
 
 export type Scalar = string | number | boolean | null;
-export interface MetricInfo { file?: string; n: number }
-export interface ArrayInfo { file?: string; kind: string; shape: number[]; n_steps: number }
+/** `n`: points of the key; absent while the run has not been counted (`Run.partial`) */
+export interface MetricInfo { file?: string; n?: number }
+/** kind, shape and step count are absent while the run has not been counted (`Run.partial`) */
+export interface ArrayInfo { file?: string; kind?: string; shape?: number[]; n_steps?: number }
 export interface RunMeta { git?: string | null; hostname?: string | null; start_unix?: number | null; legacy_log?: string; project?: string; [k: string]: unknown }
 export interface Rows { step: number[]; value: (number | null)[] }
 /** a run parsed in this browser from dropped files (drop pipeline) */
@@ -23,6 +25,13 @@ export interface Run {
   n_rows?: number; n_events?: number; skipped_lines?: number; unparsed: string[]; has_small?: boolean;
   /** text samples logged (samples.jsonl); 0 or absent = none */
   n_samples?: number;
+  /** built from a manifest (the catalogue, stores/runs.ts): the keys, config, summary, finished and
+   *  updated are the server's; last_step, n_rows, n_events, skipped_lines, each key's n and the arrays'
+   *  kind/shape/n_steps are not counted yet (n_events and n_samples are 1 or 0: has some). Cleared by
+   *  a count (worker op census). */
+  partial?: boolean;
+  /** bytes committed per stream, from the manifest (partial runs) */
+  committed?: Record<string, number>;
   /** inline rows (live feed, other modules): read before fetching */
   data?: Record<string, Rows>;
   local?: LocalData;

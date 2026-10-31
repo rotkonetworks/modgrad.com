@@ -2,7 +2,8 @@ import { createEffect, createSignal, For, Match, on, onMount, Show, Switch } fro
 import { A, initWasm } from '@/lib/wasm';
 import { initTheme } from '@/lib/theme';
 import { hash, onHashChange, targetKey } from '@/lib/hash';
-import { S, loadIndex, indexURL, setSelection, errors, err, dismissErrors, upsertRuns } from '@/stores/runs';
+import { S, loadIndex, indexURL, setSelection, errors, err, dismissErrors, upsertRuns, countRun } from '@/stores/runs';
+import { readerStats, readSeries } from '@/logic/runReader';
 import { prepareLive, attachLive } from '@/stores/live';
 import { restoreDropped } from '@/stores/drop';
 import {
@@ -94,7 +95,7 @@ export default function App() {
     // small API for other modules and tests
     const w = window as unknown as Record<string, unknown>;
     w.obsAddRuns = upsertRuns;
-    w.OBS = { S, A, upsertRuns, builder: { board: () => M.board, setBoard, addPanel: (q: string) => addToNew(q), openFocus, closeFocus, runAction } };
+    w.OBS = { S, A, upsertRuns, readerStats, readSeries, countRun, builder: { board: () => M.board, setBoard, addPanel: (q: string) => addToNew(q), openFocus, closeFocus, runAction } };
     setReady(true);
   };
   onMount(() => {

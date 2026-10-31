@@ -1,4 +1,5 @@
-// Runs: the index (static index.json or the server's api/index), selection, and data access.
+// Runs: the catalogue (manifest pages built in the browser, the server's api/index, or a static
+// index.json), selection, and data access.
 //
 // Reactivity: run objects are plain (live updates mutate them in place); signals say what changed:
 //   runsVersion()      the run list or any run's table fields changed (runs table, browser)
@@ -11,9 +12,12 @@ import type { ArrayFile, Index, Run, RunEvent } from '@/logic/types';
 import { catalogText } from '@/logic/data';
 import { dataURL } from '@/lib/base';
 import { lineage } from '@/stores/lineage';
-import { readSeries, readEvents, readArray, readerUsable, readerDrop, setReaderHooks } from '@/logic/runReader';
+import { readSeries, readEvents, readArray, readerUsable, readerDrop, readerCensus, readerWanted, setReaderHooks, type Census } from '@/logic/runReader';
+import { fetchCatalogue } from '@/logic/catalogue';
 
-export const S = { api: false, dev: false, index: null as Index | null, runs: [] as Run[], byId: new Map<string, Run>() };
+/** `catalogue`: where the run list came from. 'manifests': built here from api/v1/manifests pages (runs are
+ *  `partial` until counted); 'index': the server's api/index (or index.json), counts included */
+export const S = { api: false, dev: false, catalogue: 'index' as 'manifests' | 'index', index: null as Index | null, runs: [] as Run[], byId: new Map<string, Run>() };
 
 const [runsVersion, setRunsVersion] = createSignal(0);
 const [catalogVersion, setCatalogVersion] = createSignal(0);
@@ -112,7 +116,8 @@ async function fetchSeries(run: Run, key: string): Promise<SeriesData | null> {
     try {
       const r = await readSeries(run.id, key);
       readerKeys.add(skey(run.id, key));
-      return r || { steps: [], values: [] };
+      if (r) noteRows(run, key, r.n, r.rows);
+      return r ? { steps: r.steps, values: r.values } : { steps: [], values: [] };
     } catch { /* worker or routes unavailable: the old path */ }
   }
   const j = await getJSON<{ step: number[]; value: (number | null)[] }>(src.metric(run, key));
@@ -145,8 +150,8 @@ export async function appendRows(runId: string, rows: { step: number; [k: string
     if (typeof row.t === 'number') r.last_t = row.t;
     for (const [k, v] of Object.entries(row)) {
       if (k === 'step' || k === 't' || typeof v !== 'number') continue;
-      if (!r.metrics[k]) { r.metrics[k] = { file: 'metrics/' + k + '.json', n: 0 }; newKeys = true; }
-      r.metrics[k].n++;
+      if (!r.metrics[k]) { r.metrics[k] = r.partial ? {} : { file: 'metrics/' + k + '.json', n: 0 }; newKeys = true; }
+      if (!r.partial) r.metrics[k].n = (r.metrics[k].n ?? 0) + 1; // a run not counted yet has no base to add to
       const p = readerKeys.has(skey(runId, k)) ? undefined : series.get(skey(runId, k));
       if (p) waits.push(p.then((s) => {
         if (!s) return;
@@ -156,12 +161,77 @@ export async function appendRows(runId: string, rows: { step: number; [k: string
       }).catch(() => {}));
     }
   }
-  r.n_rows = (r.n_rows || 0) + rows.length;
+  if (!r.partial) r.n_rows = (r.n_rows || 0) + rows.length;
   await Promise.all(waits);
   bumpRun(runId);
   // new metric keys change the catalog: queries re-plan and the default board may follow
   if (newKeys) changed({ added: [], updated: [] }); else touchRuns();
   return { newKeys };
+}
+
+// ------------------------------------------------------------ counting the runs of a manifest catalogue
+/** What opening a run's key counted on the way (the worker's pass that fills the column): rows, newest
+ *  step and time of the run, and the key's points. The rest of a partial run stays uncounted. */
+function noteRows(run: Run, key: string, n: number, rows: { n_rows: number; last_step: number | null; last_t: number | null } | null): void {
+  if (!run.partial || !rows) return;
+  run.n_rows = rows.n_rows;
+  if (rows.last_step != null) run.last_step = Math.max(run.last_step ?? -1, rows.last_step);
+  if (rows.last_t != null) run.last_t = rows.last_t;
+  if (run.metrics[key]) run.metrics[key].n = n;
+  touchRuns();
+}
+
+function applyCensus(r: Run, c: Census): void {
+  r.n_rows = c.n_rows; r.n_events = c.n_events; r.skipped_lines = c.skipped_lines;
+  r.last_step = c.last_step;
+  if (c.last_t != null) r.last_t = c.last_t;
+  // the counted keys are the index entry's: keys with a value in some row
+  r.metrics = {};
+  for (const [k, n] of Object.entries(c.metrics)) r.metrics[k] = { n };
+  r.arrays = c.arrays;
+  r.committed = c.committed;
+  r.partial = false;
+}
+
+/** a reloaded catalogue keeps the counts of a run whose streams have not changed since */
+function carryCounts(old: Run, r: Run): void {
+  if (old.partial || !r.partial || JSON.stringify(old.committed) !== JSON.stringify(r.committed)) return;
+  Object.assign(r, { n_rows: old.n_rows, last_step: old.last_step, last_t: old.last_t, n_events: old.n_events, skipped_lines: old.skipped_lines, metrics: old.metrics, arrays: old.arrays, partial: false });
+}
+
+/** the worker counts one run at a time; runs asked for while one is counted queue up */
+const counting = new Map<string, Promise<void>>();
+let countedBatch: string[] = [], countedTimer: ReturnType<typeof setTimeout> | null = null;
+/** Count a partial run's rows, keys and arrays (once; resolves when done or failed). Many runs finishing
+ *  together re-plan the queries once: the catalogue bump is batched. */
+export function countRun(r: Run): Promise<void> {
+  if (!r.partial || r.local) return Promise.resolve();
+  let p = counting.get(r.id);
+  if (!p) {
+    p = readerCensus(r.id).then((c) => {
+      const cur = S.byId.get(r.id);
+      if (!cur || !cur.partial) return;
+      applyCensus(cur, c);
+      countedBatch.push(cur.id);
+      countedTimer ??= setTimeout(() => {
+        const ids = countedBatch; countedBatch = []; countedTimer = null;
+        changed({ added: [], updated: ids });
+      }, 250);
+    }).catch(() => { /* stays partial: the manifest's facts */ }).finally(() => { counting.delete(r.id); });
+    counting.set(r.id, p);
+  }
+  return p;
+}
+/** committed bytes of a run's streams, from its manifest */
+const committedBytes = (r: Run): number => Object.values(r.committed || {}).reduce((a, b) => a + b, 0);
+/** Runs counted without being asked: those that are small, and those whose manifest listed no metric
+ *  keys for a metrics stream that holds bytes (an old run: its keys are only in the rows). The rest
+ *  are counted when a view needs it (Details, Arrays) or when their first chart opens them. */
+export const AUTO_COUNT_BYTES = 4 << 20;
+export const AUTO_COUNT_RUNS = 300;
+function countSmallRuns(): void {
+  const todo = S.runs.filter((r) => r.partial && !r.local && (committedBytes(r) <= AUTO_COUNT_BYTES || (r.committed?.metrics && !Object.keys(r.metrics).length)));
+  (async () => { for (const r of todo.slice(0, AUTO_COUNT_RUNS)) await countRun(r); })();
 }
 
 // ------------------------------------------------------------ events and arrays
@@ -259,24 +329,37 @@ export function indexURL(project: string | null, run: string | null): string {
 export async function reloadIndex(idxURL: string): Promise<void> {
   cache.clear(); series.clear(); events.clear(); arrays.clear(); readerKeys.clear();
   try {
-    S.index = S.api ? await (await fetch(dataURL(idxURL), { cache: 'no-store' })).json() : await getJSON<Index>('index.json');
+    const idx = S.api && S.catalogue === 'manifests' ? await fetchCatalogue(idxURL, getNoStore).catch(() => null) : null;
+    if (idx) S.index = idx; else { S.catalogue = 'index'; S.index = S.api ? await (await fetch(dataURL(idxURL), { cache: 'no-store' })).json() : await getJSON<Index>('index.json'); }
   } catch (e) { err(String(e)); return; }
+  for (const e of S.index!.errors || []) err(typeof e === 'string' ? e : 'listing error: ' + JSON.stringify(e));
   const local = S.runs.filter((r) => r.local);
+  for (const r of S.index!.runs) { const old = S.byId.get(r.id); if (old) carryCounts(old, r); }
   S.runs = S.index!.runs.concat(local); S.byId.clear(); for (const r of S.runs) S.byId.set(r.id, r);
   setSelection((s) => { for (const id of [...s]) if (!S.byId.has(id)) s.delete(id); });
   changed({ added: [], updated: S.runs.map((r) => r.id) });
+  if (S.catalogue === 'manifests') countSmallRuns();
 }
+const getNoStore = (url: string): Promise<Response> => fetch(dataURL(url), { cache: 'no-store' });
 /** first load: server mode when the API answers, else static files next to the page */
 export async function loadIndex(idxURL: string): Promise<void> {
-  try { const r = await fetch(dataURL(idxURL), { cache: 'no-store' }); if (r.ok) { const j = await r.json() as Index; if (j.server) { S.api = true; S.dev = !!j.dev; S.index = j; } } } catch { /* static mode */ }
+  // server mode: the manifest listing (the catalogue is built here, runs are counted by the worker) when the
+  // reader is on and the server has it; else the server's index
+  if (readerWanted() && typeof Worker !== 'undefined') {
+    try { const idx = await fetchCatalogue(idxURL, getNoStore); if (idx) { S.api = true; S.dev = !!idx.dev; S.index = idx; S.catalogue = 'manifests'; } } catch { /* the old index */ }
+  }
+  if (!S.api) {
+    try { const r = await fetch(dataURL(idxURL), { cache: 'no-store' }); if (r.ok) { const j = await r.json() as Index; if (j.server) { S.api = true; S.dev = !!j.dev; S.index = j; } } } catch { /* static mode */ }
+  }
   if (!S.api) {
     try { S.index = await getJSON<Index>('index.json'); }
     catch (e) { err('could not load index.json (' + e + '). Put index.json and runs/ next to this page (scripts/obs_collect.sh writes them), or run modgrad-server. Dropped log files still work.'); S.index = { runs: [], generated_unix: Date.now() / 1000 }; }
   }
   S.runs = S.index!.runs; S.byId.clear(); for (const r of S.runs) S.byId.set(r.id, r);
-  for (const e of S.index!.errors || []) err('export error: ' + JSON.stringify(e));
+  for (const e of S.index!.errors || []) err(typeof e === 'string' ? e : 'export error: ' + JSON.stringify(e));
   setSelection((s) => { for (const r of S.runs) if (!r.config.synthetic) s.add(r.id); });
   bumpCatalog();
+  if (S.catalogue === 'manifests') countSmallRuns();
 }
 export function genMeta(): string {
   runsVersion();

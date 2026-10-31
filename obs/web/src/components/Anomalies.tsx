@@ -50,7 +50,7 @@ export default function Anomalies() {
   const [res] = createResource(() => (open() ? key() : null), async () => {
     const ins: ScanIn[] = [];
     for (const r of runs()) {
-      const names = Object.keys(r.metrics).filter((m) => SCAN.test(m) && (r.metrics[m].n || 0) >= 2);
+      const names = Object.keys(r.metrics).filter((m) => SCAN.test(m) && (r.metrics[m].n ?? 2) >= 2);
       const fam = new Map<string, { family: string; layer: number; n: number }>();
       for (const f of layerFamilies(names, 2)) f.metrics.forEach((m, i) => fam.set(m, { family: f.family, layer: f.layers[i], n: f.layers.length }));
       await Promise.all(names.map(async (m) => {

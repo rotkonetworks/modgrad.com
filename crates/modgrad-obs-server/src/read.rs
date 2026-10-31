@@ -2,10 +2,17 @@
 //! snapshots. Each request reads JSONL files only up to the committed
 //! lengths of the snapshot it started from, so it never observes a partial
 //! line and needs no lock. No smoothing, aggregation or PCA here.
+//!
+//! Every read loads only the parts of the run it needs, streaming the files
+//! line by line (review r12): a history read keeps the asked-for columns, an
+//! events read the last 200, an arrays read one key, an index entry counts
+//! in one pass. What still reads whole files (a keyless history, an index
+//! entry) is charged to a process-wide byte budget ([`LOAD_BUDGET_BYTES`]),
+//! so concurrent reads cannot add up past the memory limit.
 
 use crate::error::ReadError;
 use crate::state::{RunCommit, Snapshot};
-use modgrad_obs::RunData;
+use modgrad_obs::{ArraySel, MetricSel, Parts};
 use serde_json::Value;
 use std::future::Future;
 use std::ops::Range;
@@ -93,8 +100,77 @@ impl ReadState {
     }
 }
 
-fn load(c: &RunCommit) -> Result<RunData, ReadError> {
-    Ok(modgrad_obs::read_run_limited(&c.dir, Some(c.committed))?)
+/// On-disk bytes of run files that may be under read at once, process-wide
+/// (review r12: 32 concurrent reads of a 5.8 MB run killed a 700 MB
+/// server). The reader holds about 1-3 bytes per byte it scans (the asked-for
+/// columns and one line), so this keeps the sum well under the 700 MB
+/// container limit.
+pub const LOAD_BUDGET_BYTES: u64 = 256 << 20;
+
+/// Most on-disk bytes one whole-history read (a keyless history) may scan.
+pub const MAX_LOAD_BYTES: u64 = 32 << 20;
+
+/// How long a read waits for the budget before it is turned away with 503.
+pub const LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A byte budget shared by blocking readers: `acquire` waits (on a blocking
+/// thread, never an async worker) until its bytes are free or the wait ends.
+pub struct Budget {
+    free: std::sync::Mutex<u64>,
+    freed: std::sync::Condvar,
+    total: u64,
+}
+
+/// Bytes held from a [`Budget`]; returned on drop.
+pub struct Permit<'a> {
+    budget: &'a Budget,
+    bytes: u64,
+}
+
+impl Budget {
+    pub const fn new(total: u64) -> Budget {
+        Budget { free: std::sync::Mutex::new(total), freed: std::sync::Condvar::new(), total }
+    }
+    /// What a read of `bytes` on disk holds: at least 1 MiB, at most a
+    /// quarter of the budget (a scan's memory is bounded by the read caps,
+    /// not by the file, and four such scans must fit).
+    pub fn charge(&self, bytes: u64) -> u64 {
+        bytes.clamp(1 << 20, (self.total / 4).max(1 << 20))
+    }
+    pub fn acquire(&self, bytes: u64, wait: std::time::Duration) -> Result<Permit<'_>, ReadError> {
+        let need = self.charge(bytes).min(self.total);
+        let deadline = std::time::Instant::now() + wait;
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        while *free < need {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(ReadError::Busy);
+            }
+            free = self.freed.wait_timeout(free, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *free -= need;
+        Ok(Permit { budget: self, bytes: need })
+    }
+    pub fn available(&self) -> u64 {
+        *self.free.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.budget.free.lock().unwrap_or_else(|e| e.into_inner()) += self.bytes;
+        self.budget.freed.notify_all();
+    }
+}
+
+static LOADS: Budget = Budget::new(LOAD_BUDGET_BYTES);
+
+fn hold(bytes: u64) -> Result<Permit<'static>, ReadError> {
+    LOADS.acquire(bytes, LOAD_WAIT)
+}
+
+fn size_of(c: &RunCommit, file: &str) -> u64 {
+    std::fs::metadata(c.dir.join(file)).map_or(0, |m| m.len())
 }
 
 fn commit<'a>(snap: &'a Snapshot, run: &str) -> Result<&'a RunCommit, ReadError> {
@@ -124,10 +200,12 @@ fn index_entry(name: &str, c: &RunCommit) -> Result<Value, ReadError> {
     if let Some(v) = hit() {
         return Ok(v);
     }
-    let rd = load(c)?;
+    // the entry is counted in one streaming pass over the three files: memory is its keys, not the run
+    let _held = hold(c.committed.iter().sum())?;
+    let rd = modgrad_obs::read_run_parts(&c.dir, Some(c.committed), &Parts::none())?;
     let rel = format!("runs/{name}");
     let source = modgrad_obs::export::source_of(&rd, Some(name));
-    let mut entry = modgrad_obs::export::build_entry(&rd, &rel, &source);
+    let mut entry = modgrad_obs::export::build_entry_streaming(&rd, Some(c.committed), &rel, &source)?;
     entry["n_samples"] = serde_json::json!(modgrad_obs::count_samples(&c.dir));
     let size = serde_json::to_vec(&entry).map_or(0, |b| b.len());
     let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,91 +256,161 @@ fn serve(snap: &Snapshot, req: ReadRequest) -> Result<ReadResponse, ReadError> {
             let c = commit(snap, &run)?;
             Ok(ReadResponse::Summary(std::fs::read(c.dir.join("summary.json")).ok().and_then(|b| serde_json::from_slice(&b).ok())))
         }
-        ReadRequest::History { run, keys, range, stride } => {
-            let rd = load(commit(snap, &run)?)?;
-            let known = rd.metric_keys();
-            // only keys the run has get a column (an unknown key was a full column of NaN: review r8)
-            // de-duplicated and capped here, so every caller (v1, the W&B door, MCP) gets it (review r10)
-            let known_set: std::collections::HashSet<&str> = known.iter().map(String::as_str).collect();
-            let mut seen = std::collections::HashSet::new();
-            let keys: Vec<String> = if keys.is_empty() {
-                known.clone()
-            } else {
-                keys.into_iter().take(crate::http::MAX_HISTORY_KEYS * 4).filter(|k| known_set.contains(k.as_str()) && seen.insert(k.clone())).take(crate::http::MAX_HISTORY_KEYS).collect()
-            };
-            // refused before the merge (which was rows x keys of work ahead of the cap: review r11)
-            let rows_in: usize = rd.metrics.iter().filter(|r| range.contains(&r.step)).map(|r| r.step).collect::<std::collections::HashSet<u64>>().len();
-            let bound = rows_in.div_ceil(stride.max(1)).saturating_mul(keys.len().max(1));
-            if bound > MAX_HISTORY_CELLS {
-                return Err(ReadError::TooLarge { cells: bound, cap: MAX_HISTORY_CELLS });
-            }
-            let want: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
-            // merge rows by step (later wins), as the static export does
-            let mut rows: std::collections::BTreeMap<u64, (f64, std::collections::BTreeMap<&str, f64>)> = Default::default();
-            for r in &rd.metrics {
-                if !range.contains(&r.step) {
-                    continue;
-                }
-                let e = rows.entry(r.step).or_insert((r.t, Default::default()));
-                e.0 = r.t;
-                // the record's own values against the wanted set: O(values), not O(keys)
-                for (k, v) in &r.values {
-                    if let Some(k) = want.get(k.as_str()) {
-                        e.1.insert(*k, *v);
-                    }
-                }
-            }
-            let rows: Vec<_> = rows.into_iter().filter(|(_, (_, m))| !m.is_empty()).collect();
-            let n = rows.len();
-            let stride = stride.max(1);
-            let pick: Vec<usize> = (0..n).filter(|i| i % stride == 0 || i + 1 == n).collect();
-            // the columns are keys x rows: refused before they are built
-            let cells = pick.len().saturating_mul(keys.len().max(1));
-            if cells > MAX_HISTORY_CELLS {
-                return Err(ReadError::TooLarge { cells, cap: MAX_HISTORY_CELLS });
-            }
-            let mut b = HistoryBlock { steps: Vec::new(), t: Vec::new(), columns: keys.iter().map(|k| (k.clone(), Vec::new())).collect(), known };
-            for i in pick {
-                let (s, (t, m)) = &rows[i];
-                b.steps.push(*s);
-                b.t.push(*t);
-                for (k, col) in b.columns.iter_mut() {
-                    col.push(m.get(k.as_str()).copied().unwrap_or(f64::NAN));
-                }
-            }
-            Ok(ReadResponse::History(b))
-        }
+        ReadRequest::History { run, keys, range, stride } => Ok(ReadResponse::History(history(commit(snap, &run)?, keys, range, stride)?)),
         ReadRequest::Arrays { run, key, steps, index_range } => {
-            let rd = load(commit(snap, &run)?)?;
-            let recs = rd.array_series(&key);
-            if recs.is_empty() {
+            let c = commit(snap, &run)?;
+            let _held = hold(c.committed[1])?;
+            let mut blocks = Vec::new();
+            // one key, and only the asked-for steps decoded; each record is cut to its element range as it arrives
+            modgrad_obs::stream::scan_arrays(&c.dir.join("arrays.jsonl"), Some(c.committed[1]), &ArraySel::Key { key: key.clone(), steps }, |r| {
+                let n = r.data.len();
+                let (lo, hi) = match &index_range {
+                    Some(ir) => (ir.start.min(n), ir.end.min(n).max(ir.start.min(n))),
+                    None => (0, n),
+                };
+                blocks.push(ArrayBlock { step: r.step, t: r.t, kind: r.kind, shape: r.shape, offset: lo, data: r.data[lo..hi].to_vec(), edges: r.edges, labels: r.labels });
+            })?;
+            // a key with records, none at the asked-for steps, is an empty answer; a key without any is unknown
+            if blocks.is_empty() && !has_array_key(c, &key)? {
                 return Err(ReadError::UnknownKey { run, key });
             }
-            let blocks = recs
-                .into_iter()
-                .filter(|r| steps.as_ref().is_none_or(|s| s.contains(&r.step)))
-                .map(|r| {
-                    let (lo, hi) = match &index_range {
-                        Some(ir) => (ir.start.min(r.data.len()), ir.end.min(r.data.len()).max(ir.start.min(r.data.len()))),
-                        None => (0, r.data.len()),
-                    };
-                    ArrayBlock { step: r.step, t: r.t, kind: r.kind.clone(), shape: r.shape.clone(), offset: lo, data: r.data[lo..hi].to_vec(), edges: r.edges.clone(), labels: r.labels.clone() }
-                })
-                .collect();
             Ok(ReadResponse::Arrays { key, blocks })
         }
         ReadRequest::Samples { run, range, key, limit } => {
             let c = commit(snap, &run)?;
-            let all = modgrad_obs::read_samples(&c.dir)?;
-            Ok(ReadResponse::Samples(modgrad_obs::export::samples_json(&all, range, key.as_deref(), limit)))
+            let _held = hold(size_of(c, modgrad_obs::SAMPLES_FILE))?;
+            Ok(ReadResponse::Samples(modgrad_obs::stream::samples_window(&c.dir.join(modgrad_obs::SAMPLES_FILE), range, key.as_deref(), limit)?))
         }
         ReadRequest::Events(run) => {
-            let rd = load(commit(snap, &run)?)?;
-            Ok(ReadResponse::Events(
-                rd.events.iter().rev().take(200).rev().map(|e| serde_json::json!({"step": e.step, "t": if e.t.is_finite() { serde_json::json!(e.t) } else { Value::Null }, "text": e.text})).collect(),
-            ))
+            let c = commit(snap, &run)?;
+            let _held = hold(c.committed[2])?;
+            let mut last: std::collections::VecDeque<Value> = std::collections::VecDeque::with_capacity(EVENTS_SHOWN);
+            modgrad_obs::stream::scan_events(&c.dir.join("events.jsonl"), Some(c.committed[2]), |step, t, text| {
+                if last.len() == EVENTS_SHOWN {
+                    last.pop_front();
+                }
+                last.push_back(serde_json::json!({"step": step, "t": if t.is_finite() { serde_json::json!(t) } else { Value::Null }, "text": text}));
+            })?;
+            Ok(ReadResponse::Events(last.into()))
         }
     }
+}
+
+/// Events an events read returns (the newest).
+pub const EVENTS_SHOWN: usize = 200;
+
+/// Whether a run has any array record of `key` (metadata only).
+fn has_array_key(c: &RunCommit, key: &str) -> Result<bool, ReadError> {
+    let mut found = false;
+    modgrad_obs::stream::scan_array_meta(&c.dir.join("arrays.jsonl"), Some(c.committed[1]), |a| found |= a.key == key)?;
+    Ok(found)
+}
+
+/// A history read: rows with `range.start <= step < range.end`, every
+/// `stride`-th (last kept), of `keys` (empty = all). Streams the file once;
+/// keeps one column per asked-for key and the steps, never a row's other
+/// keys (review r12).
+fn history(c: &RunCommit, keys: Vec<String>, range: Range<u64>, stride: usize) -> Result<HistoryBlock, ReadError> {
+    use std::collections::{HashMap, HashSet};
+    let keyless = keys.is_empty();
+    // a whole-history read of a big run is refused before anything is read
+    if keyless && c.committed[0] > MAX_LOAD_BYTES {
+        return Err(ReadError::LoadTooLarge { bytes: c.committed[0], cap: MAX_LOAD_BYTES });
+    }
+    let _held = hold(c.committed[0])?;
+    // de-duplicated and capped here, so every caller (v1, the W&B door, MCP) gets it (review r10)
+    let asked: Vec<String> = keys.into_iter().take(crate::http::MAX_HISTORY_KEYS * 4).collect();
+    let want: HashSet<&str> = asked.iter().map(String::as_str).collect();
+
+    // every key of the run (a name is stored once), a column for the wanted ones, a slot per distinct step in range
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    let mut wanted: Vec<bool> = Vec::new();
+    let mut cols: Vec<Vec<f64>> = Vec::new();
+    let (mut slot_of, mut steps, mut ts, mut has): (HashMap<u64, usize>, Vec<u64>, Vec<f64>, Vec<bool>) = Default::default();
+    let mut live_cols = 0usize;
+    let mut refused: Option<ReadError> = None;
+    modgrad_obs::stream::scan_metrics(&c.dir.join("metrics.jsonl"), Some(c.committed[0]), &MetricSel::All, |step, t, cells| {
+        if refused.is_some() {
+            return;
+        }
+        let slot = if range.contains(&step) {
+            let n = steps.len();
+            let s = *slot_of.entry(step).or_insert(n);
+            if s == n {
+                steps.push(step);
+                ts.push(t);
+                has.push(false);
+                if steps.len() > MAX_HISTORY_CELLS {
+                    refused = Some(ReadError::TooLarge { cells: steps.len(), cap: MAX_HISTORY_CELLS });
+                    return;
+                }
+            }
+            ts[s] = t;
+            Some(s)
+        } else {
+            None
+        };
+        for (k, v) in cells {
+            let id = match ids.get(&**k) {
+                Some(&i) => i,
+                None => {
+                    let w = keyless || want.contains(&**k);
+                    ids.insert(k.to_string(), wanted.len());
+                    wanted.push(w);
+                    cols.push(Vec::new());
+                    live_cols += usize::from(w);
+                    wanted.len() - 1
+                }
+            };
+            if let (Some(s), true) = (slot, wanted[id]) {
+                let col = &mut cols[id];
+                if col.len() <= s {
+                    col.resize(s + 1, f64::NAN);
+                }
+                col[s] = *v;
+                has[s] = true;
+            }
+        }
+        // the columns are dense: steps x wanted keys, held until the answer is built
+        if steps.len().saturating_mul(live_cols) > 2 * MAX_HISTORY_CELLS {
+            refused = Some(ReadError::TooLarge { cells: steps.len().saturating_mul(live_cols), cap: 2 * MAX_HISTORY_CELLS });
+        }
+    })?;
+    if let Some(e) = refused {
+        return Err(e);
+    }
+    let mut known: Vec<String> = ids.keys().cloned().collect();
+    known.sort_unstable();
+    // only keys the run has get a column (an unknown key was a full column of NaN: review r8)
+    let keys: Vec<String> = if keyless {
+        known.clone()
+    } else {
+        let mut seen = HashSet::new();
+        asked.into_iter().filter(|k| ids.contains_key(k) && seen.insert(k.clone())).take(crate::http::MAX_HISTORY_KEYS).collect()
+    };
+    // refused from the distinct-row bound before the answer is built (review r11)
+    let bound = steps.len().div_ceil(stride.max(1)).saturating_mul(keys.len().max(1));
+    if bound > MAX_HISTORY_CELLS {
+        return Err(ReadError::TooLarge { cells: bound, cap: MAX_HISTORY_CELLS });
+    }
+    let mut order: Vec<usize> = (0..steps.len()).filter(|&i| has[i]).collect();
+    order.sort_unstable_by_key(|&i| steps[i]);
+    let n = order.len();
+    let stride = stride.max(1);
+    let pick: Vec<usize> = (0..n).filter(|i| i % stride == 0 || i + 1 == n).map(|i| order[i]).collect();
+    // the columns are keys x rows: refused before they are built
+    let cells = pick.len().saturating_mul(keys.len().max(1));
+    if cells > MAX_HISTORY_CELLS {
+        return Err(ReadError::TooLarge { cells, cap: MAX_HISTORY_CELLS });
+    }
+    let columns = keys
+        .iter()
+        .map(|k| {
+            let col = &cols[ids[k]];
+            (k.clone(), pick.iter().map(|&s| col.get(s).copied().unwrap_or(f64::NAN)).collect())
+        })
+        .collect();
+    Ok(HistoryBlock { steps: pick.iter().map(|&s| steps[s]).collect(), t: pick.iter().map(|&s| ts[s]).collect(), columns, known })
 }
 
 impl tower::Service<ReadRequest> for ReadState {
@@ -281,5 +429,36 @@ impl tower::Service<ReadRequest> for ReadState {
             let _g = span.enter();
             tokio::task::spawn_blocking(move || serve(&snap, req)).await.map_err(|e| ReadError::Join(e.to_string()))?
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn budget_charges_clamped_and_gives_back() {
+        let b = Budget::new(16 << 20);
+        assert_eq!((b.charge(0), b.charge(5 << 20), b.charge(1 << 40)), (1 << 20, 4 << 20, 4 << 20));
+        let held: Vec<_> = (0..4).map(|_| b.acquire(1 << 40, Duration::from_millis(10)).unwrap()).collect();
+        assert_eq!(b.available(), 0);
+        // full: a reader is turned away after its wait, not queued for ever
+        assert!(matches!(b.acquire(1, Duration::from_millis(30)), Err(ReadError::Busy)));
+        drop(held);
+        assert_eq!(b.available(), 16 << 20);
+    }
+
+    #[test]
+    fn a_waiting_read_wakes_when_bytes_come_back() {
+        static B: Budget = Budget::new(8 << 20);
+        let p = B.acquire(1 << 40, Duration::ZERO).unwrap();
+        let q = B.acquire(1 << 40, Duration::ZERO).unwrap();
+        let waiter = std::thread::spawn(|| B.acquire(1 << 40, Duration::from_secs(10)).map(|_| ()));
+        std::thread::sleep(Duration::from_millis(50));
+        drop(p);
+        waiter.join().unwrap().unwrap();
+        drop(q);
+        assert_eq!(B.available(), 8 << 20);
     }
 }

@@ -53,7 +53,7 @@ that meters every request through the ledger (`ledger.mjs`: `balance`,
 
 Callers are **modgrad accounts**. A request carries
 `Authorization: Bearer <modgrad project token>` (`obsp_…`, minted on the
-account page at `/app/account`); the proxy asks modgrad-server
+account page of the app (`/account`)); the proxy asks modgrad-server
 `GET /api/v1/auth/whoami` over the internal podman network, and the answer's
 `account` (`acct_…`) keys the ledger. Only a project token minted with
 "may spend credits" stands for its project's owner; other project tokens

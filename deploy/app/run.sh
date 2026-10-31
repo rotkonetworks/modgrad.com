@@ -1,0 +1,75 @@
+#!/bin/sh
+# Run modgrad-server on its own host as https://app.modgrad.com (no /app prefix): the app container and the
+# nginx in front of it (nginx/app.modgrad.com.conf). NOT used by any workflow; read README.md first.
+#
+#   APP_IMAGE=localhost/modgrad-app:<tag> deploy/app/run.sh
+#
+# The image is the one deploy/obs/Containerfile builds. TLS terminates in front of the nginx
+# (APP_HTTP_BIND below); the SSH door is plain TCP, published separately (see README.md).
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+
+: "${APP_IMAGE:?APP_IMAGE: the modgrad-app image (podman build -f deploy/obs/Containerfile -t modgrad-app .)}"
+APP_PUBLIC_URL="${APP_PUBLIC_URL:-https://app.modgrad.com}"   # origin and prefix; no path = own origin
+NETWORK="${NETWORK:-modgrad-app-net}"
+VOLUME="${VOLUME:-modgrad-app-data}"        # accounts, sessions, tokens, runs, boards, SSH host key: back it up
+APP_HTTP_BIND="${APP_HTTP_BIND:-127.0.0.1:8080}"   # nginx: where the TLS terminator connects
+APP_SSH_BIND="${APP_SSH_BIND:-0.0.0.0:22}"         # the SSH door, published straight to the world (DNS-only name)
+SSH_HOST="${SSH_HOST:-ssh.modgrad.com}"            # what the sign-in page prints: `ssh ssh.modgrad.com login`
+
+# Memory limit of the app container (--memory and --memory-swap, so it never swaps). How to size it:
+#   floor    the idle resident size of modgrad-server plus the run index it holds in memory (grows with
+#            the number of runs and metric keys); read it from `podman stats modgrad-app` after a day
+#            of real use, not from a guess;
+#   headroom the largest bodies are 64 MiB (run files, W&B file_stream; nginx allows 65m), buffered in
+#            memory per request: count how many may arrive at once, times 64 MiB; add the MCP tool
+#            calls (8 at once, each holds a whole answer) and a manifest page (~4-8 MiB) per open reader;
+#   rule     MEM = observed idle + 64 MiB x concurrent large uploads + 128 MiB, rounded up.
+# The current host runs 700m (floor measured small, three large uploads at once). Too low means the
+# kernel OOM-kills the server mid-request (the restart policy brings it back; open streams drop);
+# too high only wastes the host. Raise it with the quota (--quota-account-mb is disk, not memory).
+MEM="${MEM:-700m}"
+
+# JMAP sign-in mail: the secrets go in by name, not on the command line (export them first)
+: "${MODGRAD_JMAP_URL:?}" "${MODGRAD_JMAP_USER:?}" "${MODGRAD_JMAP_PASS:?}"
+
+podman network exists "$NETWORK" || podman network create "$NETWORK"
+podman volume exists "$VOLUME" || podman volume create "$VOLUME"
+podman rm -f modgrad-app modgrad-app-nginx 2>/dev/null || true
+
+# --pids-limit bounds forks and threads (the server, its tokio pool, 8 MCP analyses, ssh sessions);
+# --cap-drop ALL: nothing needs a capability, the image runs as uid 10001 and listens on 2222/8790
+# (the host-side port 22 mapping needs none either: podman binds it, rootful, or the host allows
+# net.ipv4.ip_unprivileged_port_start); no-new-privileges: no setuid escalation inside.
+podman run -d \
+  --name modgrad-app \
+  --network "$NETWORK" \
+  -p "$APP_SSH_BIND":2222 \
+  -v "$VOLUME":/data \
+  -e MODGRAD_JMAP_URL -e MODGRAD_JMAP_USER -e MODGRAD_JMAP_PASS \
+  --memory "$MEM" --memory-swap "$MEM" --pids-limit 512 \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --restart unless-stopped \
+  "$APP_IMAGE" \
+  --public-url "$APP_PUBLIC_URL" \
+  --mail jmap \
+  --ssh 0.0.0.0:2222 --ssh-host "$SSH_HOST" \
+  --mcp \
+  --quota-account-mb 5120 --quota-anon-mb 200 --quota-runs-per-project 100 \
+  --anon-retention-days 30 --retention-dry-run \
+  --trust-proxy 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7
+
+# nginx resolves modgrad-app when it starts: refuse to go on if the app did not come up
+sleep 3
+[ "$(podman inspect -f '{{.State.Running}}' modgrad-app 2>/dev/null)" = "true" ] || { podman logs modgrad-app; echo "modgrad-app failed to start" >&2; exit 1; }
+
+podman run -d \
+  --name modgrad-app-nginx \
+  --network "$NETWORK" \
+  -p "$APP_HTTP_BIND":80 \
+  -v "$HERE/nginx/app.modgrad.com.conf":/etc/nginx/conf.d/default.conf:ro,Z \
+  --memory 128m --memory-swap 128m --pids-limit 64 \
+  --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add NET_BIND_SERVICE --cap-add DAC_OVERRIDE \
+  --security-opt no-new-privileges \
+  --restart unless-stopped \
+  docker.io/library/nginx:alpine

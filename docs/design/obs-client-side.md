@@ -100,8 +100,17 @@ load budget. The dashboard stops using them.
 * Lazy: a chart asks for keys; only those columns are materialised (the
   parser still scans lines, but allocates only wanted values).
 * Budgeted: a per-tab budget (default 512 MiB across runs); runs are
-  evicted least-recently-viewed; a run whose wanted columns alone exceed the
-  budget is shown downsampled with a notice.
+  evicted least-recently-viewed. The budget is passed into each store
+  (`set_budget`: what the other runs leave) and checked inside `ingest` before
+  anything grows, in stretches of at most 16k lines (projected rows x wanted
+  columns; for arrays the records' metadata and data). A run that does not fit
+  is cut at the last line that does: the store is `truncated`, **all three
+  streams stop**, the user sees a notice, and the charts show what was read
+  (review r14). At most 256 metric keys are wanted per run; the rest are
+  refused, not drawn, and the dashboard does not read them from the server one
+  by one instead: the server fallback is at most 4 series per run, and none
+  for a refusal. Rows of a stretch are sorted by step and merged in one pass
+  (later line wins), so a descending history is O(n log n).
 
 ### 4.3 Threads
 

@@ -578,7 +578,8 @@ async fn create_artifact(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
     }
     // the version record holds the description and metadata: capped, and counted
     let rec = json!({ "description": i.get("description"), "metadata": i.get("metadata"), "aliases": i.get("aliases") });
-    let n = crate::quota::check_merge("artifact description and metadata", &rec).map_err(quota_err)?;
+    // the version record and its directory: at least a block (review r5)
+    let n = crate::quota::check_merge("artifact description and metadata", &rec).map_err(quota_err)?.max(crate::files::MIN_FILE_CHARGE as usize);
     let project = crate::account::project_of(&id).to_string();
     st.auth.quota.check(&st.auth, &project, n as u64, false, 0).map_err(quota_err)?;
     st.auth.quota.note(&project, n as u64);

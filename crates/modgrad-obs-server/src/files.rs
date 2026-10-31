@@ -45,6 +45,8 @@ const MAX_TABLE_TEXT: usize = 64 << 10;
 /// Largest table upload also turned into a data record (bigger ones are
 /// stored as files only: parsing is the cost, not the text kept).
 const MAX_TABLE_PARSE: usize = 4 << 20;
+/// What a new file is charged at least (bytes): its block and directories.
+pub const MIN_FILE_CHARGE: u64 = 4096;
 /// Most files under one run's `files/`.
 pub const MAX_RUN_FILE_COUNT: usize = 10_000;
 
@@ -289,15 +291,18 @@ pub async fn put_file(st: &AppState, full: &str, q: &HashMap<String, String>, h:
     let lock = project_lock(&project);
     let _held = lock.lock().await;
     // an overwrite is charged its growth only (review r4b)
+    // a new file costs at least a block (and its directories): empty files and deep paths are
+    // not free (review r5: 300 empty uploads made 4,503 directories charged 0 bytes)
+    let existed = dir.join("files").join(&path).exists();
     let old = std::fs::metadata(dir.join("files").join(&path)).map_or(0, |m| m.len());
-    let grow = (body.len() as u64).saturating_sub(old);
+    let grow = if existed { (body.len() as u64).saturating_sub(old) } else { (body.len() as u64).max(MIN_FILE_CHARGE) };
     st.auth.quota.check(&st.auth, &project, grow, false, 0).map_err(ApiError::Auth)?;
     let (run, n) = (run.to_string(), body.len());
     let p2 = path.clone();
     let d2 = dir.clone();
     let b2 = body.clone();
     tokio::task::spawn_blocking(move || store(&d2, &p2, &b2)).await.map_err(|e| ApiError::Bad(e.to_string()))??;
-    st.auth.quota.note(&project, (n as u64).saturating_sub(old));
+    st.auth.quota.note(&project, grow);
     drop(_held);
     // W&B media become data as well as files
     if let Some(rec) = media_record(&path, &body) {

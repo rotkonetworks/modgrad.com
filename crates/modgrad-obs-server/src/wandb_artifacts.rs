@@ -34,7 +34,17 @@ const MAX_MANIFEST: u64 = 64 << 20;
 const MAX_ALIASES: usize = 64;
 
 /// Version numbering is a read-then-write over the project: one at a time.
-static COMMIT: Mutex<()> = Mutex::new(());
+/// Committing numbers a version among its collection's: one at a time per
+/// project (review r5: one lock for every tenant, held while parsing a
+/// manifest of up to 64 MiB).
+fn commit_lock(proj: &str) -> std::sync::Arc<Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, std::sync::Arc<Mutex<()>>>>> = std::sync::OnceLock::new();
+    let mut m = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > 10_000 {
+        m.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
+    }
+    m.entry(proj.to_string()).or_default().clone()
+}
 
 /// One committed (or pending) version, as found on disk.
 #[derive(Clone, Debug)]
@@ -122,7 +132,8 @@ fn committed(vs: Vec<Version>) -> Vec<Version> {
 /// Mark a version committed and number it: called by `CommitArtifact`.
 /// Returns its version index.
 pub(crate) fn commit(snap: &crate::state::Snapshot, c: &Caller, proj: &str, run_dir: &Path, rel: &str) -> Result<u64, String> {
-    let _g = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = commit_lock(proj);
+    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
     let p = run_dir.join("files").join(rel).join(META);
     let mut meta = read_meta(&p).ok_or("no pending artifact (CreateArtifact first)")?;
     if meta["state"] == "COMMITTED" {

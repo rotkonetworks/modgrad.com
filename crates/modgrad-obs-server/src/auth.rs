@@ -372,6 +372,17 @@ pub struct Auth {
     pub portal: PortalConfig,
 }
 
+/// How long a key pasted on the web waits to be proven over SSH (seconds).
+pub const PASTED_KEY_TTL: f64 = 3600.0;
+
+/// (verified, added) of the SSH credential with this key, if any account holds it.
+fn db_holder_added(db: &Db, key: &str) -> Option<(bool, f64)> {
+    db.holder(key).and_then(|(_, c)| match &c.kind {
+        CredKind::Ssh { verified, .. } => Some((*verified, c.added)),
+        _ => None,
+    })
+}
+
 /// What a bearer token is.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cred {
@@ -675,6 +686,17 @@ impl Auth {
     pub fn ssh_key_project_with(&self, fingerprint: &str, public_key: Option<&str>) -> Result<(String, bool), AuthError> {
         let key = format!("ssh:{fingerprint}");
         {
+            // a key pasted on the web is a claim until proven, for an hour: an unproven claim on
+            // someone else's key (public, so anyone can paste it) must not lock its real owner out
+            // for good (review r5)
+            let stale = matches!(db_holder_added(&self.db.read().unwrap(), &key), Some((false, added)) if modgrad_obs::now_unix() - added > PASTED_KEY_TTL);
+            if stale {
+                let mut db = self.db.write().unwrap();
+                for a in db.accounts.values_mut() {
+                    a.creds.retain(|c| !(c.kind.key() == key && matches!(c.kind, CredKind::Ssh { verified: false, .. })));
+                }
+                let _ = self.persist(&mut db);
+            }
             let db = self.db.read().unwrap();
             let unconfirmed = matches!(db.holder(&key), Some((_, Credential { kind: CredKind::Ssh { verified: false, .. }, .. })));
             if unconfirmed {

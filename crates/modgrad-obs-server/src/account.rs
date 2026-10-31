@@ -252,6 +252,10 @@ impl Auth {
             None => {}
         }
         let acct = db.accounts.get_mut(account).ok_or(AccountError::NotFound("account"))?;
+        // keys waiting to be proven, per account: a bound on pasting other people's keys
+        if acct.creds.iter().filter(|c| matches!(c.kind, CredKind::Ssh { verified: false, .. })).count() >= 10 {
+            return Err(AccountError::Forbidden("at most 10 SSH keys may wait to be proven; prove or remove some first".into()));
+        }
         acct.creds.push(Credential { kind, added: Self::now(), last_used: None });
         self.persist(&mut db).map_err(store)?;
         Ok(id)

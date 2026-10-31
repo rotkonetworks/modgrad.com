@@ -55,8 +55,10 @@ Callers are **modgrad accounts**. A request carries
 `Authorization: Bearer <modgrad project token>` (`obsp_…`, minted on the
 account page at `/app/account`); the proxy asks modgrad-server
 `GET /api/v1/auth/whoami` over the internal podman network, and the answer's
-`account` (`acct_…`) keys the ledger. A project token stands for its project's
-owner; run tokens and anonymous (unclaimed) projects are refused. Cookies are
+`account` (`acct_…`) keys the ledger. Only a project token minted with
+"may spend credits" stands for its project's owner; other project tokens
+(CI, the SSH door, once-anonymous ones) get 401 `no_spend`, and run tokens
+are refused. Cookies are
 never forwarded, so a cross-site page cannot spend a signed-in user's balance.
 whoami unreachable → 503.
 

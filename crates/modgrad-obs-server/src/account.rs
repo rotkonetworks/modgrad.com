@@ -646,6 +646,12 @@ impl Auth {
 
     /// Mint a project token for one of the account's projects: (id, token).
     pub fn mint_token(&self, account: &str, project: &str, label: Option<String>, expires_days: Option<f64>) -> Result<(String, String), AccountError> {
+        self.mint_token_with(account, project, label, expires_days, false)
+    }
+
+    /// [`Auth::mint_token`], with `spend`: the token may also stand for the
+    /// account where that costs money (see [`Auth::token_spends`]).
+    pub fn mint_token_with(&self, account: &str, project: &str, label: Option<String>, expires_days: Option<f64>, spend: bool) -> Result<(String, String), AccountError> {
         let t = format!("obsp_{}", random_bytes(24).map_err(store)?.iter().map(|x| format!("{x:02x}")).collect::<String>());
         let h = hash(&t);
         let now = Self::now();
@@ -654,7 +660,7 @@ impl Auth {
             return Err(AccountError::NotFound("project"));
         }
         let label = label.map(|l| l.chars().filter(|c| !c.is_control()).take(100).collect());
-        db.projects.insert(h.clone(), ProjectTok { project: project.into(), expires_unix: expires_days.filter(|d| *d > 0.0).map(|d| now + d * 86400.0), label, created: Some(now), last_used: None });
+        db.projects.insert(h.clone(), ProjectTok { project: project.into(), expires_unix: expires_days.filter(|d| *d > 0.0).map(|d| now + d * 86400.0), label, created: Some(now), last_used: None, spend });
         self.persist(&mut db).map_err(store)?;
         Ok((handle("tok", &h), t))
     }
@@ -677,7 +683,7 @@ impl Auth {
         db.projects
             .iter()
             .filter(|(_, p)| db.owned.get(&p.project).is_some_and(|o| o.owner == account))
-            .map(|(h, p)| json!({ "id": handle("tok", h), "project": p.project, "label": p.label, "created": p.created, "expires": p.expires_unix, "last_used": p.last_used }))
+            .map(|(h, p)| json!({ "id": handle("tok", h), "project": p.project, "label": p.label, "created": p.created, "expires": p.expires_unix, "last_used": p.last_used, "spend": p.spend }))
             .collect()
     }
 

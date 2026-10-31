@@ -139,6 +139,10 @@ pub(crate) struct ProjectTok {
     /// Kept in memory on every use, written with the next change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used: Option<f64>,
+    /// May stand for its owner's account where that costs money (`whoami`,
+    /// the model proxy). Only minted on the web, on request (review r6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spend: bool,
 }
 
 /// One way to sign in. Serialised with a `kind` tag (`ssh`, `email`,
@@ -768,6 +772,12 @@ impl Auth {
     }
 
     /// Classify a bearer token.
+    /// Is `token` a live project token minted with the spending scope?
+    pub fn token_spends(&self, token: &str) -> bool {
+        let now = modgrad_obs::now_unix();
+        self.db.read().unwrap().projects.get(&hash(token)).is_some_and(|p| p.spend && p.expires_unix.is_none_or(|e| e > now))
+    }
+
     pub fn cred(&self, token: Option<&str>) -> Result<Cred, AuthError> {
         let Some(t) = token else { return Ok(Cred::None) };
         let h = hash(t);

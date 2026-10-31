@@ -191,6 +191,7 @@ function Tokens() {
   const [project, setProject] = createSignal('');
   const [label, setLabel] = createSignal('');
   const [days, setDays] = createSignal('90');
+  const [spend, setSpend] = createSignal(false);
   const [minted, setMinted] = createSignal<(MintedToken & { project: string }) | null>(null);
   const mint = useAction(), revoke = useAction();
   const target = () => project() || projects()[0] || '';
@@ -199,8 +200,8 @@ function Tokens() {
     const p = target();
     if (!p) { mint.setErr('Create a project first.'); return; }
     void mint.run(async () => {
-      const r = await api.mintToken(p, label().trim(), days() ? +days() : undefined);
-      setMinted({ ...r, project: p }); setLabel(''); await refreshMe();
+      const r = await api.mintToken(p, label().trim(), days() ? +days() : undefined, spend());
+      setMinted({ ...r, project: p }); setLabel(''); setSpend(false); await refreshMe();
     });
   };
   return (
@@ -221,7 +222,7 @@ function Tokens() {
           <thead><tr><th>project</th><th>label</th><th>created</th><th>expires</th><th>last used</th><th /></tr></thead>
           <tbody><For each={me()!.tokens}>{(t) => (
             <tr>
-              <td class="mono">{t.project}</td><td class="lab">{t.label || '-'}</td>
+              <td class="mono">{t.project}</td><td class="lab">{t.label || '-'}<Show when={t.spend}> <span class="tag" title="this token may spend the account's credits">spends</span></Show></td>
               <td data-h="created"><When unix={t.created} /></td><td data-h="expires"><When unix={t.expires} never="no expiry" /></td><td data-h="last used"><When unix={t.last_used} /></td>
               <td class="act"><ConfirmButton label="revoke" confirm="revoke it" what={`token ${t.label || t.id} (${t.project})`}
                 run={() => revoke.run(async () => { await api.revokeToken(t.id); await refreshMe(); showToast('token revoked'); })} /></td>
@@ -236,6 +237,7 @@ function Tokens() {
         <input type="text" placeholder="label, e.g. cluster job" name="token-label" aria-label="token label" maxLength={60} value={label()} onInput={(e) => setLabel(e.currentTarget.value)} />
         <label>expires <select name="token-expiry" aria-label="token expiry" value={days()} onChange={(e) => setDays(e.currentTarget.value)}>
           <option value="30">in 30 days</option><option value="90">in 90 days</option><option value="365">in a year</option><option value="">never</option></select></label>
+        <label title="let this token use the account's credits (hosted models); leave off for training machines and CI"><input type="checkbox" name="token-spend" aria-label="token may spend credits" checked={spend()} onChange={(e) => setSpend(e.currentTarget.checked)} /> may spend credits</label>
         <button type="submit" class="pri" disabled={mint.busy() || !projects().length} title="create a token for this project" aria-label="create token">{mint.busy() ? 'creating…' : 'Create token'}</button>
       </form>
       <Msg err={mint.err()} />

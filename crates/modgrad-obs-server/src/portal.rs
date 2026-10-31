@@ -560,6 +560,9 @@ async fn whoami(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
     };
     let refuse = |code: &'static str, m: &str| perr(StatusCode::UNAUTHORIZED, code, m);
     match st.auth.cred(Some(&token)) {
+        // only a token minted to spend stands for the account: CI, SSH-door and once-anonymous
+        // tokens write data, they do not open the owner's wallet (review r6)
+        Ok(Cred::Project(_)) if !st.auth.token_spends(&token) => Err(refuse("no_spend", "this project token may not spend; mint one with \"may spend credits\" on the account page")),
         Ok(Cred::Project(p)) => match st.auth.owned(&p) {
             Some(o) if st.auth.account(&o.owner).is_some() => Ok(no_store(json!({ "account": o.owner, "via": "token", "project": p }))),
             _ => Err(refuse("unowned", "this token's project has no account; sign in and claim it (POST /api/v1/me/claim)")),
@@ -990,7 +993,11 @@ async fn mint_token(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> P
         None | Some(Value::Null) => None,
         Some(d) => Some(d.as_f64().filter(|d| *d > 0.0).ok_or_else(|| bad("expires_days is a positive number"))?),
     };
-    let (id, token) = st.auth.mint_token(&account, project, label, days)?;
+    let spend = match v.get("spend") {
+        None | Some(Value::Null) => false,
+        Some(s) => s.as_bool().ok_or_else(|| bad("spend is true or false"))?,
+    };
+    let (id, token) = st.auth.mint_token_with(&account, project, label, days, spend)?;
     let base = st.base_url(&h);
     Ok(json_status(
         StatusCode::CREATED,

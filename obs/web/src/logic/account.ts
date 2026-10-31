@@ -13,7 +13,7 @@ export interface Methods { email: boolean; zafu: boolean; passkey: boolean; ssh:
 export interface Cred { kind: CredKind; id: string; label: string; added: number; last_used: number | null }
 export interface Project { name: string; visibility: 'private' | 'public'; runs: number; last_unix: number | null; anon: boolean; expires?: number | null }
 export interface Session { id: string; created: number; last_seen: number; ua: string; current: boolean }
-export interface Token { id: string; project: string; label: string; created: number; expires: number | null; last_used: number | null }
+export interface Token { id: string; project: string; label: string; created: number; expires: number | null; last_used: number | null; spend?: boolean }
 export interface Me { account: AccountSummary; creds: Cred[]; projects: Project[]; sessions: Session[]; tokens: Token[] }
 export interface SignedIn { account: AccountSummary | string; linked?: boolean; created?: boolean }
 export interface MintedToken { id: string; token: string }
@@ -132,7 +132,7 @@ export const api = {
   createProject: (name: string, visibility: 'private' | 'public') => call<Project>('POST', 'me/projects', { name, visibility }),
   setVisibility: (name: string, visibility: 'private' | 'public') => call<unknown>('PATCH', 'me/projects/' + encodeURIComponent(name), { visibility }),
   claim: (project: string, token: string) => call<unknown>('POST', 'me/claim', { project, token }),
-  mintToken: (project: string, label: string, expires_days?: number) => call<MintedToken>('POST', 'me/tokens', expires_days ? { project, label, expires_days } : { project, label }),
+  mintToken: (project: string, label: string, expires_days?: number, spend = false) => call<MintedToken>('POST', 'me/tokens', { project, label, ...(expires_days ? { expires_days } : {}), ...(spend ? { spend } : {}) }),
   revokeToken: (id: string) => call<void>('DELETE', 'me/tokens/' + encodeURIComponent(id)),
   addSshKey: (public_key: string) => call<unknown>('POST', 'me/creds/ssh', { public_key }),
   removeCred: (id: string) => call<void>('DELETE', 'me/creds/' + encodeURIComponent(id)),

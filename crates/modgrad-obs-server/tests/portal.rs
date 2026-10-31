@@ -588,9 +588,12 @@ async fn whoami_for_services_next_to_the_server() {
     assert_eq!(v, json!({ "account": id, "via": "session" }));
     assert_eq!(h.get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
     assert!(h.get("set-cookie").is_none(), "whoami does not slide the session");
-    // a project token stands for its project's owner
+    // a project token minted to spend stands for its project's owner; an ordinary one does not
     call(&t, "POST", "/api/v1/me/projects", as_cookie(Some(&cookie)), json!({ "name": "lab-one" })).await;
-    let (_, _, tk) = call(&t, "POST", "/api/v1/me/tokens", as_cookie(Some(&cookie)), json!({ "project": "lab-one" })).await;
+    let (_, _, plain) = call(&t, "POST", "/api/v1/me/tokens", as_cookie(Some(&cookie)), json!({ "project": "lab-one" })).await;
+    let (c, _, e) = call(&t, "GET", "/api/v1/auth/whoami", bearer(plain["token"].as_str().unwrap()), Value::Null).await;
+    assert_eq!((c, e["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("no_spend")));
+    let (_, _, tk) = call(&t, "POST", "/api/v1/me/tokens", as_cookie(Some(&cookie)), json!({ "project": "lab-one", "spend": true })).await;
     let token = tk["token"].as_str().unwrap().to_string();
     let (c, _, v) = call(&t, "GET", "/api/v1/auth/whoami", bearer(&token), Value::Null).await;
     assert_eq!(c, StatusCode::OK, "{v}");
@@ -611,10 +614,12 @@ async fn whoami_for_services_next_to_the_server() {
     let (_, _, p) = call(&t, "POST", "/api/v1/projects", Req { no_origin: true, ..Default::default() }, Value::Null).await;
     let (project, anon) = (p["project"].as_str().unwrap().to_string(), p["token"].as_str().unwrap().to_string());
     let (c, _, e) = call(&t, "GET", "/api/v1/auth/whoami", bearer(&anon), Value::Null).await;
-    assert_eq!((c, e["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("unowned")));
+    assert_eq!((c, e["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("no_spend")));
+    // and claiming it does not let the old anonymous token spend for the claimer
     call(&t, "POST", "/api/v1/me/claim", as_cookie(Some(&other)), json!({ "project": project, "token": anon })).await;
-    let (_, _, v) = call(&t, "GET", "/api/v1/auth/whoami", bearer(&anon), Value::Null).await;
-    assert_eq!(v, json!({ "account": other_id, "via": "token", "project": project }));
+    let (c, _, e) = call(&t, "GET", "/api/v1/auth/whoami", bearer(&anon), Value::Null).await;
+    assert_eq!((c, e["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("no_spend")));
+    let _ = other_id;
     // a revoked token stops resolving
     call(&t, "DELETE", &format!("/api/v1/me/tokens/{}", tk["id"].as_str().unwrap()), as_cookie(Some(&cookie)), Value::Null).await;
     let (c, _, _) = call(&t, "GET", "/api/v1/auth/whoami", bearer(&token), Value::Null).await;

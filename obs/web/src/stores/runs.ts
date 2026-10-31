@@ -11,6 +11,7 @@ import type { ArrayFile, Index, Run, RunEvent } from '@/logic/types';
 import { catalogText } from '@/logic/data';
 import { dataURL } from '@/lib/base';
 import { lineage } from '@/stores/lineage';
+import { readSeries, readEvents, readArray, readerUsable, readerDrop, setReaderHooks } from '@/logic/runReader';
 
 export const S = { api: false, dev: false, index: null as Index | null, runs: [] as Run[], byId: new Map<string, Run>() };
 
@@ -86,6 +87,8 @@ export const src = {
 export interface SeriesData { steps: number[]; values: number[] }
 const series = new Map<string, Promise<SeriesData | null>>();
 const skey = (id: string, k: string) => id + '\u0001' + k;
+/** series served by the run worker: live bytes re-read them (reader hooks below), rows are not appended */
+const readerKeys = new Set<string>();
 // Local runs (dropped files) are served from memory; like the server's ?max_points, long series
 // are strided (never averaged).
 const LOCAL_MAX_POINTS = 4000;
@@ -104,6 +107,14 @@ async function fetchSeries(run: Run, key: string): Promise<SeriesData | null> {
     return { steps: sm.step.slice(), values: Array.from(nums(sm.keys[key] || [])) };
   }
   if (!run.metrics[key]) return null;
+  if (S.api && readerUsable()) {
+    // committed bytes parsed in the run worker; the server's parsed endpoint is the fallback
+    try {
+      const r = await readSeries(run.id, key);
+      readerKeys.add(skey(run.id, key));
+      return r || { steps: [], values: [] };
+    } catch { /* worker or routes unavailable: the old path */ }
+  }
   const j = await getJSON<{ step: number[]; value: (number | null)[] }>(src.metric(run, key));
   return { steps: j.step.slice(), values: Array.from(nums(j.value)) };
 }
@@ -116,6 +127,9 @@ export function metricSeries(run: Run, key: string): Promise<SeriesData | null> 
 }
 function dropRunCaches(r: Run): void {
   for (const k of [...series.keys()]) if (k.startsWith(r.id + '\u0001')) series.delete(k);
+  for (const k of [...readerKeys]) if (k.startsWith(r.id + '\u0001')) readerKeys.delete(k);
+  for (const k of [...arrays.keys()]) if (k.startsWith(r.id + '\u0001')) arrays.delete(k);
+  void readerDrop(r.id);
   for (const k of [...cache.keys()]) if ((r.path && k.startsWith(r.path + '/')) || k.startsWith(`api/runs/${enc(r.id)}/`)) cache.delete(k);
   events.delete(r.id);
 }
@@ -133,7 +147,7 @@ export async function appendRows(runId: string, rows: { step: number; [k: string
       if (k === 'step' || k === 't' || typeof v !== 'number') continue;
       if (!r.metrics[k]) { r.metrics[k] = { file: 'metrics/' + k + '.json', n: 0 }; newKeys = true; }
       r.metrics[k].n++;
-      const p = series.get(skey(runId, k));
+      const p = readerKeys.has(skey(runId, k)) ? undefined : series.get(skey(runId, k));
       if (p) waits.push(p.then((s) => {
         if (!s) return;
         const n = s.steps.length;
@@ -156,15 +170,39 @@ export function eventsOf(runId: string): Promise<RunEvent[]> {
   let p = events.get(runId);
   if (!p) {
     const run = S.byId.get(runId);
-    p = !run ? Promise.resolve([]) : run.local ? Promise.resolve(run.local.events || []) : run.n_events ? getJSON<RunEvent[]>(src.events(run)).catch(() => []) : Promise.resolve([]);
+    const old = (r: Run) => getJSON<RunEvent[]>(src.events(r)).catch(() => []);
+    p = !run ? Promise.resolve([]) : run.local ? Promise.resolve(run.local.events || []) : run.n_events ? (S.api && readerUsable() ? readEvents(run.id).catch(() => old(run)) : old(run)) : Promise.resolve([]);
     events.set(runId, p);
   }
   return p;
 }
 export function invalidateEvents(runId: string): void { events.delete(runId); }
+const arrays = new Map<string, Promise<ArrayFile>>();
 export function arrayOf(run: Run, key: string): Promise<ArrayFile> {
-  return run.local ? Promise.resolve(run.local.arrays[key]) : getJSON<ArrayFile>(src.array(run, key));
+  if (run.local) return Promise.resolve(run.local.arrays[key]);
+  if (!(S.api && readerUsable())) return getJSON<ArrayFile>(src.array(run, key));
+  const k = skey(run.id, key);
+  let p = arrays.get(k);
+  if (!p) { p = readArray(run.id, key).catch(() => getJSON<ArrayFile>(src.array(run, key))); p.catch(() => arrays.delete(k)); arrays.set(k, p); }
+  return p;
 }
+
+// New bytes ingested by the run worker (SSE `committed` events, forwarded in stores/live.ts): the
+// run's worker-served series and arrays are stale. Re-read at most every 400 ms per run.
+const refresh = new Map<string, ReturnType<typeof setTimeout>>();
+setReaderHooks({
+  updated: (run, streams) => {
+    if (streams.includes('events')) invalidateEvents(run);
+    if (refresh.has(run)) return;
+    refresh.set(run, setTimeout(() => {
+      refresh.delete(run);
+      if (streams.includes('metrics')) for (const k of [...readerKeys]) if (k.startsWith(run + '\u0001')) { series.delete(k); readerKeys.delete(k); }
+      if (streams.includes('arrays')) for (const k of [...arrays.keys()]) if (k.startsWith(run + '\u0001')) arrays.delete(k);
+      bumpRun(run);
+    }, 400));
+  },
+  notice: (_run, text) => { err(text); },
+});
 
 // ------------------------------------------------------------ run list changes
 const DEFAULTS = (): Omit<Run, 'id'> => ({ source: 'added', project: '', config: {}, summary: {}, metrics: {}, arrays: {}, unparsed: [], meta: {}, n_rows: 0, n_events: 0 });
@@ -219,7 +257,7 @@ export function indexURL(project: string | null, run: string | null): string {
 }
 /** re-read the index (reload button, live resync); local runs stay */
 export async function reloadIndex(idxURL: string): Promise<void> {
-  cache.clear(); series.clear(); events.clear();
+  cache.clear(); series.clear(); events.clear(); arrays.clear(); readerKeys.clear();
   try {
     S.index = S.api ? await (await fetch(dataURL(idxURL), { cache: 'no-store' })).json() : await getJSON<Index>('index.json');
   } catch (e) { err(String(e)); return; }

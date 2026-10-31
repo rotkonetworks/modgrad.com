@@ -2,13 +2,14 @@
 // changes. Rows are appended to the cached series of that run only, so only the panels reading it
 // re-evaluate. Also: #new (anonymous project), the waiting panel, and the per-run live badges.
 import { createSignal } from 'solid-js';
-import { LiveClient, type HelloEv, type RowsEv, type RunEv, type SummaryEv, type EventsEv, type SamplesEv, type Row } from '@/logic/liveClient';
+import { LiveClient, type HelloEv, type RowsEv, type CommittedEv, type RunEv, type SummaryEv, type EventsEv, type SamplesEv, type Row } from '@/logic/liveClient';
 import { ssGet, ssSet } from '@/lib/storage';
 import { hash, setHash } from '@/lib/hash';
 import { ago } from '@/lib/fmt';
 import { DATA, dataURL } from '@/lib/base';
 import { S, appendRows, upsertRuns, reloadIndex, indexURL, touchRuns, runsVersion, invalidateEvents, bumpRun, setSelection, changed } from '@/stores/runs';
 import { appendSamples } from '@/stores/samples';
+import { readerCommitted, readerRefresh } from '@/logic/runReader';
 
 const tokenKey = (p: string) => 'obs-anon-token:' + p;
 export const recallToken = (project: string): string | null => ssGet(tokenKey(project));
@@ -97,6 +98,7 @@ export function attachLive(): LiveClient {
     const { run, rows, unix } = (e as CustomEvent).detail as RowsEv;
     if (!S.byId.has(run)) return; // its `run` event (or the next resync) brings it in
     updated.set(run, unix);
+    if (c.mode === 'poll') readerRefresh(run); // no `committed` events over polling: look at the manifest
     const q = pending.get(run); if (q) q.push(...rows); else pending.set(run, rows.slice());
     if (!timer) timer = setTimeout(flush, 500);
   });
@@ -122,7 +124,14 @@ export function attachLive(): LiveClient {
     if (r.finished) c.unwatch(r.id);
     touchRuns(); bumpRun(r.id);
   });
-  c.addEventListener('resync', () => { reloadIndex(indexURL(hash().project, hash().run)); });
+  // offsets only: the run worker fetches the new byte range itself (a run it has not opened is ignored)
+  c.addEventListener('committed', (e) => {
+    const d = (e as CustomEvent).detail as CommittedEv;
+    updated.set(d.run, d.unix);
+    readerCommitted(d.run, d.stream, d.committed, d.finished);
+  });
+  c.addEventListener('resync', () => {
+    for (const r of S.runs) readerRefresh(r.id); reloadIndex(indexURL(hash().project, hash().run)); });
   c.start();
   return c;
 }

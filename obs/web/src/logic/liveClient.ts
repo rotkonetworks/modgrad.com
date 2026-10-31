@@ -12,6 +12,8 @@
 //   events   {run, events: [{step, t, text}], unix}
 //   samples  {run, samples: [{step, t, key, prompt, completion, ...}], n, unix}   n = run's total (SSE only)
 //   summary  {run, finished, summary, unix}
+//   committed {run, stream, committed, finished}   the stream is now `committed` bytes long (offsets only;
+//                                          the wasm reader fetches the new range itself)
 //   resync   {run?}                        state may be stale: refetch
 //
 // Transport: Server-Sent Events from GET api/v1/stream; when EventSource is missing or the stream
@@ -20,7 +22,7 @@
 import type { Run } from '@/logic/types';
 import type { Sample } from '@/logic/samples';
 
-const KINDS = ['hello', 'run', 'rows', 'events', 'samples', 'summary', 'resync'] as const;
+const KINDS = ['hello', 'run', 'rows', 'events', 'samples', 'summary', 'committed', 'resync'] as const;
 export type LiveMode = 'idle' | 'connecting' | 'sse' | 'poll';
 export interface Row { step: number; t?: number; [k: string]: number | undefined }
 export interface HelloEv { runs: { run: string; finished?: boolean; updated_unix?: number | null }[]; unix: number }
@@ -28,6 +30,7 @@ export interface RunEv { run: string; entry?: Run; unix: number }
 export interface RowsEv { run: string; rows: Row[]; unix: number }
 export interface EventsEv { run: string; events: { step: number; t?: number; text: string }[]; unix: number }
 export interface SamplesEv { run: string; samples: Sample[]; n: number; unix: number }
+export interface CommittedEv { run: string; stream: string; committed: number; finished: boolean; unix: number }
 export interface SummaryEv { run: string; finished: boolean; summary: unknown; unix: number }
 export interface LiveOpts { base?: string; project?: string | null; runs?: string[] | null; pollMs?: number; indexMs?: number; openTimeoutMs?: number; fetch?: typeof fetch; EventSource?: typeof EventSource | null }
 

@@ -146,6 +146,12 @@ pub struct Run {
     /// summary, which is only written at finish (review r11: a reopen or a
     /// restart reset a count taken from the summary).
     keys: std::collections::BTreeSet<String>,
+    /// Whether `summary` and `keys` have been read from the run directory. A reopened run
+    /// ([`Run::open_existing`]) reads neither until a call needs them (review r13: a store of
+    /// 2,200 idle runs held every run's summary map and key set, 740 MB, and could not start).
+    loaded: bool,
+    /// `summary` has changes not yet in `summary.json` ([`Run::persist_summary`]).
+    summary_dirty: bool,
 }
 
 /// The run's key set (see [`Run::key_count_with`]).
@@ -160,19 +166,21 @@ fn write_keys(dir: &Path, keys: &std::collections::BTreeSet<String>) -> io::Resu
 /// Every metric and array key in a run directory, from its files (a run
 /// from before [`KEYS_FILE`]).
 fn scan_keys(dir: &Path) -> std::collections::BTreeSet<String> {
+    use std::io::BufRead;
+    #[derive(Deserialize)]
+    struct K {
+        key: String,
+    }
     let mut out = std::collections::BTreeSet::new();
-    let lines = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
-    for l in lines("metrics.jsonl").lines() {
-        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(l) {
+    // line by line: a run's whole history is not read into memory for its keys (review r13)
+    let lines = |f: &str| std::fs::File::open(dir.join(f)).map(|f| std::io::BufReader::new(f).lines().map_while(Result::ok)).into_iter().flatten();
+    for l in lines("metrics.jsonl") {
+        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&l) {
             out.extend(m.keys().filter(|k| !RESERVED_KEYS.contains(&k.as_str())).map(|k| format!("m:{k}")));
         }
     }
-    for l in lines("arrays.jsonl").lines() {
-        #[derive(Deserialize)]
-        struct K {
-            key: String,
-        }
-        if let Ok(k) = serde_json::from_str::<K>(l) {
+    for l in lines("arrays.jsonl") {
+        if let Ok(k) = serde_json::from_str::<K>(&l) {
             out.insert(format!("a:{}", k.key));
         }
     }
@@ -270,17 +278,51 @@ fn write_line(f: &mut File, mut line: String) -> io::Result<()> {
 /// its last newline so the next append starts on a fresh line. Returns the
 /// number of bytes dropped.
 pub fn repair_tail(p: &Path) -> io::Result<u64> {
-    let bytes = match std::fs::read(p) {
-        Ok(b) => b,
+    use std::os::unix::fs::FileExt;
+    let f = match OpenOptions::new().read(true).write(true).open(p) {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     };
-    if bytes.is_empty() || bytes.last() == Some(&b'\n') {
+    // from the end in blocks: only the torn tail is read, never the file (review r13: a startup
+    // over many runs read every history whole)
+    let len = f.metadata()?.len();
+    let mut buf = [0u8; 8192];
+    let (mut end, mut keep) = (len, 0u64);
+    if len > 0 {
+        let mut last = [0u8; 1];
+        f.read_exact_at(&mut last, len - 1)?;
+        if last[0] == b'\n' {
+            return Ok(0);
+        }
+    }
+    while end > 0 {
+        let start = end.saturating_sub(buf.len() as u64);
+        let n = (end - start) as usize;
+        f.read_exact_at(&mut buf[..n], start)?;
+        if let Some(i) = buf[..n].iter().rposition(|&b| b == b'\n') {
+            keep = start + i as u64 + 1;
+            break;
+        }
+        end = start;
+    }
+    if len == 0 {
         return Ok(0);
     }
-    let keep = bytes.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0);
-    OpenOptions::new().write(true).open(p)?.set_len(keep as u64)?;
-    Ok((bytes.len() - keep) as u64)
+    f.set_len(keep)?;
+    Ok(len - keep)
+}
+
+/// Repair the torn tails of a run directory's JSONL files and return their lengths
+/// ([`JSONL_FILES`] order): what [`Run::committed`] would say, without opening the run.
+pub fn repaired_lengths(dir: &Path) -> io::Result<[u64; 3]> {
+    let mut out = [0u64; 3];
+    for (o, f) in out.iter_mut().zip(JSONL_FILES) {
+        let p = dir.join(f);
+        repair_tail(&p)?;
+        *o = std::fs::metadata(&p).map_or(0, |m| m.len());
+    }
+    Ok(out)
 }
 
 /// The JSONL files of a run, in the order used by [`Run::committed`] and
@@ -515,6 +557,8 @@ impl Run {
             start_unix: meta.start_unix,
             summary: Map::new(),
             keys: Default::default(),
+            loaded: true,
+            summary_dirty: false,
         })
     }
 
@@ -527,21 +571,6 @@ impl Run {
         for f in JSONL_FILES {
             repair_tail(&dir.join(f))?;
         }
-        let summary = std::fs::read(dir.join("summary.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v["summary"].as_object().cloned())
-            .unwrap_or_default();
-        let keys = match std::fs::read(dir.join(KEYS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
-            Some(k) => k,
-            None => {
-                // scanned once, then kept: every restart re-scanning every run was a slow start
-                // anyone could trigger (review r12)
-                let k = scan_keys(dir);
-                write_keys(dir, &k)?;
-                k
-            }
-        };
         let behind = (now_unix() - start_unix).max(0.0);
         Ok(Run {
             metrics: open_append(&dir.join("metrics.jsonl"))?,
@@ -551,9 +580,59 @@ impl Run {
             dir: dir.to_path_buf(),
             t0: Instant::now().checked_sub(std::time::Duration::from_secs_f64(behind)).unwrap_or_else(Instant::now),
             start_unix,
-            summary,
-            keys,
+            summary: Map::new(),
+            keys: Default::default(),
+            loaded: false,
+            summary_dirty: false,
         })
+    }
+
+    /// Read the summary and the key set from the run directory, once.
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        self.summary = std::fs::read(self.dir.join("summary.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["summary"].as_object().cloned())
+            .unwrap_or_default();
+        self.keys = match std::fs::read(self.dir.join(KEYS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+            Some(k) => k,
+            None => {
+                // scanned once, then kept: every restart re-scanning every run was a slow start
+                // anyone could trigger (review r12)
+                let k = scan_keys(&self.dir);
+                let _ = write_keys(&self.dir, &k);
+                k
+            }
+        };
+    }
+
+    /// Write the summary to `summary.json` if it changed since the last write, keeping a
+    /// finished run finished. For a writer about to be dropped from a bounded set of open runs
+    /// (review r13); the in-memory summary is otherwise only written by `finish`, `summary` and
+    /// [`Run::flush_summary`].
+    pub fn persist_summary(&mut self) -> io::Result<()> {
+        if !self.summary_dirty {
+            return Ok(());
+        }
+        let prev = std::fs::read(self.dir.join("summary.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        match prev.filter(|p| p["finished"] == true) {
+            Some(p) => {
+                let mut v = json!({ "summary": self.summary, "elapsed_s": p["elapsed_s"], "finished": true });
+                if !p["end_unix"].is_null() {
+                    v["end_unix"] = p["end_unix"].clone();
+                }
+                let tmp = self.dir.join("summary.json.tmp");
+                std::fs::write(&tmp, serde_json::to_vec(&v)?)?;
+                std::fs::rename(tmp, self.dir.join("summary.json"))?;
+                self.summary_dirty = false;
+                Ok(())
+            }
+            None => self.write_summary(None),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -572,6 +651,10 @@ impl Run {
         write_lines(&mut self.events, &b.events)?;
         if !b.samples.is_empty() {
             write_lines(self.samples_file()?, &b.samples)?;
+        }
+        if !b.last.is_empty() {
+            self.ensure_loaded();
+            self.summary_dirty = true;
         }
         for (k, v) in &b.last {
             self.summary.insert(k.clone(), if v.is_finite() { json!(v) } else { Value::Null });
@@ -691,6 +774,8 @@ impl Run {
     /// As [`Run::log_scalars`] with an explicit `t` (seconds since run start).
     pub fn log_with_time(&mut self, step: u64, t: f64, kv: &[(&str, f64)]) -> Result<(), ObsError> {
         let line = metric_line(step, t, kv)?;
+        self.ensure_loaded();
+        self.summary_dirty = true;
         for (k, v) in kv {
             self.summary.insert((*k).to_string(), if v.is_finite() { json!(v) } else { Value::Null });
         }
@@ -758,6 +843,7 @@ impl Run {
     /// last-value summary for `key`. Persisted to `summary.json`
     /// immediately (atomic rename) and again at [`Run::finish`].
     pub fn summary(&mut self, key: &str, value: impl Serialize) -> io::Result<()> {
+        self.ensure_loaded();
         self.summary.insert(key.to_string(), serde_json::to_value(value)?);
         self.write_summary(None)
     }
@@ -765,13 +851,15 @@ impl Run {
     /// Persist the current summary to `summary.json` now (atomic rename)
     /// without marking the run finished. For short-lived writers (the MCP
     /// `log` tool) that append a few rows and exit.
-    pub fn flush_summary(&self) -> io::Result<()> {
+    pub fn flush_summary(&mut self) -> io::Result<()> {
+        self.ensure_loaded();
         self.write_summary(None)
     }
 
     /// Distinct keys the run would have with `new` added (`m:<metric>`,
     /// `a:<array>`): checked against [`MAX_RUN_KEYS`] before a write.
-    pub fn key_count_with(&self, new: &[String]) -> usize {
+    pub fn key_count_with(&mut self, new: &[String]) -> usize {
+        self.ensure_loaded();
         let mut extra: Vec<&String> = new.iter().filter(|k| !self.keys.contains(*k)).collect();
         extra.sort();
         extra.dedup();
@@ -782,6 +870,7 @@ impl Run {
     /// Call before writing the rows: a crash in between over-counts, which
     /// is harmless, where the other order under-counted (review r12).
     pub fn add_keys(&mut self, new: &[String]) -> io::Result<()> {
+        self.ensure_loaded();
         let before = self.keys.len();
         self.keys.extend(new.iter().cloned());
         if self.keys.len() == before {
@@ -791,11 +880,13 @@ impl Run {
     }
 
     /// Current in-memory summary.
-    pub fn summary_map(&self) -> &Map<String, Value> {
+    pub fn summary_map(&mut self) -> &Map<String, Value> {
+        self.ensure_loaded();
         &self.summary
     }
 
-    fn write_summary(&self, end: Option<f64>) -> io::Result<()> {
+    fn write_summary(&mut self, end: Option<f64>) -> io::Result<()> {
+        self.ensure_loaded();
         let mut v = json!({ "summary": self.summary, "elapsed_s": round6(self.elapsed()) });
         if let Some(e) = end {
             v["end_unix"] = json!(self.start_unix + e);
@@ -804,7 +895,9 @@ impl Run {
         }
         let tmp = self.dir.join("summary.json.tmp");
         std::fs::write(&tmp, serde_json::to_vec(&v)?)?;
-        std::fs::rename(tmp, self.dir.join("summary.json"))
+        std::fs::rename(tmp, self.dir.join("summary.json"))?;
+        self.summary_dirty = false;
+        Ok(())
     }
 
     /// Free-text event (phase change, checkpoint written, anomaly …).
@@ -846,7 +939,7 @@ impl Run {
 
     /// W&B-style `run.finish()`: write the final `summary.json`
     /// (atomically: temp file + rename) and close the run.
-    pub fn finish(self) -> io::Result<()> {
+    pub fn finish(mut self) -> io::Result<()> {
         let e = self.elapsed();
         self.write_summary(Some(e))
     }
@@ -865,6 +958,8 @@ impl Run {
     }
 
     fn merge_summary(&mut self, extra: &impl Serialize) -> io::Result<()> {
+        self.ensure_loaded();
+        self.summary_dirty = true;
         match serde_json::to_value(extra)? {
             Value::Object(m) => self.summary.extend(m),
             Value::Null => {}

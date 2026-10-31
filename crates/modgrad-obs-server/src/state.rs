@@ -75,9 +75,55 @@ pub struct Snapshot {
     pub version: u64,
 }
 
+/// Run writers kept open at once (review r13). A writer holds four file handles, the run's
+/// summary map and its key set; one per run, for every run ever seen, took 740 MB at 2,200 runs
+/// and did not fit at startup. The rest of the store is only its snapshot (names and lengths);
+/// a writer is reopened on a run's next write.
+pub const OPEN_RUNS: usize = 128;
+
+/// A bounded, least-recently-used set of open run writers.
+#[derive(Default)]
+struct OpenRuns {
+    map: HashMap<String, (Run, u64)>,
+    tick: u64,
+}
+
+impl OpenRuns {
+    /// The writer of `name`, opened from `dir` when it is not open (the oldest-used one is
+    /// closed to make room).
+    fn get(&mut self, name: &str, dir: &Path) -> Result<&mut Run, StateError> {
+        self.tick += 1;
+        if !self.map.contains_key(name) {
+            let run = Run::open_existing(dir)?;
+            self.insert(name.to_string(), run);
+        }
+        let e = self.map.get_mut(name).expect("just inserted");
+        e.1 = self.tick;
+        Ok(&mut e.0)
+    }
+
+    fn insert(&mut self, name: String, run: Run) {
+        self.tick += 1;
+        while self.map.len() >= OPEN_RUNS {
+            let Some(victim) = self.map.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k.clone()) else { break };
+            if let Some((mut old, _)) = self.map.remove(&victim) {
+                // the summary lives in memory between writes; keep what the run would lose
+                if let Err(e) = old.persist_summary() {
+                    tracing::warn!(run = %victim, "cannot persist the summary of a closed writer: {e}");
+                }
+            }
+        }
+        self.map.insert(name, (run, self.tick));
+    }
+
+    fn remove_prefix(&mut self, prefix: &str) {
+        self.map.retain(|k, _| !k.starts_with(prefix));
+    }
+}
+
 pub struct State {
     root: PathBuf,
-    runs: HashMap<String, Run>,
+    runs: OpenRuns,
     /// Last history step per run (for [`AUTO_STEP`]).
     last_step: HashMap<String, u64>,
     snap: Snapshot,
@@ -99,7 +145,6 @@ impl State {
     pub fn open(root: &Path) -> Result<(State, watch::Receiver<Arc<Snapshot>>), StateError> {
         let runs_dir = root.join("runs");
         std::fs::create_dir_all(&runs_dir)?;
-        let mut runs = HashMap::new();
         let mut last_step = HashMap::new();
         let mut snap = Snapshot { root: root.to_path_buf(), ..Default::default() };
         for dir in modgrad_obs::export::find_runs(&runs_dir) {
@@ -107,15 +152,25 @@ impl State {
             if !valid_run_name(&name) {
                 continue;
             }
-            let run = Run::open_existing(&dir)?;
+            // no writer is opened here: torn tails are repaired and lengths read from the files,
+            // and a writer is opened on the run's first write (review r13)
             if let Some(s) = last_logged_step(&dir) {
                 last_step.insert(name.clone(), s);
             }
-            snap.runs.insert(name.clone(), RunCommit { dir: dir.clone(), committed: run.committed()?, finished: finished(&dir) });
-            runs.insert(name, run);
+            snap.runs.insert(name, RunCommit { committed: modgrad_obs::repaired_lengths(&dir)?, finished: finished(&dir), dir });
         }
         let (tx, rx) = watch::channel(Arc::new(snap.clone()));
-        Ok((State { root: root.to_path_buf(), runs, last_step, snap, tx }, rx))
+        Ok((State { root: root.to_path_buf(), runs: OpenRuns::default(), last_step, snap, tx }, rx))
+    }
+
+    /// Writers open now (never more than [`OPEN_RUNS`]).
+    pub fn open_writers(&self) -> usize {
+        self.runs.map.len()
+    }
+
+    /// The directory of a run the store knows.
+    fn dir_of(&self, run: &str) -> Result<PathBuf, StateError> {
+        self.snap.runs.get(run).map(|c| c.dir.clone()).ok_or_else(|| StateError::UnknownRun(run.to_string()))
     }
 
     fn publish(&mut self) {
@@ -134,12 +189,12 @@ impl State {
                 // no run inside another run's directory (its files/ store
                 // lives there) and none around one: discovery stops at the
                 // outer config.json, so the inner run would be lost on restart
-                if !self.runs.contains_key(&name) && self.runs.keys().any(|k| nested(k, &name) || nested(&name, k)) {
+                if !self.snap.runs.contains_key(&name) && self.snap.runs.keys().any(|k| nested(k, &name) || nested(&name, k)) {
                     return Err(StateError::InvalidRunName(format!("{name} (nested in or around an existing run)")));
                 }
                 // already open: a second create is a resume of the same run, not a reopen (which
                 // re-read state from disk and reset what the open run tracks: review r11)
-                if self.runs.contains_key(&name) {
+                if self.snap.runs.contains_key(&name) {
                     return Ok(StateResponse::Created { run: name });
                 }
                 let run = if dir.join("config.json").is_file() {
@@ -171,7 +226,8 @@ impl State {
                 Ok(StateResponse::Created { run: name })
             }
             StateRequest::Append { run, records } => {
-                let r = self.runs.get_mut(&run).ok_or_else(|| StateError::UnknownRun(run.clone()))?;
+                let dir = self.dir_of(&run)?;
+                let r = self.runs.get(&run, &dir)?;
                 // serialise and validate everything first: an invalid record
                 // rejects the whole append before any byte is written
                 let now = r.elapsed();
@@ -220,7 +276,8 @@ impl State {
                 Ok(StateResponse::Appended { run, records: records.len(), committed })
             }
             StateRequest::Finish { run, summary } => {
-                let r = self.runs.get_mut(&run).ok_or_else(|| StateError::UnknownRun(run.clone()))?;
+                let dir = self.dir_of(&run)?;
+                let r = self.runs.get(&run, &dir)?;
                 r.finish_in_place(&summary)?;
                 if let Some(c) = self.snap.runs.get_mut(&run) {
                     c.finished = true;
@@ -229,17 +286,20 @@ impl State {
                 Ok(StateResponse::Finished { run })
             }
             StateRequest::Summary { run, summary } => {
-                self.runs.get_mut(&run).ok_or_else(|| StateError::UnknownRun(run.clone()))?.update_summary(&summary)?;
+                let dir = self.dir_of(&run)?;
+                self.runs.get(&run, &dir)?.update_summary(&summary)?;
                 self.publish();
                 Ok(StateResponse::Updated { run })
             }
             StateRequest::Config { run, config } => {
-                self.runs.get_mut(&run).ok_or_else(|| StateError::UnknownRun(run.clone()))?.update_config(&config)?;
+                let dir = self.dir_of(&run)?;
+                self.runs.get(&run, &dir)?.update_config(&config)?;
                 self.publish();
                 Ok(StateResponse::Updated { run })
             }
             StateRequest::Meta { run, extra } => {
-                self.runs.get_mut(&run).ok_or_else(|| StateError::UnknownRun(run.clone()))?.update_meta_extra(&extra)?;
+                let dir = self.dir_of(&run)?;
+                self.runs.get(&run, &dir)?.update_meta_extra(&extra)?;
                 self.publish();
                 Ok(StateResponse::Updated { run })
             }
@@ -249,7 +309,7 @@ impl State {
                 }
                 let prefix = format!("{project}/");
                 // drop the handles before the files go
-                self.runs.retain(|k, _| !k.starts_with(&prefix));
+                self.runs.remove_prefix(&prefix);
                 self.last_step.retain(|k, _| !k.starts_with(&prefix));
                 self.snap.runs.retain(|k, _| !k.starts_with(&prefix));
                 match std::fs::remove_dir_all(self.root.join("runs").join(&project)) {

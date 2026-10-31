@@ -2,7 +2,7 @@
 // (text, parsed in wasm) plus view state. Query edits go through the wasm parser so chips and text
 // always round-trip (crates/modgrad-obs-analysis/src/query.rs).
 import { A } from '@/lib/wasm';
-import type { Board, Chip, Lineage, Panel, PanelView, Parsed } from '@/logic/types';
+import type { Board, BoardVar, Chip, Lineage, Panel, PanelView, Parsed } from '@/logic/types';
 import { validSummaries } from '@/logic/summaries';
 
 export const BOARD_VERSION = 2;
@@ -46,7 +46,8 @@ export function validBoard(j: unknown): Board {
   }
   const lineage = validLineage((j as { lineage?: unknown }).lineage);
   const summaries = validSummaries((j as { summaries?: unknown }).summaries);
-  return { version: BOARD_VERSION, panels, ...(Object.keys(lineage).length ? { lineage } : {}), ...(summaries.length ? { summaries } : {}) };
+  const vars = validVars((j as { vars?: unknown }).vars);
+  return { version: BOARD_VERSION, panels, ...(Object.keys(lineage).length ? { lineage } : {}), ...(summaries.length ? { summaries } : {}), ...(vars.length ? { vars } : {}) };
 }
 /** {run id: {parent, step?, stage?}}; anything else is dropped */
 export function validLineage(j: unknown): Record<string, Lineage> {
@@ -75,7 +76,21 @@ function legacyQuery(p: LegacyPanel): string {
   if (q && p.norm) q += ` | norm ${p.norm}`;
   return q;
 }
-export const serialize = (board: Board): string => JSON.stringify({ version: BOARD_VERSION, panels: board.panels, ...(board.lineage && Object.keys(board.lineage).length ? { lineage: board.lineage } : {}), ...(board.summaries && board.summaries.length ? { summaries: board.summaries } : {}) }, null, 1);
+export const serialize = (board: Board): string => JSON.stringify({ version: BOARD_VERSION, panels: board.panels, ...(board.lineage && Object.keys(board.lineage).length ? { lineage: board.lineage } : {}), ...(board.summaries && board.summaries.length ? { summaries: board.summaries } : {}), ...(board.vars && board.vars.length ? { vars: board.vars } : {}) }, null, 1);
+/** [{field, value}]: unique fields, at most 8; anything else is dropped */
+export function validVars(j: unknown): BoardVar[] {
+  if (!Array.isArray(j)) return [];
+  const out: BoardVar[] = [];
+  for (const v of j as { field?: unknown; value?: unknown }[]) {
+    if (!v || typeof v.field !== 'string' || !v.field.trim() || out.some((o) => o.field === v.field) || out.length >= 8) continue;
+    out.push({ field: v.field.slice(0, 128), value: v.value === null || v.value === undefined ? null : String(v.value).slice(0, 256) });
+  }
+  return out;
+}
+/** does a run pass every board variable? (a run without the field passes only "all") */
+export function passesVars(config: Record<string, unknown> | undefined, vars: BoardVar[]): boolean {
+  return vars.every((v) => v.value === null || String((config || {})[v.field]) === v.value);
+}
 /** the stitched loss of a run's whole lineage (Runs view, "whole lineage") */
 export const lineageQuery = (metric: string, runId: string): string => `${metric}{run=${quote(runId)}} | stitch`;
 /** stage names offered when setting a parent in the browser */

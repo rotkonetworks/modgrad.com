@@ -1,8 +1,10 @@
 import { For, Show } from 'solid-js';
 import {
   board, undo, undoTop, applyPreset, resetDefault, exportBoard, importBoard, inspector, setInspector, focusId, titleOf, settings, setSetting,
-  shared, saveSharedAsMine, boardFilters, removeBoardFilter,
+  shared, saveSharedAsMine, boardFilters, removeBoardFilter, setVar, addVar, removeVar,
 } from '@/stores/board';
+import { S, runsVersion } from '@/stores/runs';
+import { varyingFields } from '@/logic/data';
 import { openPopover, setPaletteOpen, railOpen, setRailOpen, viewOnly, setViewOnly } from '@/stores/ui';
 import Panel, { CHIP_LABEL } from '@/components/Panel';
 import Rail from '@/components/Rail';
@@ -57,6 +59,35 @@ export function BoardToolbar() {
   );
 }
 
+/** board variables: a config field each, narrowing every panel to one value (or all); usable in
+ *  view mode too, which is what makes a shared board a dashboard */
+export function VarsBar() {
+  const fields = () => { runsVersion(); return varyingFields(S.runs); };
+  const valuesOf = (f: string) => { runsVersion(); return [...new Set(S.runs.map((r) => (r.config || {})[f]).filter((v) => v !== undefined && v !== null).map(String))].sort((a, b) => (Number.isFinite(+a) && Number.isFinite(+b) ? +a - +b : a.localeCompare(b))); };
+  const free = () => fields().filter((f) => !(board.vars || []).some((v) => v.field === f));
+  return (
+    <Show when={(board.vars || []).length || (!viewOnly() && free().length)}>
+      <div class="bvars" role="group" aria-label="board variables">
+        <For each={board.vars || []}>{(v) => (
+          <label class="bvar" title={`show only runs whose config ${v.field} is this value, on every panel`}>{v.field}
+            <select aria-label={`variable ${v.field}`} value={v.value ?? ''} onChange={(e) => setVar(v.field, e.currentTarget.value === '' ? null : e.currentTarget.value)}>
+              <option value="" selected={v.value === null}>all</option>
+              <For each={valuesOf(v.field)}>{(x) => <option value={x} selected={x === v.value}>{x}</option>}</For>
+            </select>
+            <Show when={!viewOnly()}><button type="button" class="mini" title={`remove the variable ${v.field}`} aria-label={`remove variable ${v.field}`} onClick={() => removeVar(v.field)}>x</button></Show>
+          </label>
+        )}</For>
+        <Show when={!viewOnly() && free().length}>
+          <select class="bvar-add" aria-label="add a board variable" title="add a variable: a config field every panel can be narrowed by" value="" onChange={(e) => { const f = e.currentTarget.value; e.currentTarget.value = ''; if (f) addVar(f); }}>
+            <option value="">+ variable</option>
+            <For each={free()}>{(f) => <option value={f}>{f}</option>}</For>
+          </select>
+        </Show>
+      </div>
+    </Show>
+  );
+}
+
 /** the filter every panel's query carries, once (quiet), instead of a chip on every entry */
 export function BoardFilterLine() {
   return (
@@ -97,6 +128,7 @@ export default function BoardView() {
           <BoardToolbar />
           <BoardFilterLine />
         </Show>
+        <VarsBar />
         <Anomalies />
         <For each={board.summaries || []}>{(s) => <SummaryPanel spec={s} />}</For>
         <div class="bcanvas" data-canvas="board" aria-label="board">

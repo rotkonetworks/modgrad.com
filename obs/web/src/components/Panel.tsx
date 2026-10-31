@@ -6,12 +6,12 @@ import { lineage } from '@/stores/lineage';
 import SamplesPanel from '@/components/SamplesPanel';
 import { A } from '@/lib/wasm';
 import { themeVersion } from '@/lib/theme';
-import { catalog, catalogVersion, runVersion, eventsOf } from '@/stores/runs';
+import { catalogVersion, runVersion, eventsOf } from '@/stores/runs';
 import { lineageVersion } from '@/stores/lineage';
 import {
   findPanel, titleOf, parseQ, selPanel, setSelPanel, editing, toggleEditing, settings, results, seen, fresh, commit,
   setStage, setQuery, renamePanel, toggleFollow, deletePanel, duplicatePanel, movePanel, mergePanel, showAll, openFocus,
-  panelRuns, setInspector, focusId, board, boardFilters,
+  panelRuns, setInspector, focusId, board, boardFilters, boardCatalog,
 } from '@/stores/board';
 import { openMenu, openPopover } from '@/stores/ui';
 import { drawPanel, chartWidth, MAX_POINTS, type DrawOut } from '@/board/drawPanel';
@@ -50,7 +50,7 @@ export default function Panel(props: { panel: PanelT; inFocus?: boolean }) {
 
   // what the drawing depends on; run versions only for the runs this query reads
   const dataKey = createMemo(() => {
-    const cat = catalog();
+    const cat = boardCatalog();
     const runs = [...new Set(planOf(props.panel.q, cat).map(([r]) => r))].sort();
     return catalogVersion() + '.' + lineageVersion() + ':' + runs.map((r) => r + '@' + runVersion(r)).join(',');
   });
@@ -65,7 +65,7 @@ export default function Panel(props: { panel: PanelT; inFocus?: boolean }) {
     const ms = pq.chips.filter((c) => c.kind === 'metric');
     return ms.length > 0 && ms.every((c) => c.text === SAMPLES_METRIC) && !pq.chips.some((c) => c.kind === 'formula');
   });
-  const sampleRunIds = createMemo(() => (samplesQ() ? [...new Set(planOf(props.panel.q, catalog()).filter(([, m]) => m === SAMPLES_METRIC).map(([r]) => r))] : []));
+  const sampleRunIds = createMemo(() => (samplesQ() ? [...new Set(planOf(props.panel.q, boardCatalog()).filter(([, m]) => m === SAMPLES_METRIC).map(([r]) => r))] : []));
 
   let tok = 0, cached: { key: string; res: QueryResult } | null = null;
   async function draw(): Promise<void> {
@@ -76,7 +76,7 @@ export default function Panel(props: { panel: PanelT; inFocus?: boolean }) {
     let res: QueryResult;
     if (cached && cached.key === key) res = cached.res;
     else {
-      try { res = await evalQuery(p.q, catalog(), loader, MAX_POINTS); } catch (e) { res = { ok: false, error: String((e as Error).message || e) }; }
+      try { res = await evalQuery(p.q, boardCatalog(), loader, MAX_POINTS); } catch (e) { res = { ok: false, error: String((e as Error).message || e) }; }
       if (t !== tok) return;
       cached = { key, res };
       // runs that newly match since the last evaluation of this panel
@@ -158,7 +158,7 @@ export default function Panel(props: { panel: PanelT; inFocus?: boolean }) {
     const lets = Bd.letters(p.q);
     const st = (kind: string, text: string) => () => setStage(p, kind, text);
     // only stages that apply to what this panel reads
-    const streams = planOf(p.q, catalog());
+    const streams = planOf(p.q, boardCatalog());
     const metrics = [...new Set(streams.map(([, m]) => m))];
     const nRuns = new Set(streams.map(([r]) => r)).size;
     const runMetrics = new Set(runs.flatMap((r) => Object.keys(r.metrics || {})));

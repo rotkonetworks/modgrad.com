@@ -12,7 +12,9 @@ import { fieldsOf, hasReplicates, metricCounts, layerFamilies, heatmapQuery, anc
 import type { Board, FitForecast, Forecast, Lineage, Panel, QueryResult, Run } from '@/logic/types';
 import { lsGet, lsSet } from '@/lib/storage';
 import { hash, setHash } from '@/lib/hash';
-import { S, selectedRuns, getJSON, err, onRunsChanged } from '@/stores/runs';
+import { S, selectedRuns, getJSON, err, onRunsChanged, catalog, catalogVersion } from '@/stores/runs';
+import { catalogText } from '@/logic/data';
+import { lineage as lineageMap } from '@/stores/lineage';
 import { showToast } from '@/stores/ui';
 import { mirrorLineage } from '@/stores/lineage';
 
@@ -49,6 +51,24 @@ export { shared };
 /** the default filter every panel carries (matchers on every selector entry of every panel, with
  *  two or more panels): shown once above the board instead of as a chip on each entry */
 export const boardFilters = createRoot(() => createMemo(() => (board.panels.length >= 2 ? Bd.sharedMatchers(board.panels.map((p) => p.q)) : []), [], { equals: (a, b) => a.join('\n') === b.join('\n') }));
+/** the query catalog narrowed by the board's variables (the same catalog when there are none) */
+let varCat: { key: string; text: string } = { key: '', text: '' };
+export function boardCatalog(): string {
+  const vars = (board.vars || []).filter((v) => v.value !== null);
+  if (!vars.length) return catalog();
+  const key = catalogVersion() + JSON.stringify(vars) + JSON.stringify(board.lineage || {});
+  if (varCat.key !== key) varCat = { key, text: catalogText(S.runs.filter((r) => Bd.passesVars(r.config, vars)), lineageMap()) };
+  return varCat.text;
+}
+export function setVar(field: string, value: string | null): void {
+  commit(value === null ? `${field}: all` : `${field} = ${value}`, () => { const v = (M.board.vars ||= []).find((x) => x.field === field); if (v) v.value = value; });
+}
+export function addVar(field: string): void {
+  commit(`variable ${field}`, () => { const vs = (M.board.vars ||= []); if (!vs.some((v) => v.field === field) && vs.length < 8) vs.push({ field, value: null }); });
+}
+export function removeVar(field: string): void {
+  commit(`remove variable ${field}`, () => { M.board.vars = (M.board.vars || []).filter((v) => v.field !== field); });
+}
 export function removeBoardFilter(text: string): void {
   commit(`remove filter ${text} from every panel`, () => { for (const p of M.board.panels) p.q = Bd.replaceMatcherAll(p.q, text, ''); }, { toast: `removed ${text} from every panel` });
 }

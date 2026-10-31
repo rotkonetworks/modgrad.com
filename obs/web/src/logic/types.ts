@@ -56,7 +56,9 @@ export interface Panel { id: string; title: string; q: string; view: PanelView }
 /** where a run started, set in the browser (Runs view) for runs that never declared it; the
  *  query engine reads it as the run's config parent_run / parent_step / stage (query.rs "Lineage") */
 export interface Lineage { parent: string; step?: number | null; stage?: string | null }
-export interface Board { version: number; panels: Panel[]; lineage?: Record<string, Lineage>; summaries?: SummarySpec[] }
+/** a board variable: a run config field and the value every panel is narrowed to (null = all) */
+export interface BoardVar { field: string; value: string | null }
+export interface Board { version: number; panels: Panel[]; lineage?: Record<string, Lineage>; summaries?: SummarySpec[]; vars?: BoardVar[] }
 
 // ------------------------------------------------------------ query engine (query.rs)
 export interface Chip { kind: string; text: string; letter?: string | null; entry: number | null }

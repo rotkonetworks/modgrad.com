@@ -512,3 +512,7 @@ table.ntable th:first-child { text-align: left; }
 table.ntable td { padding: 1px 4px; border-bottom: 1px solid var(--rule); }
 table.ntable td.num { font-family: var(--mono); text-align: right; white-space: nowrap; }
 table.ntable td.nname { overflow-wrap: anywhere; }
+/* board variables (VarsBar) */
+.bvars { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin: 2px 0 6px; font: 11px var(--mono); }
+.bvars .bvar { display: inline-flex; gap: 4px; align-items: center; }
+.bvars select { font: 11px var(--mono); max-width: 220px; }

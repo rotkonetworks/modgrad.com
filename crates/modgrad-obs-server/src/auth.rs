@@ -122,7 +122,7 @@ pub struct PortalConfig {
 
 impl Default for PortalConfig {
     fn default() -> Self {
-        PortalConfig { session_days: 30.0, seen_every: 600.0, email_ttl: 900.0, ssh_ttl: 600.0, challenge_ttl: 300.0, email_per_address: (3, 900.0), email_per_ip: (10, 3600.0), max_challenges: 10_000 }
+        PortalConfig { session_days: 30.0, seen_every: 600.0, email_ttl: 900.0, ssh_ttl: 600.0, challenge_ttl: 300.0, email_per_address: (3, 900.0), email_per_ip: (10, 3600.0), max_challenges: 100_000 }
     }
 }
 
@@ -310,7 +310,9 @@ pub(crate) struct SshTok {
 /// What an outstanding challenge was issued for (kept in memory only).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Challenge {
-    Zafu,
+    /// `account`: the session that asked for it (None: signed out); only that
+    /// session may complete it, so a signed-in verify links only its own wallet.
+    Zafu { account: Option<String> },
     /// `account`: the signed-in account it adds to; `user`: the WebAuthn
     /// user handle (the account id, or a fresh one for a new account).
     PasskeyRegister { account: Option<String>, user: String },

@@ -222,8 +222,12 @@ pub fn cookie(h: &HeaderMap) -> Option<String> {
     })
 }
 
-fn secure(st: &AppState) -> bool {
-    st.public_url.as_deref().is_some_and(|u| u.starts_with("https://"))
+fn secure(st: &AppState, h: &HeaderMap) -> bool {
+    match st.public_url.as_deref() {
+        Some(u) => u.starts_with("https://"),
+        // no --public-url: the scheme the client used (X-Forwarded-Proto from a TLS proxy)
+        None => crate::v1::base_url(h).starts_with("https://"),
+    }
 }
 
 /// The path of a URL (`/app` of `https://modgrad.com/app/`), `/` for none.
@@ -236,14 +240,14 @@ fn path_of(url: &str) -> String {
 /// The cookie is scoped to `--public-url`'s path, so a server mounted under
 /// a prefix (`https://modgrad.com/app`) does not hand its session to the
 /// rest of the site.
-fn set_cookie(st: &AppState, value: &str, max_age: u64) -> HeaderValue {
+fn set_cookie(st: &AppState, h: &HeaderMap, value: &str, max_age: u64) -> HeaderValue {
     let path = st.public_url.as_deref().map_or_else(|| "/".to_string(), path_of);
-    let s = format!("{COOKIE}={value}; HttpOnly; SameSite=Lax; Path={path}; Max-Age={max_age}{}", if secure(st) { "; Secure" } else { "" });
+    let s = format!("{COOKIE}={value}; HttpOnly; SameSite=Lax; Path={path}; Max-Age={max_age}{}", if secure(st, h) { "; Secure" } else { "" });
     HeaderValue::from_str(&s).expect("cookie is ascii")
 }
 
-fn session_cookie(st: &AppState, value: &str) -> HeaderValue {
-    set_cookie(st, value, (st.auth.portal.session_days * 86400.0) as u64)
+fn session_cookie(st: &AppState, h: &HeaderMap, value: &str) -> HeaderValue {
+    set_cookie(st, h, value, (st.auth.portal.session_days * 86400.0) as u64)
 }
 
 /// The signed-in account and its cookie.
@@ -307,11 +311,39 @@ async fn csrf_layer(AxState(st): AxState<AppState>, req: Request, next: Next) ->
 /// Is `ip` where a reverse proxy in front of this server would connect
 /// from: loopback, or a private network (a container network, e.g. nginx
 /// and this server on one podman network)?
-fn local_proxy(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local(),
-        std::net::IpAddr::V6(v) => v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local() || v.to_ipv4_mapped().is_some_and(|v| v.is_loopback() || v.is_private()),
+/// Peers whose X-Real-IP / X-Forwarded-For are believed, besides loopback:
+/// `--trust-proxy <cidr,…>` (e.g. the container network nginx sits on).
+/// Unset: loopback only, so a host that merely shares a private network
+/// cannot pick the address every per-client limit is keyed on.
+static TRUSTED: std::sync::OnceLock<Vec<(std::net::IpAddr, u8)>> = std::sync::OnceLock::new();
+
+/// Parse and install `--trust-proxy` (once, at startup).
+pub fn set_trusted_proxies(spec: &str) -> Result<(), String> {
+    let mut v = Vec::new();
+    for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (a, n) = part.split_once('/').unwrap_or((part, ""));
+        let ip: std::net::IpAddr = a.parse().map_err(|_| format!("--trust-proxy: {part:?} is not an address or cidr"))?;
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        let bits = if n.is_empty() { max } else { n.parse::<u8>().ok().filter(|b| *b <= max).ok_or_else(|| format!("--trust-proxy: bad prefix in {part:?}"))? };
+        v.push((ip, bits));
     }
+    TRUSTED.set(v).map_err(|_| "--trust-proxy set twice".to_string())
+}
+
+fn in_cidr(ip: std::net::IpAddr, (net, bits): (std::net::IpAddr, u8)) -> bool {
+    match (ip, net) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => bits == 0 || (u32::from(a) ^ u32::from(b)) >> (32 - bits as u32) == 0,
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) => bits == 0 || (u128::from(a) ^ u128::from(b)) >> (128 - bits as u32) == 0,
+        _ => false,
+    }
+}
+
+fn local_proxy(ip: std::net::IpAddr) -> bool {
+    let ip = match ip {
+        std::net::IpAddr::V6(v) => v.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+        v => v,
+    };
+    ip.is_loopback() || TRUSTED.get().is_some_and(|t| t.iter().any(|c| in_cidr(ip, *c)))
 }
 
 /// The client address for rate limits: the peer, unless it is a local
@@ -370,7 +402,7 @@ fn finish(st: &AppState, h: &HeaderMap, current: Option<(String, String)>, kind:
     let mut r = json_status(StatusCode::OK, json!({ "account": { "id": account, "created": created_at }, "linked": linked, "created": created }));
     if current.is_none() {
         let c = st.auth.new_session(&account, &ua(h))?;
-        r.headers_mut().insert(header::SET_COOKIE, session_cookie(st, &c));
+        r.headers_mut().insert(header::SET_COOKIE, session_cookie(st, h, &c));
     }
     Ok(r)
 }
@@ -395,7 +427,7 @@ async fn methods(AxState(st): AxState<AppState>, h: HeaderMap) -> Response {
     .into_response();
     // the browser's copy of the cookie slides with the server's
     if let Some((_, c)) = me {
-        r.headers_mut().insert(header::SET_COOKIE, session_cookie(&st, &c));
+        r.headers_mut().insert(header::SET_COOKIE, session_cookie(&st, &h, &c));
     }
     r
 }
@@ -405,7 +437,7 @@ async fn logout(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
         st.auth.end_session(&c)?;
     }
     let mut r = StatusCode::NO_CONTENT.into_response();
-    r.headers_mut().insert(header::SET_COOKIE, set_cookie(&st, "", 0));
+    r.headers_mut().insert(header::SET_COOKIE, set_cookie(&st, &h, "", 0));
     Ok(r)
 }
 
@@ -523,7 +555,7 @@ async fn zafu_challenge_route(AxState(st): AxState<AppState>, peer: Option<Conne
     let nonce = B64.encode(crate::auth::Auth::challenge_bytes(32)?);
     let expires = (modgrad_obs::now_unix() + st.auth.portal.challenge_ttl).floor() as u64;
     let text = zafu_challenge(&origin, &nonce, expires);
-    st.auth.put_challenge(text.as_bytes(), Challenge::Zafu)?;
+    st.auth.put_challenge(text.as_bytes(), Challenge::Zafu { account: session(&st, &h).map(|(a, _)| a) })?;
     Ok(axum::Json(json!({ "challenge_hex": hex(text.as_bytes()), "statement": format!("Sign in to modgrad at {origin}"), "expires": expires })).into_response())
 }
 
@@ -536,8 +568,11 @@ async fn zafu_verify(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> 
         return Err(bad("signature is 64 bytes and public_key 32 bytes, hex"));
     }
     let invalid = |why: &str| perr(StatusCode::UNAUTHORIZED, "bad_token", format!("challenge refused: {why}"));
-    if st.auth.take_challenge(&msg) != Some(Challenge::Zafu) {
-        return Err(invalid("unknown, used or expired; ask for a new one"));
+    let current = session(&st, &h);
+    match st.auth.take_challenge(&msg) {
+        Some(Challenge::Zafu { account }) if account == current.as_ref().map(|(a, _)| a.clone()) => {}
+        Some(Challenge::Zafu { .. }) => return Err(perr(StatusCode::CONFLICT, "link_other_session", "this challenge was issued to another session; ask for a new one")),
+        _ => return Err(invalid("unknown, used or expired; ask for a new one")),
     }
     let text = std::str::from_utf8(&msg).map_err(|_| invalid("not text"))?;
     let parts: Vec<&str> = text.split('\n').collect();
@@ -608,7 +643,8 @@ async fn passkey_register_verify(AxState(st): AxState<AppState>, h: HeaderMap, b
     let challenge = client_challenge(&cdj)?;
     let me = session(&st, &h);
     match st.auth.take_challenge(&challenge) {
-        Some(Challenge::PasskeyRegister { account, .. }) if account.is_none() || account == me.as_ref().map(|(a, _)| a.clone()) => {}
+        // only the session that started the registration completes it (signed out with signed out)
+        Some(Challenge::PasskeyRegister { account, .. }) if account == me.as_ref().map(|(a, _)| a.clone()) => {}
         Some(Challenge::PasskeyRegister { .. }) => return Err(perr(StatusCode::FORBIDDEN, "forbidden", "this registration was started by another session")),
         _ => return Err(perr(StatusCode::UNAUTHORIZED, "bad_token", "unknown, used or expired passkey challenge")),
     }
@@ -707,7 +743,7 @@ async fn me(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
         "usage": { "bytes": used, "limit_bytes": limit, "note": note },
     }))
     .into_response();
-    r.headers_mut().insert(header::SET_COOKIE, session_cookie(&st, &c));
+    r.headers_mut().insert(header::SET_COOKIE, session_cookie(&st, &h, &c));
     Ok(r)
 }
 
@@ -733,7 +769,7 @@ async fn delete_me(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PR
         }
     }
     let mut r = StatusCode::NO_CONTENT.into_response();
-    r.headers_mut().insert(header::SET_COOKIE, set_cookie(&st, "", 0));
+    r.headers_mut().insert(header::SET_COOKIE, set_cookie(&st, &h, "", 0));
     Ok(r)
 }
 
@@ -753,6 +789,22 @@ async fn create_project(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) 
     let in_use = st.read.snapshot().runs.keys().any(|r| r.starts_with(&prefix)) || st.boards.as_ref().is_some_and(|d| d.join(name).exists());
     st.auth.create_project(&account, name, vis, in_use)?;
     Ok(json_status(StatusCode::CREATED, json!({ "name": name, "visibility": vis.as_str() })))
+}
+
+/// `POST /api/v1/auth/link/peek {kind: "email"|"ssh", token}`: what a sign-in
+/// link signs in as (the address, or the key's fingerprint), without using it
+/// up, so the landing page can ask "sign in as …?" before it does: a link
+/// someone else sent would otherwise sign this browser in to their account
+/// unnoticed (login CSRF). Only the token's holder learns anything.
+async fn link_peek(AxState(st): AxState<AppState>, b: Bytes) -> PResult {
+    let v = body(&b)?;
+    let token = field(&v, "token")?;
+    let out = match v.get("kind").and_then(Value::as_str) {
+        Some("email") => json!({ "kind": "email", "address": st.auth.email_token_address(token).map_err(gone)? }),
+        Some("ssh") => json!({ "kind": "ssh", "fingerprint": st.auth.ssh_token_fingerprint(token).map_err(gone)? }),
+        _ => return Err(bad("kind is \"email\" or \"ssh\"")),
+    };
+    Ok(axum::Json(out).into_response())
 }
 
 /// `PATCH /api/v1/me {handle: "<handle>" | null}`: the public profile handle.
@@ -885,6 +937,7 @@ pub fn routes(st: AppState) -> Router<AppState> {
         .route("/api/v1/auth/passkey/login/verify", post(passkey_login_verify))
         .route("/api/v1/me", get(me).delete(delete_me).patch(patch_me))
         .route("/api/v1/u/:handle", get(profile))
+        .route("/api/v1/auth/link/peek", post(link_peek))
         .route("/api/v1/me/projects", post(create_project))
         .route("/api/v1/me/projects/:name", patch(patch_project))
         .route("/api/v1/me/claim", post(claim))
@@ -941,9 +994,10 @@ mod tests {
         h.insert("x-forwarded-for", HeaderValue::from_static("6.6.6.6, 1.2.3.4"));
         assert_eq!(client_ip(Some("8.8.8.8:1".parse().unwrap()), &h), "8.8.8.8");
         assert_eq!(client_ip(Some("127.0.0.1:1".parse().unwrap()), &h), "1.2.3.4");
-        // nginx on the same container network
-        assert_eq!(client_ip(Some("10.89.0.7:1".parse().unwrap()), &h), "1.2.3.4");
-        assert_eq!(client_ip(Some("[fd00::7]:1".parse().unwrap()), &h), "1.2.3.4");
+        // a private-network peer is believed only when --trust-proxy names its network
+        assert!(in_cidr("10.89.0.7".parse().unwrap(), ("10.0.0.0".parse().unwrap(), 8)));
+        assert!(!in_cidr("11.0.0.1".parse().unwrap(), ("10.0.0.0".parse().unwrap(), 8)));
+        assert!(in_cidr("fd00::7".parse().unwrap(), ("fc00::".parse().unwrap(), 7)));
         assert_eq!(client_ip(Some("[2001:db8::1]:1".parse().unwrap()), &h), "2001:db8::1");
         assert_eq!(client_ip(None, &HeaderMap::new()), "unknown");
     }

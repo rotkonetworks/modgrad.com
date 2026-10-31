@@ -122,6 +122,7 @@ export const api = {
   emailRequest: (email: string) => call<void>('POST', 'auth/email', { email }),
   emailConsume: (token: string) => call<SignedIn>('POST', 'auth/email/consume', { token }),
   sshConsume: (token: string) => call<SignedIn>('POST', 'auth/ssh/consume', { token }),
+  linkPeek: (kind: 'email' | 'ssh', token: string) => call<{ kind: string; address?: string; fingerprint?: string }>('POST', 'auth/link/peek', { kind, token }),
   zafuChallenge: () => call<ZafuChallenge>('POST', 'auth/zafu/challenge'),
   zafuVerify: (b: { challenge_hex: string; signature: string; public_key: string }) => call<SignedIn>('POST', 'auth/zafu/verify', b),
   passkeyRegisterOptions: () => call<unknown>('POST', 'auth/passkey/register/options'),

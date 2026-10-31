@@ -75,10 +75,31 @@ export async function signOut(): Promise<void> {
   goLogin();
 }
 
-async function consumePending(): Promise<void> {
+/** a sign-in link waiting for "sign in as …?" (login CSRF: a link someone else sent) */
+const [linkAsk, setLinkAsk] = createSignal<{ kind: 'email' | 'ssh'; token: string; who: string } | null>(null);
+export { linkAsk };
+/** the answer to "sign in as …?": go on with the link, or drop it */
+export async function answerLink(yes: boolean): Promise<void> {
+  const t = linkAsk(); setLinkAsk(null);
+  if (!t) return;
+  if (!yes) { setConsumeError('Sign-in link dismissed.'); return; }
+  pendingToken = { kind: t.kind, token: t.token };
+  await consumePending(true);
+}
+
+async function consumePending(asked = false): Promise<void> {
   const t = pendingToken; pendingToken = null;
   if (!t) return;
   setConsuming(t.kind); setConsumeError('');
+  if (!asked) {
+    // say who the link signs in as before using it
+    try {
+      const p = await api.linkPeek(t.kind, t.token);
+      setConsuming(null);
+      setLinkAsk({ kind: t.kind, token: t.token, who: t.kind === 'email' ? String(p.address || '') : String(p.fingerprint || '') });
+      return;
+    } catch { /* an expired or used link: the consume below says so */ }
+  }
   try {
     const r = t.kind === 'email' ? await api.emailConsume(t.token) : await api.sshConsume(t.token);
     setConsuming(null);

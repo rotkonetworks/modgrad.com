@@ -61,7 +61,7 @@ const USAGE: &str = "usage:
   modgrad-server [--root <obs dir>] [--listen 127.0.0.1:8790] [--static <dir> | --no-static]
              [--dev] [--no-anon] [--anon-expiry-days 30] [--mcp]
              [--quota-account-mb <n>] [--quota-anon-mb <n>] [--quota-runs-per-project <n>]
-             [--anon-retention-days <n> [--retention-dry-run]]
+             [--anon-retention-days <n> [--retention-dry-run]] [--trust-proxy <cidr,…>]
              [--h3 <udp addr> (--tls-cert <pem> --tls-key <pem> | --h3-self-signed) [--h3-advertise <port>]]
              [--ssh <tcp addr> [--ssh-idle <secs>] [--ssh-max-conns 256] [--ssh-max-per-key 8]]
              [--public-url <https://obs.example.org>]
@@ -74,13 +74,15 @@ const USAGE: &str = "usage:
   credential get the anonymous allowance (keys cost nothing to make) unless --quota-any-account.
 --anon-retention-days: delete unclaimed anonymous projects with no write for that many days
   (hourly; default: never). --retention-dry-run logs what would be deleted, deletes nothing.
+--trust-proxy: peers (besides loopback) whose X-Real-IP / X-Forwarded-For give the client
+  address for per-client limits, e.g. the container network a reverse proxy runs on.
 --public-url is the sign-in origin (cookies, zafu, passkeys); default: the request's Host.
 --mail: how email sign-in links go out. log (default): not sent, logged at info level.
   cmd:<path>: the message on the stdin of `<path> -t -i` (sendmail, msmtp), From --mail-from.
   jmap (built with --features jmap): env MODGRAD_JMAP_URL, MODGRAD_JMAP_USER, MODGRAD_JMAP_PASS.";
 /// flags that take a value, and flags that do not
 const VALUED: &[&str] = &[
-    "--root", "--listen", "--static", "--anon-expiry-days", "--quota-account-mb", "--quota-anon-mb", "--quota-runs-per-project", "--anon-retention-days", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
+    "--root", "--listen", "--static", "--anon-expiry-days", "--quota-account-mb", "--quota-anon-mb", "--quota-runs-per-project", "--anon-retention-days", "--trust-proxy", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
     "--ssh", "--ssh-idle", "--ssh-max-conns", "--ssh-max-per-key", "--public-url", "--mail", "--mail-from",
 ];
 const SWITCHES: &[&str] = &["--no-static", "--dev", "--no-anon", "--mcp", "--h3-self-signed", "--json", "--retention-dry-run", "--quota-any-account"];
@@ -186,6 +188,12 @@ async fn main() {
         eprintln!("modgrad-server: hosted MCP endpoint at /mcp (tool analysis runs on this server)");
     }
     let public_url = flag("--public-url").map(|u| u.trim_end_matches('/').to_string());
+    if let Some(t) = flag("--trust-proxy") {
+        modgrad_obs_server::portal::set_trusted_proxies(&t).unwrap_or_else(|e| {
+            eprintln!("modgrad-server: {e}");
+            std::process::exit(2)
+        });
+    }
     // sign-in links carry a one-time token: with mail really sent, their host must not come from
     // the request (a forged Host header would send a victim a link to the attacker's site)
     let mail_spec = flag("--mail").unwrap_or_else(|| "log".into());

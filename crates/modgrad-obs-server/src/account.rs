@@ -394,6 +394,16 @@ impl Auth {
         Ok(t.requested_by.clone())
     }
 
+    /// The address of an email token, without using it up.
+    pub fn email_token_address(&self, token: &str) -> Result<String, AccountError> {
+        let db = self.db.read().unwrap();
+        let t = db.email_tokens.get(&hash(token)).ok_or(AccountError::BadToken)?;
+        if t.expires <= Self::now() {
+            return Err(AccountError::BadToken);
+        }
+        Ok(t.address.clone())
+    }
+
     /// The key fingerprint of an `ssh login` token, without using it up.
     pub fn ssh_token_fingerprint(&self, token: &str) -> Result<String, AccountError> {
         let db = self.db.read().unwrap();
@@ -818,18 +828,18 @@ mod tests {
         let s = a.ssh_login_token("SHA256:k", "ssh-ed25519 AAAA k").unwrap();
         assert_eq!(a.consume_ssh_login(&s).unwrap().0, "SHA256:k");
         assert_eq!(a.consume_ssh_login(&s), Err(AccountError::BadToken));
-        a.put_challenge(b"chal", Challenge::Zafu).unwrap();
-        assert_eq!(a.take_challenge(b"chal"), Some(Challenge::Zafu));
+        a.put_challenge(b"chal", Challenge::Zafu { account: None }).unwrap();
+        assert_eq!(a.take_challenge(b"chal"), Some(Challenge::Zafu { account: None }));
         assert_eq!(a.take_challenge(b"chal"), None);
         let x = Auth::memory(AuthConfig::default()).with_portal(PortalConfig { email_ttl: 1e-9, challenge_ttl: 1e-9, max_challenges: 1, ..Default::default() });
         let t = x.email_token("me@x.org", None).unwrap();
-        x.put_challenge(b"c1", Challenge::Zafu).unwrap();
+        x.put_challenge(b"c1", Challenge::Zafu { account: None }).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert_eq!(x.consume_email(&t), Err(AccountError::BadToken), "expired");
         assert_eq!(x.take_challenge(b"c1"), None, "expired");
         let y = Auth::memory(AuthConfig::default()).with_portal(PortalConfig { max_challenges: 1, ..Default::default() });
-        y.put_challenge(b"c2", Challenge::Zafu).unwrap();
-        assert_eq!(y.put_challenge(b"c3", Challenge::Zafu), Err(AccountError::Busy), "bounded");
+        y.put_challenge(b"c2", Challenge::Zafu { account: None }).unwrap();
+        assert_eq!(y.put_challenge(b"c3", Challenge::Zafu { account: None }), Err(AccountError::Busy), "bounded");
     }
 
     #[test]

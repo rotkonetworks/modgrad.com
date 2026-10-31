@@ -81,11 +81,21 @@ pub struct Snapshot {
 /// a writer is reopened on a run's next write.
 pub const OPEN_RUNS: usize = 128;
 
+/// Estimated bytes the open writers may hold between them ([`Run::resident_bytes`]: key sets and
+/// summary maps). The count bound alone let 130 runs of 4,096 long keys and 64 KiB summaries hold
+/// 692 MB (review r14): writers are closed, least recently used first, until the sum fits. One
+/// run is at most a few MiB by the key and summary caps, so it always fits alone.
+pub const OPEN_BYTES: usize = 32 << 20;
+
 /// A bounded, least-recently-used set of open run writers.
 #[derive(Default)]
 struct OpenRuns {
     map: HashMap<String, (Run, u64)>,
     tick: u64,
+    /// Estimated bytes per open writer as of the last [`OpenRuns::settle`].
+    bytes: HashMap<String, usize>,
+    /// The writer the current request used: sized again by `settle`, never the one it closes.
+    touched: Option<String>,
 }
 
 impl OpenRuns {
@@ -99,25 +109,57 @@ impl OpenRuns {
         }
         let e = self.map.get_mut(name).expect("just inserted");
         e.1 = self.tick;
+        self.touched = Some(name.to_string());
         Ok(&mut e.0)
     }
 
     fn insert(&mut self, name: String, run: Run) {
         self.tick += 1;
         while self.map.len() >= OPEN_RUNS {
-            let Some(victim) = self.map.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k.clone()) else { break };
-            if let Some((mut old, _)) = self.map.remove(&victim) {
-                // the summary lives in memory between writes; keep what the run would lose
-                if let Err(e) = old.persist_summary() {
-                    tracing::warn!(run = %victim, "cannot persist the summary of a closed writer: {e}");
-                }
+            if !self.close_oldest(None) {
+                break;
             }
         }
+        self.bytes.insert(name.clone(), run.resident_bytes());
+        self.touched = Some(name.clone());
         self.map.insert(name, (run, self.tick));
+    }
+
+    /// Close the least recently used writer other than `keep`, persisting its summary (it lives
+    /// in memory between writes). False when there is none to close.
+    fn close_oldest(&mut self, keep: Option<&str>) -> bool {
+        let Some(victim) = self.map.iter().filter(|(k, _)| Some(k.as_str()) != keep).min_by_key(|(_, (_, used))| *used).map(|(k, _)| k.clone()) else { return false };
+        self.bytes.remove(&victim);
+        if let Some((mut old, _)) = self.map.remove(&victim) {
+            if let Err(e) = old.persist_summary() {
+                tracing::warn!(run = %victim, "cannot persist the summary of a closed writer: {e}");
+            }
+        }
+        true
+    }
+
+    /// After a request: size the writer it used again (it may have loaded or grown its key set
+    /// and summary) and close the oldest others until the estimate fits [`OPEN_BYTES`] (review r14).
+    fn settle(&mut self) {
+        let Some(name) = self.touched.take() else { return };
+        if let Some((run, _)) = self.map.get(&name) {
+            self.bytes.insert(name.clone(), run.resident_bytes());
+        }
+        while self.bytes.values().sum::<usize>() > OPEN_BYTES {
+            if !self.close_oldest(Some(&name)) {
+                break;
+            }
+        }
+    }
+
+    /// Estimated bytes the open writers hold.
+    fn resident(&self) -> usize {
+        self.bytes.values().sum()
     }
 
     fn remove_prefix(&mut self, prefix: &str) {
         self.map.retain(|k, _| !k.starts_with(prefix));
+        self.bytes.retain(|k, _| !k.starts_with(prefix));
     }
 }
 
@@ -154,6 +196,7 @@ impl State {
             }
             // no writer is opened here: torn tails are repaired and lengths read from the files,
             // and a writer is opened on the run's first write (review r13)
+            modgrad_obs::sweep_writer_tmp(&dir);
             if let Some(s) = last_logged_step(&dir) {
                 last_step.insert(name.clone(), s);
             }
@@ -161,6 +204,12 @@ impl State {
         }
         let (tx, rx) = watch::channel(Arc::new(snap.clone()));
         Ok((State { root: root.to_path_buf(), runs: OpenRuns::default(), last_step, snap, tx }, rx))
+    }
+
+    /// Estimated bytes the open writers hold (at most [`OPEN_BYTES`] after a request, unless one
+    /// writer alone is larger).
+    pub fn open_bytes(&self) -> usize {
+        self.runs.resident()
     }
 
     /// Writers open now (never more than [`OPEN_RUNS`]).
@@ -367,7 +416,9 @@ impl tower::Service<StateRequest> for State {
     fn call(&mut self, req: StateRequest) -> Self::Future {
         let span = tracing::debug_span!("state", kind = req_kind(&req));
         let _g = span.enter();
-        ready(self.handle(req))
+        let r = self.handle(req);
+        self.runs.settle();
+        ready(r)
     }
 }
 

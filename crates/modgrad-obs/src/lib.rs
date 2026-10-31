@@ -163,6 +163,24 @@ fn write_keys(dir: &Path, keys: &std::collections::BTreeSet<String>) -> io::Resu
     std::fs::rename(tmp, dir.join(KEYS_FILE))
 }
 
+/// Key sets that were scanned but could not be written to [`KEYS_FILE`] (a full or read-only
+/// disk), kept so a reopened writer does not scan the run's files again (review r14: every
+/// reopen of such a run re-read its whole history). At most [`UNSAVED_KEYS`] runs, so this is
+/// bounded however many runs fail; one set is at most [`MAX_RUN_KEYS`] keys.
+static UNSAVED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::collections::BTreeSet<String>>>> = std::sync::OnceLock::new();
+const UNSAVED_KEYS: usize = 8;
+
+fn unsaved() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, std::collections::BTreeSet<String>>> {
+    UNSAVED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Remove the temp files a writer leaves when the process dies between writing and renaming
+/// (`config.json.tmp`, `summary.json.tmp`, [`KEYS_FILE`]`.tmp`). For a store at startup, before
+/// any writer is open (review r14: they accumulated after every `kill -9`).
+pub fn sweep_writer_tmp(dir: &Path) -> usize {
+    ["config.json.tmp", "summary.json.tmp", ".keys.json.tmp"].iter().filter(|f| std::fs::remove_file(dir.join(f)).is_ok()).count()
+}
+
 /// Every metric and array key in a run directory, from its files (a run
 /// from before [`KEYS_FILE`]).
 fn scan_keys(dir: &Path) -> std::collections::BTreeSet<String> {
@@ -274,11 +292,26 @@ fn write_line(f: &mut File, mut line: String) -> io::Result<()> {
     f.flush()
 }
 
+/// Fill `buf` from `f` at `offset` without moving a cursor anyone else uses. `pread` on unix; a
+/// seek and read elsewhere (the crate is also built for `wasm32-unknown-unknown`, where this is
+/// never reached at run time but must compile: review r14, the wasm build failed from a clean tree).
+#[cfg(unix)]
+fn read_exact_at(f: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(f, buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at(f: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = f;
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_exact(buf)
+}
+
 /// If `p` ends in a partial line (a crash mid-write), truncate it back to
 /// its last newline so the next append starts on a fresh line. Returns the
 /// number of bytes dropped.
 pub fn repair_tail(p: &Path) -> io::Result<u64> {
-    use std::os::unix::fs::FileExt;
     let f = match OpenOptions::new().read(true).write(true).open(p) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -291,7 +324,7 @@ pub fn repair_tail(p: &Path) -> io::Result<u64> {
     let (mut end, mut keep) = (len, 0u64);
     if len > 0 {
         let mut last = [0u8; 1];
-        f.read_exact_at(&mut last, len - 1)?;
+        read_exact_at(&f, &mut last, len - 1)?;
         if last[0] == b'\n' {
             return Ok(0);
         }
@@ -299,7 +332,7 @@ pub fn repair_tail(p: &Path) -> io::Result<u64> {
     while end > 0 {
         let start = end.saturating_sub(buf.len() as u64);
         let n = (end - start) as usize;
-        f.read_exact_at(&mut buf[..n], start)?;
+        read_exact_at(&f, &mut buf[..n], start)?;
         if let Some(i) = buf[..n].iter().rposition(|&b| b == b'\n') {
             keep = start + i as u64 + 1;
             break;
@@ -603,11 +636,41 @@ impl Run {
             None => {
                 // scanned once, then kept: every restart re-scanning every run was a slow start
                 // anyone could trigger (review r12)
-                let k = scan_keys(&self.dir);
-                let _ = write_keys(&self.dir, &k);
-                k
+                let remembered = unsaved().get(&self.dir).cloned();
+                match remembered {
+                    Some(k) => k,
+                    None => {
+                        let k = scan_keys(&self.dir);
+                        if write_keys(&self.dir, &k).is_err() {
+                            // the scan is remembered in memory, a few runs' worth (review r14)
+                            let mut u = unsaved();
+                            if u.len() < UNSAVED_KEYS {
+                                u.insert(self.dir.clone(), k.clone());
+                            }
+                        }
+                        k
+                    }
+                }
             }
         };
+    }
+
+    /// An estimate of the bytes this writer holds in memory: its key set and summary map (zero
+    /// before they are loaded), plus a fixed cost for the handles. For the server's store
+    /// to bound its open writers by bytes, not by count (review r14: 130 runs of 4,096 long keys and
+    /// 64 KiB summaries were 692 MB under a count bound of 128). Erring high is the safe side.
+    pub fn resident_bytes(&self) -> usize {
+        fn value_bytes(v: &Value) -> usize {
+            32 + match v {
+                Value::String(s) => s.len(),
+                Value::Array(a) => a.iter().map(|x| 8 + value_bytes(x)).sum(),
+                Value::Object(m) => m.iter().map(|(k, x)| 56 + k.len() + value_bytes(x)).sum(),
+                _ => 0,
+            }
+        }
+        let keys: usize = self.keys.iter().map(|k| 56 + k.len()).sum();
+        let summary: usize = self.summary.iter().map(|(k, v)| 56 + k.len() + value_bytes(v)).sum();
+        4096 + keys + summary
     }
 
     /// Write the summary to `summary.json` if it changed since the last write, keeping a
@@ -876,7 +939,9 @@ impl Run {
         if self.keys.len() == before {
             return Ok(());
         }
-        write_keys(&self.dir, &self.keys)
+        write_keys(&self.dir, &self.keys)?;
+        unsaved().remove(&self.dir);
+        Ok(())
     }
 
     /// Current in-memory summary.

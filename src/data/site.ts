@@ -27,5 +27,5 @@ export const nav: readonly { label: string; href: string; ext?: boolean; app?: b
   { label: "Docs", href: "/docs" },
   { label: "Research", href: "/research" },
   { label: "Play", href: "/play" },
-  { label: "GitHub", href: site.repo, ext: true },
+  { label: "GitHub", href: site.trackerRepo, ext: true },
 ];

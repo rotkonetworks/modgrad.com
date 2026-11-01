@@ -65,7 +65,7 @@ export const sections = {
     h2: "Next: watch the neurons, not just the loss.",
     body: [
       "Trackers show you scalars. Interpretability tools study a finished model. We are building the view in between: at each checkpoint, every unit's strongest inputs up and down, how its activations are spread, and who reads it, so you can follow one neuron through training.",
-      "The same summaries give early warnings any run can use: one unit swallowing the signal, units going dead, a layer collapsing to a few directions. They are computed in your training process (the first version of the collector cost about 2% of a forward pass on our CTM runs; the full set of summaries has not been timed yet), and raw activations never leave it.",
+      "The same summaries give early warnings any run can use: one unit swallowing the signal, units going dead, a layer collapsing to a few directions. They are computed in your training process (the first version of the collector is estimated in the design notes at about 2% of a forward pass on our CTM runs, not yet timed), and raw activations never leave it.",
       "This is in progress, not in the app yet. The summary format and the health metrics are built in the SDK, not yet released; the view comes next.",
     ],
   },
@@ -80,7 +80,7 @@ export const sections = {
     id: "research",
     h2: "Built by people who needed it.",
     body: [
-      "modgrad is also a Rust SDK for Continuous Thought Machines: small recurrent networks that think over many internal ticks. We built the tracker to watch our own runs, and we are building the neuron view because loss curves alone could not tell us why a run worked. The board above is one of our own runs.",
+      "modgrad is also a Rust SDK for Continuous Thought Machines: small recurrent networks that think over many internal ticks. We built the tracker to watch our own runs, and we are building the neuron view because loss curves alone could not tell us why a run worked. The board above shows our own runs.",
     ],
     links: [
       ["The Rust SDK: what is published, and why it does not build from a clean clone yet", "/docs/sdk"],

@@ -40,9 +40,11 @@ mazes, predicts the path mask; the route is then walked from the start on the
 model's mask alone and checked by the maze rules. Bar: walk-solve ≥ 90% at 11×11
 and ≥ 70% at 17×17. Result over 3 seeds: **99.4 ± 0.8% (11×11), 96.6 ± 1.5%
 (17×17)**; at 160 ticks, 25×25 93.4% and 33×33 81.4% on mazes of any distance.
-On mazes larger than the training size, solve rate keeps rising with ticks past the
-40 it trained with (21×21: 72.9% at 40 ticks, 96.3% at 160); at 11×11 it is flat
-(99.5% at 40, 99.4% from 44 to 160).
+On mazes larger than the training size, solve rate rises with ticks past the 40 it
+trained with. Up to 17×17 it then levels off at about 4 to 5 ticks per side length
+(13×13: 98.7% from 52 to 160 ticks; 15×15: 98.4% at 80, 98.3% at 160); from 21×21 up
+it is still rising at 160 ticks, the most tested (21×21: 72.9% at 40, 96.3% at 160).
+At 11×11 it is flat (99.5% at 40, 99.4% from 44 to 160).
 
 **M-cmp, flat-token CTM (2026-10-31): NO.** The same mazes and parameter count
 (28,120 vs 27,522), but the CTM reads a flat token sequence with a learned position
@@ -140,7 +142,8 @@ validation loss 4.154 with hints vs 4.369 without (bar −0.05), lower at every 
 written into the plastic weights of a language model, are the most-changed units the ones that
 already respond to that entity? Enrichment over a random-fact control: **2.58×**
 (95% CI 2.16 to 3.02); the bar was ≥ 3× for YES and < 1.5× for NO. Synthetic names
-gave the same 2.57×, so the effect may not depend on prior knowledge.
+(a pre-registered secondary arm) gave the same 2.57×, so the effect may not depend on
+prior knowledge.
 
 ## How networks grow
 

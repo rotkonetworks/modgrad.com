@@ -95,7 +95,17 @@ Nothing here is applied by the repo: the files are `modgrad-idp-broker.service`,
    ```
    (Only one provider? Create its two files, and delete the other provider's `LoadCredential` lines and
    flags from the broker unit.)
-4. Install the units and the firewall, then start the broker before restarting the app:
+4. Check the resolvers first (review r21, R21-04): the broker resolves `huggingface.co` and `github.com`
+   itself, and `nftables.conf` lets uid 990 reach port 53 only at the addresses in its set
+   (`1.1.1.1, 9.9.9.9`, what CT 7470's `/etc/resolv.conf` named on 2026-11-01). **They must equal the
+   `nameserver` lines of `/etc/resolv.conf` in the CT**; if they differ, edit the two `dport 53` lines
+   before pushing the file (an IPv6 resolver needs `ip6 daddr` twins). With the wrong set, the buttons
+   still appear and every external sign-in ends in `ext_failed`.
+   ```
+   pct exec 7470 -- grep '^nameserver' /etc/resolv.conf     # 1.1.1.1 and 9.9.9.9
+   pct exec 7470 -- systemctl is-active systemd-resolved    # inactive (no loopback stub)
+   ```
+   Then install the units and the firewall, and start the broker before restarting the app:
    ```
    pct push 7470 deploy/app/lxc/modgrad-idp-broker.service /etc/systemd/system/modgrad-idp-broker.service
    pct push 7470 deploy/app/lxc/modgrad-app.service        /etc/systemd/system/modgrad-app.service
@@ -108,11 +118,15 @@ Nothing here is applied by the repo: the files are `modgrad-idp-broker.service`,
    ```
 5. Check: `systemctl status modgrad-idp-broker`; `systemd-analyze security modgrad-idp-broker`;
    `curl -s https://app.modgrad.com/api/v1/auth/methods` lists `"external":[{"id":"hf",…},{"id":"github",…}]`;
-   `nft list chain inet filter output` shows the uid-990 lines (the counter on the last one stays 0 in normal
-   use); then one real sign-in in a browser. Slice 2 (the review round) comes before telling anyone.
+   `nft list chain inet filter output` shows the uid-990 lines; then one real sign-in in a browser, and
+   after it the counter on `meta skuid 990 ct state new counter drop` must still read 0 (anything else is a
+   resolver or a port the rules do not allow: see step 4). Slice 2 (the review round) comes before telling anyone.
 
 Notes: the broker serves uid 989, the app's static user, and refuses every other process unread; a
-connection has 2 s to send its request before it is closed, and only then takes one of the 16 workers. A broker that is down reads as "no external providers" for
+connection has 2 s to send its request before it is closed, and only then waits for one of the 16 workers,
+among at most 64 waiting (past that it is answered `busy`), all within the 25 s call deadline; a request
+whose client hung up while it waited is dropped without calling the provider; when `accept` fails (no file
+descriptors) the broker waits 100 ms before the next (review r21, R21-03). A broker that is down reads as "no external providers" for
 10 seconds at a time, and the buttons appear when it answers. The flow's state is in the app's memory (like
 passkey challenges), so an app restart drops sign-ins in flight.
 
@@ -142,13 +156,19 @@ getent passwd 989 || getent group 989     # nothing
 useradd --system --uid 989 --user-group --no-create-home --shell /usr/sbin/nologin modgrad-app
 findmnt /var/lib/private/modgrad          # note the source (which volume)
 systemctl stop modgrad-app
+# on bkk07, before anything touches the only copy of the data (review r21, R21-05; backups have no
+# target yet): the volume is mp0, ZFS dataset bkk07pool/subvol-7470-disk-1
+pct config 7470 | grep '^mp0'             # bkk07pool:subvol-7470-disk-1,mp=/var/lib/private/modgrad,…
+zfs snapshot bkk07pool/subvol-7470-disk-1@pre-uid989
+zfs list -t snapshot bkk07pool/subvol-7470-disk-1
+# in the CT again
 chown -R modgrad-app:modgrad-app /var/lib/private/modgrad && chmod 0700 /var/lib/private/modgrad
 test -L /var/lib/modgrad && rm /var/lib/modgrad     # the symlink only
 install -d -m 0700 -o modgrad-app -g modgrad-app /var/lib/modgrad
 systemctl disable modgrad-app             # not started at boot before the mount moves
 # on bkk07: the same volume and options, new mount path
-pct config 7470 | grep '^mp'              # the mpN whose mp= is /var/lib/private/modgrad
-pct set 7470 -mpN <volume>,mp=/var/lib/modgrad[,<the other options it had>]
+pct config 7470 | grep '^mp'              # mp0, mp= /var/lib/private/modgrad (as noted above)
+pct set 7470 -mp0 bkk07pool:subvol-7470-disk-1,mp=/var/lib/modgrad[,<the other options it had>]
 # push the new units and firewall (deploy/app/lxc/), then
 pct reboot 7470
 # in the CT again
@@ -156,9 +176,20 @@ findmnt /var/lib/modgrad && stat -c '%U %a' /var/lib/modgrad     # the volume; m
 nft list chain inet filter output | grep 'skuid 989'             # the three lines
 systemctl daemon-reload && systemctl enable --now modgrad-app && systemctl restart modgrad-idp-broker
 ps -o uid,cmd -C modgrad-server                                  # 989
+rmdir /var/lib/private/modgrad            # the empty mount point left behind
 ```
 
 Then: an existing session still works (the state came along), `/api/v1/auth/methods` lists the providers, one
 external sign-in in a browser. If the volume is not a `pct` mount point, mount it at `/var/lib/modgrad` by
-whatever mounts it now; the rest is the same. To go back: `DynamicUser=yes` without `User=`/`Group=`, the
-mount back at `/var/lib/private/modgrad`, `--app-uids 61184-65519` and the old `nftables.conf`.
+whatever mounts it now; the rest is the same. Once it has run for a while, `zfs destroy
+bkk07pool/subvol-7470-disk-1@pre-uid989` on bkk07.
+
+To go back: stop and disable the app; `pct set 7470 -mp0 bkk07pool:subvol-7470-disk-1,mp=/var/lib/private/modgrad[,…]`;
+the old units (`DynamicUser=yes` without `User=`/`Group=`; the broker's `--app-uids 61184-65519`) and the old
+`nftables.conf`; reboot the CT; then, in it, **`rmdir /var/lib/modgrad`** (empty once the volume is mounted
+back) before `systemctl enable --now modgrad-app`. Under DynamicUser, systemd keeps `StateDirectory=` in
+`/var/lib/private/modgrad` and makes `/var/lib/modgrad` a symlink to it (systemd.exec(5), `StateDirectory=`
+with `DynamicUser=`); a real directory there cannot be replaced by that symlink, and the unit fails to
+start. The files keep owner 989 until then; systemd hands them to the dynamic uid on the first start
+(it chowns a state directory whose owner is not the unit's user). If the data itself was harmed:
+`zfs rollback bkk07pool/subvol-7470-disk-1@pre-uid989` with the CT stopped.

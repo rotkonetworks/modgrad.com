@@ -73,9 +73,14 @@ pub enum CredKind { ..., External { issuer: Issuer, subject: String } }
    * The **claim ticket** is what a URL carries. The callback puts it in the fragment. It is one-time: the page
      removes it from the URL and spends it as it loads (`POST /api/v1/auth/ext/pending/claim`), and it lives
      2 minutes. A URL from the browser's history, copied or planted, carries a spent or expired ticket.
-   * The **tab nonce** is what the ticket buys. It is never in a URL, is kept in that tab's `sessionStorage`,
-     and may be sent again (the tab reloads). Showing, adding or creating the identity needs it. Without it,
-     every state answers the same 404.
+   * The **tab nonce** is what the ticket buys. It is never in a URL or in storage: the page keeps it in
+     memory only (review r24), so a reload, a session restore, Ctrl+Shift+T, "Duplicate tab" or a
+     `window.open` copy carries none. Showing, adding or creating the identity needs it. Without it, every
+     state answers the same 404. The page claims the ticket before anything else it asks the server.
+
+   Reloading the create-or-link screen (or the account page's prompt) loses the login: the page remembers in
+   `sessionStorage` only that a login waited there (no secret), says the sign-in was interrupted, and ends it
+   (`DELETE /api/v1/auth/ext/pending`, which needs only the pending cookie). The person starts again.
 
    A provider sign-in hints at it, with a new ticket (the old nonce ends), only when that flow was started
    from the tab as its continuation (`?pending=1`, same-origin, recorded in the flow; not a `next` value). A
@@ -84,11 +89,16 @@ pub enum CredKind { ..., External { issuer: Issuer, subject: String } }
    tab. The page says how long ago it was started. Sign-out ends it, and any flow in
    progress (review r21).
 
+   The screen names the identity by its display name (if username-shaped) beside the provider's stable id,
+   "alice-gh (GitHub #4242)", and so does the account's credential list (review r24).
+
    What is left, within the same browser and the identity's 10 minutes:
    * a tab left open on the create-or-link screen or the account page's prompt;
-   * that tab brought back by a session restore or Ctrl+Shift+T, which restores its `sessionStorage`;
    * an attacker who stops her own page before its script claims the ticket, then plants the unclaimed ticket
      within 2 minutes.
+
+   That tab brought back by a session restore after a browser restart was real (confirmed in Chromium 156,
+   review r24 R24-01: the next person could press Create). With the nonce in memory it brings back nothing.
 5. **No retained authority:** the provider's access/refresh tokens are dropped as soon as the identity is read;
    the requested scopes are the minimum (`openid profile` on Hugging Face; no scopes on GitHub, which still
    allows `GET /user`).

@@ -139,6 +139,47 @@ descriptors) the broker waits 100 ms before the next (review r21, R21-03). A bro
 10 seconds at a time, and the buttons appear when it answers. The flow's state is in the app's memory (like
 passkey challenges), so an app restart drops sign-ins in flight.
 
+### Enablement checklist: the first live sign-ins (review r24)
+
+After step 5, before telling anyone (from docs/design/review-r24.md). Use one test account per provider, from
+a normal browser, with `journalctl -u modgrad-idp-broker -u modgrad-app` open. Tick each one; a failure is a
+stop, not a note.
+
+1. **Redirect URI**: the authorize URL's `redirect_uri` equals, byte for byte, the one registered at each provider:
+   `https://app.modgrad.com/auth/ext/hf/callback` and `…/github/callback`, with no trailing slash and the scheme
+   and host from `--public-url`. A mismatch shows up as the provider's error page, not ours.
+2. **Hugging Face**:
+   * The ID token verifies (`iss`, `aud`, `nonce`, `exp`, and the signature against the live JWKS).
+   * `preferred_username` is present, so the create-or-link screen shows the username beside the `sub`, not the
+     `sub` alone.
+   * The authorization response's `iss`, if HF sends one, matches the configured issuer (RFC 9207 check).
+   * The broker's clock is in sync (`timedatectl`), so `exp` and `iat` do not fail.
+3. **GitHub**: the stored subject is the numeric `id` from `GET /user`, not the login. In the store's `accounts`
+   row, `External.subject` must be digits. No email scope is requested, and no token or email is in the store.
+4. **Cookies over the real hops**:
+   * `__Host-mg_ext` is set on `start` and sent back on the provider's top-level redirect to the callback
+     (`SameSite=Lax` allows a top-level GET).
+   * `__Host-mg_ext_pending` is set on the unknown-identity path and cleared after create or link.
+   * In devtools, `Path=/` and `Secure`, with no `Domain`.
+5. **Fetch metadata**:
+   * "Sign in another way" and Confirm from the real SPA send `Sec-Fetch-Site: same-origin` on
+     `start?pending=1`, and the return asks to add the login.
+   * The same `start` URL pasted into the address bar while signed in is refused (r21).
+6. **Ticket hygiene**:
+   * After the callback, the address bar shows no `n=`.
+   * `POST /api/v1/auth/ext/pending/claim` answers 200 once. A reload of the create-or-link screen says the
+     sign-in was interrupted and offers no Create (R24-01 landed).
+   * nginx's access log for the callback holds only the request line, with no `Location` and no fragment.
+7. **Egress**: the broker reaches only `huggingface.co` and `api.github.com` / `github.com` on 443. The app's UID
+   still has no egress (nft counters). Socket peer check: the app logs nothing about a wrong peer uid.
+8. **Negative checks on live**:
+   * A callback URL replayed in a new tab shows nothing.
+   * Cancel ends the waiting login.
+   * Signing out ends it.
+   * A second account's sign-in in another tab ends it (the waiting login is gone after a reload of the first tab,
+     404).
+9. **Refresh**: a day later, `/me` sends `Set-Cookie: mg_session=<same value>` once, and the next `/me` sends none.
+
 ## The app's user (review r20, R20-03)
 
 The app ran as a DynamicUser (any uid in 61184-65519), so the broker served, and nftables matched, that

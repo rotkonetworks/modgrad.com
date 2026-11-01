@@ -1,22 +1,22 @@
 # modgrad
 
-> Track your training runs. Experiment tracking at https://app.modgrad.com: the unmodified wandb package logs to it, no signup to start. Get a token with `curl -s -X POST https://app.modgrad.com/api/v1/projects`, then run your script with WANDB_BASE_URL=https://app.modgrad.com WANDB_API_KEY=<token> WANDB_PROJECT=<project> (the `project` field of the reply). Early beta, by Rotko Networks; the Rust SDK's source and an older version of the tracker's are on GitHub (see Links).
+> Track your training runs. Experiment tracking at https://app.modgrad.com: the unmodified wandb package logs to it, no signup to start. Get a token with `curl -s -X POST https://app.modgrad.com/api/v1/projects`, then run your script with WANDB_BASE_URL=https://app.modgrad.com WANDB_API_KEY=<token> WANDB_PROJECT=<project> (the `project` field of the reply; a token writes to one project). Early beta, by Rotko Networks.
 
 ## Track runs
 - [Quickstart](https://modgrad.com/docs/quickstart): a project token with one curl, then the unmodified wandb package
 - [HTTP API](https://modgrad.com/docs/http-api): log metrics, raw log text, samples and files; read runs back; live updates
 - [SSH pipe](https://modgrad.com/docs/ssh): `python train.py 2>&1 | ssh ssh.modgrad.com`, your SSH key is your identity
 - [MCP for agents](https://modgrad.com/docs/mcp): POST https://app.modgrad.com/mcp, seven tools
-- [Projects and tokens](https://modgrad.com/docs/projects): anonymous projects (tokens expire 30 days after issue; the project is deleted after 30 days without new data unless claimed; today a project can be claimed only on the account page, from the browser tab where it was started with Start tracking, and claiming one started from the command line is coming), tokens, sign-in, private and public
+- [Projects and tokens](https://modgrad.com/docs/projects): tokens expire 30 days after issue; unclaimed projects are deleted after 30 days without new data (SSH-key projects are kept); claiming currently works from the account page of the browser tab that started the board
 - [Limits and pricing](https://modgrad.com/docs/limits): 1 GB per account, 200 MB per anonymous project, 100 runs per project
 - [Agent quickstart on the app](https://app.modgrad.com/llms.txt)
 
 ## Rust SDK
-- [Rust SDK](https://modgrad.com/docs/sdk): what is published, why it does not build from a clean clone yet, which packages need ROCm, a first brain, known issues
+- [Rust SDK](https://modgrad.com/docs/sdk): what is published, a first brain, which packages need ROCm, known issues; does not build from a clean clone yet
 - [The CTM](https://modgrad.com/docs/continuous-thought-machine): ticks, neuron-level memory, U-Net synapse, synchronization, early exit, BPTT
-- [Crates](https://modgrad.com/docs/crates): the published crates, the isis runtime, the debugger, examples
+- [Crates](https://modgrad.com/docs/crates): the crates, the isis runtime, the debugger, examples
 - [Compute backends](https://modgrad.com/docs/compute-gpu): CPU/CUDA/ROCm/KFD/Vulkan dispatch and GPU residency
-- [Log to modgrad from Rust](https://modgrad.com/docs/log-from-rust): what works today, what is in progress
+- [Log to modgrad from Rust](https://modgrad.com/docs/log-from-rust): pipe printed lines or post JSON rows
 
 ## Research
 - [Overview](https://modgrad.com/research): Continuous Thought Machines (Sakana AI's design) in Rust, memory, pre-registered tests
@@ -26,5 +26,5 @@
 - [Tracker source on GitHub](https://github.com/rotkonetworks/modgrad.com)
 - [Tracker issues](https://github.com/rotkonetworks/modgrad.com/issues)
 - [Rust SDK source on GitHub](https://github.com/rotkonetworks/modgrad)
-- [Discussions, in the SDK repository](https://github.com/rotkonetworks/modgrad/discussions) (the tracker repository has none)
+- [Discussions](https://github.com/rotkonetworks/modgrad/discussions)
 - [Contact](https://modgrad.com/contact)

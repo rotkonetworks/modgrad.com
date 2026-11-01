@@ -74,7 +74,7 @@ emit(
   "/play",
   variant(
     "Watch it think — modgrad",
-    "A small 8-region CTM brain looks at a maze image and predicts a 20-step route over its internal ticks, live in your browser. Nothing else plans or decides. It is early: it usually gets the first steps right and then drifts. Runs client-side via wasm.",
+    "A small 8-region CTM brain looks at a maze image and predicts a 20-step route over its internal ticks, live in your browser. It usually gets the first steps right and then drifts. Runs as the modgrad SDK compiled to WebAssembly.",
     "/play",
   ),
 );
@@ -84,7 +84,7 @@ emit(
   "/contact",
   variant(
     "Community & contact — modgrad",
-    "Ask questions in the open on GitHub Discussions (in the SDK repository), file issues, or get in touch about building on modgrad or funding where it's headed.",
+    "Ask questions on GitHub Discussions, file issues, or write to us about building on modgrad or funding it.",
     "/contact",
   ),
 );

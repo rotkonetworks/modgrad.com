@@ -122,7 +122,7 @@ export default function Play() {
   useDocMeta(() => ({
     title: "Watch it think",
     description:
-      "A small 8-region CTM brain looks at a maze image and predicts a 20-step route over its internal ticks, live in your browser. Nothing else plans or decides. It is early: it usually gets the first steps right and then drifts. Runs client-side as the modgrad SDK, compiled to WebAssembly.",
+      "A small 8-region CTM brain looks at a maze image and predicts a 20-step route over its internal ticks, live in your browser. It usually gets the first steps right and then drifts. Runs as the modgrad SDK compiled to WebAssembly.",
     path: "/play",
   }));
 
@@ -899,20 +899,18 @@ export default function Play() {
           Watch it <span class="grad-text">think.</span>
         </h1>
         <p class="mt-5 text-dim text-[1.05rem] max-w-[60ch] leading-relaxed">
-          A small modgrad brain — eight Continuous Thought Machine regions behind
-          a retina — looks at a maze image and predicts a route to the goal over
-          its internal ticks. Nothing else plans or decides: the line on the maze
-          is the brain's own output, shown tick by tick, next to the true
-          shortest route for reference.
+          A small modgrad brain, eight Continuous Thought Machine regions behind
+          a retina, looks at a maze image and predicts a route to the goal over
+          its internal ticks. The line on the maze is the brain's own output,
+          tick by tick, next to the shortest route.
         </p>
         <p class="mt-3 text-dim text-[1.05rem] max-w-[60ch] leading-relaxed">
-          It is early work. It usually gets the first steps right and then
-          drifts: on {MEASURED.n} random 9×9 mazes the default brain's first
-          step was right in {MEASURED.firstStep}, its route matched the shortest
-          route for {MEASURED.meanMatch} of about {MEASURED.meanLen} steps on
-          average, and {MEASURED.fullyCorrect} of {MEASURED.n} routes were
-          correct all the way to the goal. It runs as the modgrad SDK's own code,
-          compiled to WebAssembly, on your device.
+          It usually gets the first steps right and then drifts: on{" "}
+          {MEASURED.n} random 9×9 mazes, the first step was right in{" "}
+          {MEASURED.firstStep}, {MEASURED.meanMatch} of about {MEASURED.meanLen}{" "}
+          steps matched the shortest route on average, and{" "}
+          {MEASURED.fullyCorrect} routes were correct to the goal. It runs on your device,
+          as the modgrad SDK compiled to WebAssembly.
         </p>
         <div class="mt-4 flex flex-wrap gap-x-5 gap-y-1 text-sm">
           <A href="/docs/continuous-thought-machine#the-region-graph-and-the-play-brain" class="text-accent">
@@ -1121,8 +1119,8 @@ export default function Play() {
               </div>
             </div>
             <div class="text-[.72rem] text-mute font-mono mt-1.5 leading-relaxed">
-              The same 8-region brain trained at four cortical widths, with the
-              same retina. 9×9 mazes only: the retina is built for a 9×9 image.
+              The same brain trained at four cortical widths. 9×9 mazes only:
+              the retina is built for a 9×9 image.
               {modelSwitching() ? " Loading…" : ""}
             </div>
             {/* terse lineage note — the CTM is Sakana's; numbers, not prose */}
@@ -1486,51 +1484,44 @@ export default function Play() {
           <div class="mt-4 grid gap-5 text-sm leading-relaxed text-dim md:grid-cols-2">
             <div>
               <div class="eyebrow mb-1.5">What the brain does</div>
-              It sees one image: the 9×9 maze as pixels, with the start in red and
-              the goal in green. The retina → V1 → V2 → V4 stack turns that image
-              into feature tokens, and eight CTM regions think over them for up to
-              16 internal ticks. At every tick its output head predicts 20 moves
-              (up, down, left, right or wait). The line on the maze is that
-              prediction decoded, argmax per step, at the tick shown.
+              It sees one image: the 9×9 maze, start in red, goal in green. The
+              retina → V1 → V2 → V4 stack turns it into feature tokens, and eight
+              CTM regions think over them for up to 16 ticks. At every tick the
+              output head predicts 20 moves (up, down, left, right or wait). The
+              line is that prediction, argmax per step, at the tick shown.
             </div>
             <div>
               <div class="eyebrow mb-1.5">What does not happen</div>
-              No planner, solver or search runs alongside it, and no agent walks
-              the maze. Nothing corrects the prediction: a predicted step into a
-              wall is drawn as a cross where it happens. The shortest route is
-              computed by breadth-first search only to draw the dashed reference
-              line; the brain never sees it.
+              No planner, solver or search runs alongside it, and nothing corrects
+              it: a step into a wall is drawn as a cross. The dashed shortest route
+              comes from breadth-first search; the brain never sees it.
             </div>
             <div>
               <div class="eyebrow mb-1.5">How good it is</div>
-              Early. Measured during development on {MEASURED.n} random 9×9 mazes
-              with the default (cortex 32) brain (the script is not committed): first step right in {MEASURED.firstStep}; on
-              average {MEASURED.meanMatch} of about {MEASURED.meanLen}{" "}
-              steps match the shortest route; {MEASURED.fullyCorrect} of{" "}
-              {MEASURED.n} routes correct all the way to the goal.
-              The session numbers on this page are your own sample.
+              On {MEASURED.n} random 9×9 mazes with the default (cortex 32) brain:
+              first step right in {MEASURED.firstStep}; on average{" "}
+              {MEASURED.meanMatch} of about {MEASURED.meanLen} steps match the
+              shortest route; {MEASURED.fullyCorrect} of {MEASURED.n} routes correct
+              to the goal. The session numbers above are your own sample.
             </div>
             <div>
               <div class="eyebrow mb-1.5">How it was trained</div>
-              Supervised, offline: on generated mazes, to predict the
-              solver-labelled route from the start image, like the maze task in
-              Sakana's CTM paper. Labels exist only in training. The mazes here come
-              from the same generator; they have not been checked against the
-              training set, so some may have appeared in it.
+              Supervised, offline, on generated mazes: predict the solver's route
+              from the start image, like the maze task in Sakana's CTM paper. The
+              mazes here come from the same generator, so some may have been in
+              the training set.
             </div>
             <div>
               <div class="eyebrow mb-1.5">Vision</div>
               retina → V1 → V2 → V4 feed the input region; the cyan grids in the
-              3D view are those feature maps for the current image. The retina is
-              built for a fixed 9×9 input, which is why the demo has no maze-size
-              control.
+              3D view are their feature maps for the current image.
             </div>
             <div>
               <div class="eyebrow mb-1.5">Engine — all SDK</div>
               The browser engine is the modgrad SDK's own crates (
               <code class="text-[0.85em]">modgrad-ctm</code> +{" "}
               <code class="text-[0.85em]">modgrad-codec</code>) compiled to
-              WebAssembly: the same forward pass that runs natively, in your tab.
+              WebAssembly: the same forward pass as native, in your tab.
             </div>
           </div>
         </Show>

@@ -30,8 +30,10 @@ two fronts:
 
 Each test is written down before its code runs: the question, the arms, the
 metric, the number that decides YES or NO, and our own prediction. Then it runs,
-usually on 3 seeds, with held-out data disjoint from training, and the verdict is
-recorded as it came out: YES, NO, INCONCLUSIVE, or VOID when a sanity check fails.
+on 1 to 4 seeds (most often 3), with held-out data disjoint from training, and the
+verdict is recorded as it came out: usually YES, NO, INCONCLUSIVE, or VOID when a
+sanity check fails; a few tests use their own pre-registered labels, such as DECENT
+or VALID.
 Most of our recent verdicts are NO, and we publish those too.
 
 ## Status (2026-11-01)
@@ -46,7 +48,8 @@ Most of our recent verdicts are NO, and we publish those too.
   behaviour cloning a chess teacher, and in a series of two-hop recall tests the
   extra ticks did not pay.
 - **Memory.** On recalling chess games from positions, a learned contrastive key
-  beats raw-board and random-code stores on distant cues; a CTM used as that key is
+  beats raw-board and random-code stores on distant cues (by +0.20 to +0.27 over a
+  random-code store with the same anchors); a CTM used as that key is
   better than designed codes but worse than a plain MLP.
 - **How networks grow.** Two tests of whether a neuron's new top inputs are close to
   its old ones during training both came out NO.

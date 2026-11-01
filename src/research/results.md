@@ -2,7 +2,7 @@
 title: Results
 section: Research
 order: 20
-description: A dated log of modgrad's pre-registered results, newest first, with the verdict each test recorded (YES, NO, INCONCLUSIVE, VOID), the deciding numbers, and what each one does and does not show.
+description: A dated log of modgrad's pre-registered results, newest first, with the verdict each test recorded (YES, NO, INCONCLUSIVE, VOID, or a test's own label), the deciding numbers, and what each one does and does not show.
 ---
 
 # Results
@@ -28,8 +28,8 @@ published; the names (M3d, T-offramp, ...) are the ones used there.
 | 2026-10-31 | E2 | Do more ticks help behaviour cloning? | **NO** |
 | 2026-10-31 | E1 | Does the brain's memory improve a language model's answers over BM25? | **VOID** |
 | 2026-10-31 | G1 | Do n-gram hints help a small GPT? | G1a **NO**, G1b **YES** |
-| 2026-10-19 to 10-30 | C-series | Do extra ticks pay on two-hop recall? | mostly **NO** |
-| 2026-10-10 | S2 | Does a spatial CTM reach a decent maze level? | **YES** (DECENT) |
+| 2026-10-21 to 10-30 | C-series | Do extra ticks pay on two-hop recall? | mostly **NO** |
+| 2026-10-10 | S2 | Does a spatial CTM reach a decent maze level? | **DECENT** (the bar's level) |
 | 2026-10-10 | Graph vs block | Does a graph of CTM blocks beat one block? | **no difference** |
 
 ## Mazes
@@ -40,7 +40,9 @@ mazes, predicts the path mask; the route is then walked from the start on the
 model's mask alone and checked by the maze rules. Bar: walk-solve ≥ 90% at 11×11
 and ≥ 70% at 17×17. Result over 3 seeds: **99.4 ± 0.8% (11×11), 96.6 ± 1.5%
 (17×17)**; at 160 ticks, 25×25 93.4% and 33×33 81.4% on mazes of any distance.
-Solve rate keeps rising with ticks past the 40 it trained with.
+On mazes larger than the training size, solve rate keeps rising with ticks past the
+40 it trained with (21×21: 72.9% at 40 ticks, 96.3% at 160); at 11×11 it is flat
+(99.5% at 40, 99.4% from 44 to 160).
 
 **M-cmp, flat-token CTM (2026-10-31): NO.** The same mazes and parameter count
 (28,120 vs 27,522), but the CTM reads a flat token sequence with a learned position
@@ -76,7 +78,7 @@ one tick, 8 ticks match only slightly more often (+0.018) and do not play better
 against a random player (−0.018; the bar was +0.03). Ticks 1 to 7 of the 8-tick
 model were never trained, which makes the first comparison unfair.
 
-**C-series, two-hop recall (2026-10-19 to 2026-10-30): mostly NO.** A long series of
+**C-series, two-hop recall (2026-10-21 to 2026-10-30): mostly NO.** A long series of
 pre-registered tests of whether a reader that ticks can chase a two-hop question
 through stored lines: find the first line, follow its name to the second. The extra
 ticks rarely paid. Examples: C25b, the ticking chain 19.6 vs a one-tick reader 19.2;
@@ -94,9 +96,9 @@ result. Data: Lichess games from 2013-01. Cues are the exact stored position, a
 a `novel` position from an unstored game, or a `shuffled` one.
 
 **M3a, baselines (2026-10-31): VALID.** The baseline deciders behave as the checks
-require. A nearest-board search over every stored position identifies the players
-from a `near` cue 0.987 of the time at 1,000 games and 0.945 at 100,000: raw
-square-by-square similarity is a strong baseline.
+require. A nearest-board search over the stored anchor positions (about 12 per game)
+identifies white from a `near` cue 0.987 of the time at 1,000 games and 0.945 at
+100,000: raw square-by-square similarity is a strong baseline.
 
 **M3b, fixed byte budget (2026-10-31): NO.** At 32 or 128 bytes per game, no
 compressed memory (random 64-bit sketches, k-winners-take-all episodic codes,
@@ -107,7 +109,10 @@ hashed chunks) beat simply keeping a few raw boards per game, at any of the four
 **M3c, a learned key (2026-11-01): YES.** A small MLP trained contrastively to map
 positions of the same game to nearby 64-bit codes beats the raw-board store on
 `far` cues by **+0.32 to +0.49** identity accuracy at every cell, and loses nothing
-on `near` cues. A second training seed gives the same verdict (seeds within 0.023).
+on `near` cues. Part of that margin comes from keeping more boards per game (a
+random-code store with the same anchors gains +0.12 to +0.22 on its own); the effect
+of training alone is +0.20 to +0.27, still above the 0.05 bar at every cell. A
+second training seed gives the same verdict (seeds within 0.023).
 It is not better at telling real positions from shuffled ones, which strong human
 players do easily.
 
@@ -115,7 +120,7 @@ players do easily.
 with a CTM (4 ticks, 200,144 parameters) in place of the MLP (426,560). It beats the
 raw-board store and the random sketches on `far` cues, but is **0.075 to 0.122 below
 the MLP** (the bar was within 0.05). Its tick-4 code beats its tick-1 code by +0.31
-to +0.41, but the code head was trained on tick 4 only, so that does not show that
+to +0.41 (claim 2, recorded YES with this caveat), but the code head was trained on tick 4 only, so that does not show that
 thinking helps. One training seed.
 
 ## Memory in a language model

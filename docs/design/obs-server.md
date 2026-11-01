@@ -205,8 +205,9 @@ root; `GET /api/v1` (`v1_api.txt`) lists the routes. In short:
 - Every secret at rest is a SHA-256: session cookies, email and `ssh login`
   tokens (on disk, pruned when expired), project and run tokens. zafu and
   passkey challenges are held hashed in memory only (bounded, 5 min).
-- Sessions: `mg_session` cookie, 30 days sliding; `last_seen` is written at
-  most every 10 minutes. State-changing portal requests pass a CSRF check
+- Sessions: `mg_session` cookie, 30 days sliding on the server (the
+  browser's copy lasts 30 days from its last issue: only sign-in and rotation
+  set it, review r22); `last_seen` is written at most every 10 minutes. State-changing portal requests pass a CSRF check
   (`Sec-Fetch-Site` same-origin/none, else `Origin` = the site; no header
   and a cookie = refused).
 - Private projects: `AppState::guard` (401 signed out / 403) in front of

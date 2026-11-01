@@ -58,14 +58,19 @@ pub enum CredKind { ..., External { issuer: Issuer, subject: String } }
 3. **Linking:** an external identity is added to an account only from a signed-in session that proved a
    credential in the last 10 minutes (the r7 rule), on an explicit confirm, with a notice. Proving a
    credential again in a session (any method) gives it a new cookie and ends the old one, so a stolen copy of
-   a stale cookie never becomes fresh (review r21).
+   a stale cookie never becomes fresh (review r21). The new cookie is the same session family and keeps its
+   start time; sign-out (also with a cookie rotated in the last 5 minutes) and revoke end the family, and only a
+   response that issues a cookie sets one (review r22).
 4. **Creation:** only on the explicit "Create an account" choice; counts against the existing per-address and
    per-/48 account limits; the pending identity is held server-side (by a single-use id in its own `__Host-`
    cookie, so a sign-in to confirm it's you does not replace it; review r20), never in a URL. It records the
    account its flow started from: started signed in, only that account may add it (and nobody may create
    with it); started signed out, it may be created, or added by the account that signs in next in this
-   browser, and the web app asks only in the tab that came back from the provider, saying how long ago it
-   was started. Sign-out ends it, and any flow in progress (review r21).
+   browser. It is bound to the tab that came back from the provider: the callback gives that tab a one-time
+   nonce in the fragment, and showing, adding or creating it needs the nonce (review r22). Another sign-in
+   hints at it, with a new nonce, only when that flow was started from the tab as its continuation
+   (`?pending=1`, same-origin, recorded in the flow; not a `next` value). The page says how long ago it was
+   started. Sign-out ends it, and any flow in progress (review r21).
 5. **No retained authority:** the provider's access/refresh tokens are dropped as soon as the identity is read;
    the requested scopes are the minimum (`openid profile` on Hugging Face; no scopes on GitHub, which still
    allows `GET /user`).

@@ -31,6 +31,9 @@
 //! continuation (`?pending=1`, recorded in the flow; review r22, R22-01/02); any other sign-in that
 //! completes in this browser ends it, unless it comes from the tab holding the nonce (a passkey or
 //! zafu sign-in on the create-or-link screen; R23-01). The page says how long ago it was started.
+//! It must be created or added within [`crate::extid::ACT_TTL`] (3 minutes) of the callback, or of a
+//! continuation sign-in from its tab while still live; after that it ends with 410 `ext_stale`
+//! (review r26), well inside the flow's own 10 minutes.
 //! Sign-out ends both the flow and the pending identity (review r21, R21-02).
 //!
 //! All network traffic is the broker's ([`crate::broker`]); this process has no egress.
@@ -115,24 +118,71 @@ fn ticket(st: &AppState) -> Option<(String, (String, f64))> {
 }
 
 /// A new claim ticket for the pending identity `id` (a continuation came back to its tab): the tab's
-/// nonce ends, and the tab claims a new one with the ticket. None if it is gone.
-fn renew_ticket(st: &AppState, id: &str) -> Option<String> {
+/// nonce ends, and the tab claims a new one with the ticket. `Err(false)` if it is gone. A continuation
+/// that comes back after the act window ([`stale`]) does not revive it: it ends, `Err(true)`.
+fn renew_ticket(st: &AppState, id: &str) -> Result<String, bool> {
     // changed in place: a sign-in that ends it meanwhile cannot find it missing (review r24, R24-02)
-    st.auth.update_challenge(id.as_bytes(), |c| {
-        let Challenge::ExtPending(p) = c else { return None };
-        let fresh = ticket(st);
+    let renewed = st.auth.update_challenge(id.as_bytes(), |c| {
+        let Challenge::ExtPending(p) = c else { return Err(false) };
+        if stale(st, p) {
+            return Err(true);
+        }
         p.tab = String::new();
-        p.ticket = fresh.as_ref().map(|(_, k)| k.clone());
-        fresh.map(|(t, _)| t)
-    })?
+        let (t, kept) = ticket(st).ok_or(false)?;
+        p.ticket = Some(kept);
+        p.fresh = modgrad_obs::now_unix();
+        Ok(t)
+    });
+    let r = renewed.unwrap_or(Err(false));
+    if r == Err(true) {
+        end_stale(st, id);
+    }
+    r
+}
+
+/// Past its act window: the callback (or the last continuation from its tab) was more than
+/// `ext_act_ttl` ago (review r26).
+fn stale(st: &AppState, p: &ExtPending) -> bool {
+    modgrad_obs::now_unix() - p.fresh > st.auth.portal.ext_act_ttl
+}
+
+/// End a pending identity that went [`stale`] (it is not taken if a newer one replaced it).
+fn end_stale(st: &AppState, id: &str) {
+    if let Some(Challenge::ExtPending(p)) = st.auth.peek_challenge(id.as_bytes())
+        && stale(st, &p)
+    {
+        st.auth.take_challenge(id.as_bytes());
+    }
+}
+
+/// The answer to create, link (and the screen's own read) past the act window.
+fn stale_error(st: &AppState) -> PortalError {
+    let m = (st.auth.portal.ext_act_ttl / 60.0).ceil().max(1.0) as u64;
+    let span = if m == 1 { "1 minute".to_string() } else { format!("{m} minutes") };
+    perr(StatusCode::GONE, "ext_stale", format!("This login was used in this browser more than {span} ago, so it can no longer be added or used to create an account. Start the sign-in again."))
+}
+
+/// A sign-in from the pending identity's tab (a passkey or zafu continuation) succeeded: the person
+/// is at the tab, so its act window starts again, if it is still live (review r26).
+pub(crate) fn continued(st: &AppState, h: &HeaderMap) {
+    let Some(id) = pending_id(h) else { return };
+    st.auth.update_challenge(id.as_bytes(), |c| {
+        if let Challenge::ExtPending(p) = c
+            && !stale(st, p)
+            && nonce_matches(h, &p.tab)
+        {
+            p.fresh = modgrad_obs::now_unix();
+        }
+    });
 }
 
 /// Does this request come from the tab holding the pending identity's nonce? Then a sign-in it
-/// completes is that identity's continuation (review r23, R23-01).
+/// completes is that identity's continuation (review r23, R23-01). Past its act window it is not:
+/// the sign-in ends it, like any other (review r26).
 pub(crate) fn from_pending_tab(st: &AppState, h: &HeaderMap) -> bool {
     let Some(id) = pending_id(h) else { return false };
     let Some(Challenge::ExtPending(p)) = st.auth.peek_challenge(id.as_bytes()) else { return false };
-    nonce_matches(h, &p.tab)
+    nonce_matches(h, &p.tab) && !stale(st, &p)
 }
 
 /// The header's value hashes to `kept` (a tab nonce, or a ticket); an empty `kept` (nothing issued
@@ -331,8 +381,13 @@ async fn callback(AxState(st): AxState<AppState>, Path(slug): Path<String>, Quer
                     // needed): the page asks for it again, in this tab only, with a new ticket. Any
                     // other sign-in ended it (`finish_core`): it may be someone else's (reviews r22
                     // R22-01, r23 R23-01)
+                    // past its act window it ended instead, and the tab is told so (review r26)
                     let waiting = match continues {
-                        Some(c) if pending_for(&st, &h, Some(&f.account)).is_ok() => renew_ticket(&st, c).map(|n| format!("&ext=pending&n={n}")),
+                        Some(c) if pending_for(&st, &h, Some(&f.account)).is_ok() => match renew_ticket(&st, c) {
+                            Ok(n) => Some(format!("&ext=pending&n={n}")),
+                            Err(true) => Some("&ext_error=ext_stale".to_string()),
+                            Err(false) => None,
+                        },
                         _ => None,
                     };
                     back(&st, &h, &format!("{}{}", flow.dest.fragment(), waiting.unwrap_or_default()), f.cookie.into_iter().chain([clear]).chain(f.clear_pending).collect())
@@ -348,7 +403,7 @@ async fn callback(AxState(st): AxState<AppState>, Path(slug): Path<String>, Quer
                 Err(_) => return failed(&st, &h, "ext_failed"),
             };
             let Some((t, kept)) = ticket(&st) else { return failed(&st, &h, "ext_failed") };
-            let pending = ExtPending { identity, dest: flow.dest, account: flow.account.clone(), started: modgrad_obs::now_unix(), tab: String::new(), ticket: Some(kept) };
+            let pending = ExtPending { identity, dest: flow.dest, account: flow.account.clone(), started: modgrad_obs::now_unix(), fresh: modgrad_obs::now_unix(), tab: String::new(), ticket: Some(kept) };
             if st.auth.put_challenge_for(pid.as_bytes(), Challenge::ExtPending(pending), st.auth.portal.ext_ttl).is_err() {
                 return failed(&st, &h, "ext_failed");
             }
@@ -384,11 +439,17 @@ fn no_pending() -> PortalError {
 /// its nonce ([`NONCE_HEADER`], claimed with the ticket; review r22 R22-02, r23 R23-01; else
 /// [`no_pending`], checked first, R23-02), and one started from an account's session is that
 /// account's only (another account signed in here gets 409 and cannot add it, nor can a signed-out
-/// browser create an account with it; review r21, R21-02).
+/// browser create an account with it; review r21, R21-02). Past its act window (after the nonce
+/// check, so only its tab learns it) it ends, and the answer is 410 `ext_stale` (review r26).
 fn pending_of(st: &AppState, h: &HeaderMap) -> Result<(String, ExtPending), PortalError> {
     let id = pending_id(h).ok_or_else(no_pending)?;
     match st.auth.peek_challenge(id.as_bytes()) {
-        Some(Challenge::ExtPending(p)) if nonce_matches(h, &p.tab) => {}
+        Some(Challenge::ExtPending(p)) if nonce_matches(h, &p.tab) => {
+            if stale(st, &p) {
+                end_stale(st, &id);
+                return Err(stale_error(st));
+            }
+        }
         _ => return Err(no_pending()),
     }
     pending_for(st, h, session(st, h).map(|(a, _)| a).as_deref())

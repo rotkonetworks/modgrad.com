@@ -128,6 +128,9 @@ pub struct PortalConfig {
     /// The claim ticket a pending identity's tab is sent back with lives this long: the page spends
     /// it as it loads (review r23, R23-01; 2 minutes).
     pub ext_ticket_ttl: f64,
+    /// A pending identity is created or added within this long of the callback (or of a
+    /// continuation sign-in from its tab), else it ends (review r26; 3 minutes, [`crate::extid::ACT_TTL`]).
+    pub ext_act_ttl: f64,
     /// Outstanding challenges kept in memory; beyond this new ones are refused.
     pub max_challenges: usize,
     /// `GET /api/v1/me` sends the browser its current session cookie again (a new `Max-Age`) at
@@ -137,7 +140,7 @@ pub struct PortalConfig {
 
 impl Default for PortalConfig {
     fn default() -> Self {
-        PortalConfig { session_days: 30.0, session_max_days: 90.0, seen_every: 600.0, email_ttl: 900.0, ssh_ttl: 600.0, challenge_ttl: 300.0, email_per_address: (3, 900.0), email_per_ip: (10, 3600.0), ext_ttl: crate::extid::FLOW_TTL, ext_ticket_ttl: crate::extid::TICKET_TTL, max_challenges: 100_000, cookie_refresh: 86400.0 }
+        PortalConfig { session_days: 30.0, session_max_days: 90.0, seen_every: 600.0, email_ttl: 900.0, ssh_ttl: 600.0, challenge_ttl: 300.0, email_per_address: (3, 900.0), email_per_ip: (10, 3600.0), ext_ttl: crate::extid::FLOW_TTL, ext_ticket_ttl: crate::extid::TICKET_TTL, ext_act_ttl: crate::extid::ACT_TTL, max_challenges: 100_000, cookie_refresh: 86400.0 }
     }
 }
 

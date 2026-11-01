@@ -8,6 +8,14 @@ use crate::auth::{Issuer, VerifiedIdentity};
 /// A flow, and a pending identity, live this long (design §4.2 and §4.4), seconds.
 pub const FLOW_TTL: f64 = 600.0;
 
+/// A pending identity must be acted on (created, or added to an account) this long after the
+/// provider's answer came back to its tab, or after a continuation sign-in from that tab, seconds
+/// ([`crate::auth::PortalConfig::ext_act_ttl`]; design §4.4, review r26). After that, create and link
+/// answer 410 `ext_stale` and it ends: the person starts the sign-in again. This is the window in
+/// which someone else at the same browser could still use a login left on the create-or-link
+/// screen; [`FLOW_TTL`] stays the limit for the provider round trip itself.
+pub const ACT_TTL: f64 = 180.0;
+
 /// Where a finished sign-in goes (design §4.6): a closed set, carried in the flow, never a URL.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Dest {
@@ -67,8 +75,12 @@ pub struct ExtPending {
     /// it; one started signed out may be created, or added by an account signed in here next
     /// (review r21, R21-02).
     pub account: Option<String>,
-    /// When the provider's answer came back (unix seconds), for "started N minutes ago".
+    /// When the provider's answer came back (unix seconds), for "used in this browser N minutes ago".
     pub started: f64,
+    /// When the person last acted for it in its tab (unix seconds): the callback, then a continuation
+    /// sign-in from that tab while it was still live. Create and link need it within
+    /// [`ACT_TTL`] (review r26).
+    pub fresh: f64,
     /// The hash of the tab nonce: showing, adding and creating need it (review r22, R22-02). It is
     /// never in a URL: the tab that came back from the provider gets it in exchange for [`Self::ticket`]
     /// (review r23, R23-01). Empty until then.
@@ -84,7 +96,7 @@ pub struct ExtPending {
 pub const TICKET_TTL: f64 = 120.0;
 
 /// Why a callback failed, as a closed set of codes for the fragment (never free text).
-pub const ERR_CODES: &[&str] = &["ext_denied", "ext_failed", "ext_expired", "ext_taken", "ext_reauth", "ext_limit", "ext_other_session"];
+pub const ERR_CODES: &[&str] = &["ext_denied", "ext_failed", "ext_expired", "ext_taken", "ext_reauth", "ext_limit", "ext_other_session", "ext_stale"];
 
 /// The app's handle on the broker: which providers it serves (asked once a minute at most, so
 /// `/auth/methods` never waits on it per request) and the client to call it with.

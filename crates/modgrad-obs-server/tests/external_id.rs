@@ -1603,3 +1603,114 @@ async fn a_refused_link_keeps_the_pending_identity() {
     let g = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
     assert_eq!(g.status, StatusCode::OK, "the tab still holds it: {}", g.body);
 }
+
+// ---------------------------------------------------------------- review r26
+
+#[tokio::test]
+async fn a_pending_identity_must_be_acted_on_within_its_window() {
+    // r26: the window in which someone else at the same browser can still use a login left on the
+    // create-or-link screen is 3 minutes from the callback, not the flow's 10
+    assert_eq!(PortalConfig::default().ext_act_ttl, 180.0);
+    assert!(PortalConfig::default().ext_act_ttl < PortalConfig::default().ext_ttl);
+    let t = setup("r26-act", PortalConfig { ext_act_ttl: 1.0, ..Default::default() }, Some(&|_| {})).await;
+    // the provider round trip itself is not bound by it (the flow keeps its 10 minutes)
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(c.location().ends_with("#view=login&ext=pending"), "{}", c.location());
+    let pf = pend(&t, &c).await;
+    assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await.status, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    // signed out: Create says to start again, and nothing is created
+    let r = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::GONE, json!("ext_stale")), "{}", r.body);
+    let msg = r.json()["error"].as_str().unwrap_or_default().to_string();
+    assert!(msg.contains("more than 1 minute ago") && msg.contains("Start the sign-in again"), "{msg}");
+    assert!(r.set("mg_session").is_none() && t.auth.holder_of(&modgrad_obs_server::auth::CredKind::External { issuer: Issuer::GitHub, subject: "4242".into(), display: None }).is_none());
+    // and it has ended: its tab finds nothing now
+    let g = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!((g.status, g.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")));
+    // signed in: Add says the same, and nothing is added; the screen's own read says so first
+    let (s, acct) = email_session(&t, "me@example.org", None).await;
+    let (f, q) = flow(&t, "hf", "?next=account", R { session: Some(&s), ..Default::default() }).await;
+    let c = cb(&t, "hf", &q, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    let g = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!((g.status, g.json()["code"].clone()), (StatusCode::GONE, json!("ext_stale")), "{}", g.body);
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "already ended by the read: {}", r.body);
+    assert!(t.auth.holder_of(&hf_cred("hf-sub-1")).is_none() && t.auth.account(&acct).unwrap().creds.len() == 1);
+    // without the tab's nonce the answer is still the one 404: staleness is told to its tab only
+    let (f, q) = flow(&t, "hf", "?next=account", R { session: Some(&s), ..Default::default() }).await;
+    let c = cb(&t, "hf", &q, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    let x = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(cookie_only(&pf)), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!((x.status, x.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")));
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::GONE, json!("ext_stale")), "{}", r.body);
+    assert!(t.auth.holder_of(&hf_cred("hf-sub-1")).is_none());
+}
+
+#[tokio::test]
+async fn a_continuation_from_its_tab_restarts_the_window_only_while_it_is_live() {
+    // r26: "sign in another way" from the tab (here an email link used in it; passkey and zafu go the
+    // same way) shows the person is there, so the window starts again; after the window it does not
+    // revive the login, it ends it like any other sign-in
+    let t = setup("r26-cont", PortalConfig { ext_act_ttl: 3.0, ..Default::default() }, Some(&|_| {})).await;
+    let (s, acct) = email_session(&t, "owner@example.org", None).await;
+    let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&s), ..Default::default() }, Value::Null).await;
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+    let e = email_sign_in(&t, "owner@example.org", R { pending: Some(&pf), ..Default::default() }).await;
+    assert_eq!((e.status, e.set(PENDING)), (StatusCode::OK, None), "{}", e.body);
+    let ns = e.set("mg_session").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+    // 3.6 s after the callback, 1.8 s after the continuation
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&ns), pending: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(t.auth.account(&acct).unwrap().creds.len(), 2);
+    let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&ns), ..Default::default() }, Value::Null).await;
+    // after the window: the same sign-in from the tab ends it
+    t.fake.set(|k| k.gh_id = 5150);
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3300)).await;
+    let e = email_sign_in(&t, "owner@example.org", R { pending: Some(&pf), ..Default::default() }).await;
+    assert_eq!((e.status, e.set(PENDING).as_deref()), (StatusCode::OK, Some("")), "{}", e.body);
+    let ns = e.set("mg_session").unwrap();
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&ns), pending: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    assert_eq!(t.auth.account(&acct).unwrap().creds.len(), 2, "nothing was added");
+    let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&ns), ..Default::default() }, Value::Null).await;
+    // a provider continuation (`pending=1`) within the window renews it; after it, the tab is told
+    // the login ended for that reason (`ext_error=ext_stale`) and gets no new ticket
+    let (_, hf_acct) = sign_up_with_hf(&t).await;
+    for (wait, live) in [(0u64, true), (3300, false)] {
+        t.fake.set(|k| k.gh_id = 6000 + wait);
+        let (f, q) = flow(&t, "github", "", R::default()).await;
+        let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+        let pf = pend(&t, &c).await;
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+        let (f, q) = flow(&t, "hf", "?next=account&pending=1", R { pending: Some(&pf), ..Default::default() }).await;
+        let c = cb(&t, "hf", &q, R { flow: Some(&f), pending: Some(&pf), ..Default::default() }).await;
+        let s = c.set("mg_session").expect("signed in with Hugging Face");
+        if live {
+            assert!(c.location().ends_with("#view=account&ext=pending"), "{}", c.location());
+            let pf = renewed(&t, &pf, &c).await;
+            let r = call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&s), pending: Some(&pf), ..Default::default() }, Value::Null).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        } else {
+            assert!(c.location().ends_with("#view=account&ext_error=ext_stale"), "{}", c.location());
+            assert!(c.nonce().is_none(), "no new ticket");
+            let r = call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&s), pending: Some(&pf), ..Default::default() }, Value::Null).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+        }
+        let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&s), ..Default::default() }, Value::Null).await;
+    }
+    assert_eq!(t.auth.account(&hf_acct).unwrap().creds.len(), 2, "only the live continuation added its login");
+}

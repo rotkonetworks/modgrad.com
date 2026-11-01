@@ -595,6 +595,10 @@ pub(crate) fn finish_core(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo
 fn finish(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, current: Option<(String, String)>, kind: CredKind) -> PResult {
     let continues = crate::extroutes::from_pending_tab(st, h);
     let f = finish_core(st, h, peer, current, kind, true, continues)?;
+    if continues {
+        // the person is at that tab: its act window starts again (review r26)
+        crate::extroutes::continued(st, h);
+    }
     let mut r = json_status(StatusCode::OK, json!({ "account": { "id": f.account, "created": f.created_at }, "linked": f.linked, "created": f.created }));
     if let Some(c) = f.cookie {
         r.headers_mut().insert(header::SET_COOKIE, c);

@@ -51,8 +51,10 @@ function friendly(status: number, code: string, server: string, retryAfter: stri
 
 // ------------------------------------------------------------------ transport (swappable)
 export interface Reply { status: number; body: unknown; retryAfter: string | null }
-export type Transport = (method: string, path: string, body?: unknown, headers?: Record<string, string>) => Promise<Reply>;
-const fetchTransport: Transport = async (method, path, body, extra) => {
+/** `keepalive`: the request outlives the page (sent as the page is left or reloads; review r27) */
+export interface CallOpts { keepalive?: boolean }
+export type Transport = (method: string, path: string, body?: unknown, headers?: Record<string, string>, opts?: CallOpts) => Promise<Reply>;
+const fetchTransport: Transport = async (method, path, body, extra, opts) => {
   let r: Response;
   try {
     const headers: Record<string, string> = { ...(extra ?? {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) };
@@ -61,6 +63,7 @@ const fetchTransport: Transport = async (method, path, body, extra) => {
       headers: Object.keys(headers).length ? headers : undefined,
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: 'same-origin',
+      keepalive: !!opts?.keepalive,
     });
   } catch { return { status: 0, body: null, retryAfter: null }; }
   let parsed: unknown = null;
@@ -97,9 +100,9 @@ export const onReauth = (fn: () => void): void => { reauthHooks.push(fn); };
 let tabNonce: () => string = () => '';
 export const useTabNonce = (f: () => string): void => { tabNonce = f; };
 
-async function call<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
+async function call<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>, opts?: CallOpts): Promise<T> {
   const n = tabNonce();
-  const r = await impl.transport(method, path, body, n ? { [EXT_NONCE_HEADER]: n, ...(headers ?? {}) } : headers);
+  const r = await impl.transport(method, path, body, n ? { [EXT_NONCE_HEADER]: n, ...(headers ?? {}) } : headers, opts);
   if (r.status >= 200 && r.status < 300) return r.body as T;
   const b = (r.body && typeof r.body === 'object' ? r.body : {}) as { error?: string; code?: string };
   const code = b.code || (r.status === 401 ? 'signed_out' : r.status === 429 ? 'rate_limited' : '');
@@ -167,7 +170,11 @@ export const api = {
   extPending: (nonce: string) => call<ExtPending>('GET', 'auth/ext/pending', undefined, { [EXT_NONCE_HEADER]: nonce }),
   extCreate: (nonce: string) => call<SignedIn>('POST', 'auth/ext/create', undefined, { [EXT_NONCE_HEADER]: nonce }),
   extLink: (nonce: string) => call<SignedIn>('POST', 'auth/ext/link', undefined, { [EXT_NONCE_HEADER]: nonce }),
-  extCancel: () => call<void>('DELETE', 'auth/ext/pending'),
+  // a provider sign-in from that tab continues it only with a one-use token the tab gets for its nonce
+  // just before it navigates (`start?pending=<token>`; review r27, R27-01)
+  extContinue: (nonce: string) => call<{ token: string }>('POST', 'auth/ext/pending/continue', undefined, { [EXT_NONCE_HEADER]: nonce }),
+  // keepalive: sent as the page is left (an in-app move that reloads the page, review r27)
+  extCancel: () => call<void>('DELETE', 'auth/ext/pending', undefined, undefined, { keepalive: true }),
   profile: (handle: string) => call<Profile>('GET', 'u/' + encodeURIComponent(handle)),
 };
 

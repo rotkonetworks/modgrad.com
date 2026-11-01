@@ -6,7 +6,7 @@
 // else reads it.
 import { createEffect, createSignal, on } from 'solid-js';
 import { api, onReauth, onSignedOut, useLayers, useTabNonce, ApiError, type ExtPending, type Me, type Methods, type SignedIn } from '@/logic/account';
-import { hash, setHash } from '@/lib/hash';
+import { hash, parseHash, setHash } from '@/lib/hash';
 import { serverURL } from '@/lib/base';
 import { showToast } from '@/stores/ui';
 import { ssGet, ssSet } from '@/lib/storage';
@@ -23,6 +23,7 @@ let pendingToken: { kind: 'email' | 'ssh'; token: string } | null = null;
 /** run once, synchronously, before the app reads the URL */
 export function takeEntry(): void {
   takeExt();
+  extLoadedAt = place();
   const m = location.hash.match(/^#(email|ssh)=([A-Za-z0-9_-]{8,200})$/);
   if (m) pendingToken = { kind: m[1] as 'email' | 'ssh', token: m[2] };
   const p = location.pathname.match(/^(.*\/)(login|account)\/?$/);
@@ -31,6 +32,7 @@ export function takeEntry(): void {
   const path = p ? p[1] : location.pathname;
   history.replaceState(null, '', path + location.search + '#view=' + view);
   setHash({ run: null, project: null, board: null, panel: null, view });
+  extLoadedAt = place();
 }
 
 // ------------------------------------------------------------------ Hugging Face / GitHub (design obs-external-identity)
@@ -59,7 +61,9 @@ const [extPending, setExtPending] = createSignal<ExtPending | null>(null);
 // for another view of the app (same document) ends it too (review r26, R26-01). The server shows, adds or creates the login only with it. A link to
 // #…&ext=pending, a URL from the browser's history (its ticket is spent) or another tab has no nonce: on a
 // shared browser the waiting login may be someone else's (reviews r21 R21-02, r22 R22-01/02, r23 R23-01).
-// A provider continuation comes back with a new ticket; a passkey or zafu one stays in the page.
+// A provider continuation comes back with a new ticket; a passkey or zafu one stays in the page. A provider
+// sign-in from this tab is that continuation only if it starts with a one-use token the tab got for its
+// nonce just before (extContinueTo; review r27, R27-01): another tab of the browser cannot get one.
 // sessionStorage keeps only the fact that a login waited in this tab, and its provider's name once known
 // (no secret), so that a reloaded or restored tab says the sign-in was interrupted instead of showing
 // nothing, and a provider error during "sign in another way" says which login must be started again.
@@ -118,8 +122,14 @@ function extStale(e: unknown): boolean {
 useTabNonce(extNonce);
 /** the ticket from this page load's fragment, in memory only until it is claimed */
 let extTicket = '';
+/** where this document loaded (view, project, board, profile), taken as it loads, before the claim */
+let extLoadedAt = '';
+const place = (): string => { const h = parseHash(); return [h.view ?? '', h.project ?? '', h.board ?? '', h.user ?? ''].join('|'); };
 /** trade this load's ticket for the tab's nonce (once; a spent or expired ticket claims nothing). A tab
- *  where a login waited that comes back without a ticket (reloaded, restored) lost it: say so, and end it */
+ *  where a login waited that comes back without a ticket (reloaded, restored) lost it: say so, and end it.
+ *  If the person left for another view of the app while the claim was on its way, the leave rule
+ *  (endExtOnLeavingPortal) found no nonce to end yet: a claim that lands on a view other than the sign-in,
+ *  the account page or the place the page loaded on ends the login the same way (review r27) */
 async function claimExt(): Promise<void> {
   const t = extTicket; extTicket = '';
   if (!t) {
@@ -130,6 +140,7 @@ async function claimExt(): Promise<void> {
     const n = (await api.extClaim(t)).nonce;
     if (NONCE.test(n)) { tabNonce = n; ssSet(EXT_TAB_KEY, '1'); }
   } catch { /* spent, expired or not ours: nothing waits for this tab */ }
+  if (tabNonce && !portalView() && place() !== extLoadedAt) await interruptExt();
 }
 const CLAIM_KEY = 'obs-claim-intent';
 /** the anonymous project the person is signing in to keep (survives the round trip to the provider in this tab) */
@@ -181,10 +192,27 @@ export const extAge = (p: ExtPending): string => {
   return m < 1 ? 'just now' : m === 1 ? '1 minute ago' : `${m} minutes ago`;
 };
 /** the start link for a provider; `next` is one of the server's fixed names (account, login, board:<anon project>).
- *  From the tab holding a waiting login (its create-or-link screen, the account page's "Confirm"), the flow is its
- *  continuation (`pending=1`): coming back, this tab is told the login still waits, with a new nonce (review r22, R22-01). */
+ *  A plain sign-in: opened anywhere but through `extContinueTo`, it ends a login waiting in this browser. */
 export const extStartURL = (provider: string, next: string): string =>
-  serverURL() + '/auth/ext/' + provider + '/start?next=' + encodeURIComponent(next) + (extInThisTab() && extPending() ? '&pending=1' : '');
+  serverURL() + '/auth/ext/' + provider + '/start?next=' + encodeURIComponent(next);
+/** does a provider sign-in from this tab continue the login waiting here (its create-or-link screen, the
+ *  account page's "Confirm")? Then the button goes through `extContinueTo`. */
+export const extContinues = (): boolean => extInThisTab() && !!extPending();
+/** go to the provider as the waiting login's continuation: trade this tab's nonce for a one-use token
+ *  (it lives a minute) and start with `pending=<token>`; coming back, this tab is told the login still
+ *  waits, with a new ticket (reviews r22 R22-01, r27 R27-01). Past its few minutes the server's message
+ *  is shown and nothing is started; if the nonce no longer finds it, a plain sign-in. */
+export async function extContinueTo(provider: string, next: string): Promise<void> {
+  let url = extStartURL(provider, next);
+  try {
+    const { token } = await api.extContinue(extNonce());
+    if (NONCE.test(token)) url += '&pending=' + token;
+  } catch (e) {
+    if (extStale(e)) return;
+    setExtPending(null); forgetExtTab();
+  }
+  location.assign(url);
+}
 /** claim the anonymous project the person signed in to keep, if this tab holds its token */
 export async function runClaimIntent(): Promise<void> {
   const project = claimIntent();

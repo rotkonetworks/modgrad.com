@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sign in with Hugging Face / GitHub in a real browser: the shared-browser cases of reviews r22 to r26
 (docs/design/review-r22.md R22-01/02, review-r23.md R23-01/04 and the account page's "Confirm
-it's you", review-r24.md R24-01/05/06, review-r25.md R25-01/04, review-r26.md R26-01), driven over the Chrome DevTools Protocol against the real
+it's you", review-r24.md R24-01/05/06, review-r25.md R25-01/04, review-r26.md R26-01, review-r27.md R27-01), driven over the Chrome DevTools Protocol against the real
 server, the real web app and a fake provider. Exits non-zero if any check fails.
 
 Run (ports 19310-19313; everything stays on this machine):
@@ -15,7 +15,7 @@ Run (ports 19310-19313; everything stays on this machine):
     chromium --headless=new --disable-extensions --remote-debugging-port=19310 --user-data-dir=$D/profile about:blank &
     python3 scripts/obs_ext_browser.py all
     # or one scenario: legit, shared, planted, history, planted_own, reload, methods_down, restore,
-    # bfcache, denied, leave
+    # bfcache, denied, leave, othertab
 
 Then stop the three processes (by their PIDs) and remove $D. Each run needs a fresh server root
 and browser profile: the fake provider has one Hugging Face identity ("alice", subject "hf-sub-1")
@@ -37,7 +37,14 @@ OBS_IDP (http://127.0.0.1:19312).
 
 `leave` leaves the create-or-link screen for another view of the app in the same document (a header
 tab, then "sign in"; a pushed hash, then Back) and checks that the login ended; and that a provider
-continuation landing on the board it keeps (`next=board:anon-…`) keeps it (review r26, R26-01).
+continuation landing on the board it keeps (`next=board:anon-…`) keeps it (review r26, R26-01). And (r27)
+that a move to another view while the page's claim is still on its way ends the login when the claim lands.
+
+`othertab` is the r27 chain (R27-01): the victim's first-time GitHub login waits and the victim closes the
+tab; another tab of the same browser (no nonce) navigates to `start?next=account&pending=1`, and to the same
+with a made-up token, and signs in with the account's own Hugging Face. It must land with no prompt and no
+nonce, the waiting login must have ended, and nothing must be added. `legit` checks that the real
+continuation starts with a one-use token (`pending=<43 chars>`).
 
 The tab nonce lives in the page's memory only (r24); the checks read it off the `X-Mg-Ext-Nonce`
 header of the app's own `/api/v1/auth/methods` call, which every page load makes.
@@ -46,6 +53,7 @@ Env: OBS_CDP_PORT (19310), OBS_APP (http://localhost:19311), OBS_IDP (http://127
 OBS_CHROMIUM (chromium), OBS_RESTORE_CDP_PORT (19313).
 """
 import asyncio
+import base64
 import itertools
 import json
 import os
@@ -71,6 +79,10 @@ INTERRUPTED = "This sign-in was interrupted"
 USED = "in this browser. If that was not you"  # the age line on every create or add screen (review r26)
 _ids = itertools.count(1)
 failures = []
+# the client address new tabs claim (X-Real-IP, believed from loopback), if set: the server allows 30
+# sign-in starts per address per 10 minutes, and `all` makes more than that; the limit is not what a
+# scenario run under it tests
+as_address = None
 
 
 def check(ok, what):
@@ -98,6 +110,8 @@ class Tab:
         await tab.cmd("Page.enable")
         await tab.cmd("Runtime.enable")
         await tab.cmd("Network.enable")
+        if as_address:
+            await tab.cmd("Network.setExtraHTTPHeaders", headers={"X-Real-IP": as_address})
         return tab
 
     async def cmd(self, method, **params):
@@ -219,7 +233,13 @@ async def legit():
     check(await t.js("(()=>{const b=document.querySelector('.createlink bdi.extname');return !!b&&b.textContent===%s&&getComputedStyle(b).overflowWrap==='anywhere'})()" % json.dumps(GH)),
           "legit: the provider's name and id are their own <bdi>, wrapped anywhere")
     await t.click("Sign in another way", 1)
+    t.events.clear()
     check(await t.click("Continue with Hugging Face", 4), "legit: the screen offers Hugging Face")
+    await t.drain()
+    starts = [urllib.parse.urlsplit(m["params"]["request"]["url"]) for m in t.events
+              if m["method"] == "Network.requestWillBeSent" and "/auth/ext/hf/start" in m["params"]["request"]["url"]]
+    tok = [urllib.parse.parse_qs(u.query).get("pending", [""])[0] for u in starts]
+    check(len(tok) == 1 and len(tok[0]) == 43, f"legit: the continuation starts with a one-use token, not pending=1 (r27; {tok})")
     await t.nav(APP + "/#view=account", 3)
     txt = await t.text()
     check(f"Add the GitHub login {GH} to this account?" in txt, "legit: back signed in, asked to add the GitHub login (name and id)")
@@ -557,6 +577,35 @@ async def leave():
     check("view=login" in (await t.js("location.href") or ""), "leave hash: Back is on the sign-in again")
     await check_interrupted(t, nonce, "leave hash")
     await t.close()
+    # (r27) leaving before the page's claim is answered: the claim lands on another view, where the leave
+    # rule had no nonce to end yet; the page ends the login when the claim lands
+    t = await Tab.new()
+    await t.nav(APP + "/#view=login", 2)
+    await t.js("fetch('/api/v1/auth/logout',{method:'POST'})")
+    await t.cmd("Fetch.enable", patterns=[{"urlPattern": APP + "/api/v1/auth/ext/pending/claim*", "requestStage": "Response"}])
+    t.events.clear()
+    await t.js("location.href='/auth/ext/github/start'")
+    await t.pause(3)
+    held = [m for m in t.events if m["method"] == "Fetch.requestPaused"]
+    check(len(held) == 1, f"leave pre-claim: the page's claim is held ({len(held)})")
+    nonce = None
+    if held:
+        await t.js("location.hash='#view=runs'")
+        await t.pause(0.5)
+        rid = held[0]["params"]["requestId"]
+        b = await t.cmd("Fetch.getResponseBody", requestId=rid)
+        raw = base64.b64decode(b["body"]).decode() if b.get("base64Encoded") else b["body"]
+        nonce = json.loads(raw).get("nonce")
+        t.events.remove(held[0])
+        await t.cmd("Fetch.continueResponse", requestId=rid)
+    await t.cmd("Fetch.disable")
+    await t.pause(2)
+    check(len(nonce or "") == 43 and await pending_status(t, nonce) == 404, "leave pre-claim: the claim landed on another view and the login ended")
+    await t.js("location.hash='#view=login'")
+    await t.pause(1.5)
+    txt = await t.text()
+    check(INTERRUPTED in txt and "Create an account" not in txt, "leave pre-claim: the sign-in says interrupted, no Create")
+    await t.close()
     # the provider continuation landing on the board it keeps (`next=board:anon-…`) keeps the login
     await legit_signin_hf()
     t = await Tab.new()
@@ -582,6 +631,45 @@ async def leave():
     await t.js("sessionStorage.removeItem('obs-claim-intent')")
     await t.js("fetch('/api/v1/auth/logout',{method:'POST'})")
     await t.close()
+
+
+async def othertab():
+    """R27-01: the provider continuation was bound to the browser, not the tab: any page of the app in the
+    same browser that navigated to `start?pending=1` took the waiting login (also after its tab was closed),
+    got a new nonce and could add it to its own account. Now the start needs a one-use token only the tab
+    holding the nonce can get: the other tab's sign-in is a plain one, which ends the waiting login."""
+    global as_address
+    as_address = "10.27.0.1"  # past the per-address start limit `all` has used up (one browser all the same)
+    try:
+        await othertab_run()
+    finally:
+        as_address = None
+
+
+async def othertab_run():
+    await legit_signin_hf()  # the Hugging Face login has an account (Mallory's, here)
+    for how, pending in (("flag", "1"), ("made-up token", "A" * 43)):
+        what = f"othertab {how}"
+        v = await Tab.new()
+        vn = await first_github(v)
+        await v.close()  # the victim closes the tab: nothing is sent
+        await asyncio.sleep(1)
+        m = await Tab.new(APP + "/")
+        await m.pause(2.5)
+        check(not await m.marker() and "Create an account" not in await m.text(), f"{what}: the new tab holds no nonce and offers no Create")
+        st = await m.js("fetch('/api/v1/auth/ext/pending/continue',{method:'POST'}).then(r=>r.status)")
+        check(st == 404, f"{what}: no continuation token without the nonce ({st})")
+        check(await pending_status(m, vn) == 200, f"{what}: the victim's login still waits, its nonce works")
+        await m.js(f"location.assign('/auth/ext/hf/start?next=account&pending={pending}')")
+        await m.pause(4)
+        url = await m.js("location.href") or ""
+        txt = await m.text()
+        check(url.endswith("/#view=account") and not await m.marker(), f"{what}: back signed in on the account page, no nonce ({url})")
+        check("Add the GitHub login" not in txt and "Add it" not in txt, f"{what}: not asked to add the GitHub login")
+        check(await pending_status(m, vn) == 404, f"{what}: the plain sign-in ended the waiting login")
+        check(await creds(m) == [["huggingface", HF]], f"{what}: nothing was added")
+        await m.js("fetch('/api/v1/auth/logout',{method:'POST'})")
+        await m.close()
 
 
 def start_chromium(profile, *extra):
@@ -656,12 +744,13 @@ async def all_():
     await bfcache()
     await denied()
     await leave()
+    await othertab()
 
 
 if __name__ == "__main__":
     name = sys.argv[1] if len(sys.argv) > 1 else "all"
     asyncio.run({"legit": legit, "shared": shared, "planted": planted, "history": history, "planted_own": planted_own,
-                 "reload": reload, "methods_down": methods_down, "restore": restore, "bfcache": bfcache, "denied": denied, "leave": leave,
+                 "reload": reload, "methods_down": methods_down, "restore": restore, "bfcache": bfcache, "denied": denied, "leave": leave, "othertab": othertab,
                  "all": all_}[name]())
     print(f"{len(failures)} failed" if failures else "all checks passed")
     sys.exit(1 if failures else 0)

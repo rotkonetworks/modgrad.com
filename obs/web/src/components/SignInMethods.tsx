@@ -3,7 +3,7 @@
 import { createSignal, onMount, Show } from 'solid-js';
 import { api, passkeyLogin, passkeyRegister, webauthn, zafu, zafuLogin } from '@/logic/account';
 import type { ZafuHandle } from '@/logic/zafu';
-import { accountId, extStartURL, methods, signedIn } from '@/stores/account';
+import { accountId, extContinues, extContinueTo, extStartURL, methods, signedIn } from '@/stores/account';
 import { CopyLine, Msg, useAction } from '@/components/PortalBits';
 
 export function EmailMethod() {
@@ -109,11 +109,23 @@ export const externalMethods = () => methods()?.external ?? [];
 export const externalMethod = (id: string) => externalMethods().find((m) => m.id === id);
 
 /** "Continue with Hugging Face" / "Continue with GitHub": a real navigation (the browser leaves for the provider and comes back);
- *  `next` is one of the server's fixed names. Nothing is shown for a provider the server does not offer. */
+ *  `next` is one of the server's fixed names. Nothing is shown for a provider the server does not offer. In the tab
+ *  holding a waiting login it is that login's continuation: the click asks for a one-use token first (once, however
+ *  often it is clicked), then goes (review r27, R27-01); the link itself, opened elsewhere, is a plain sign-in. */
 export function ExternalButton(props: { id: string; next: string; primary?: boolean; verb?: string }) {
+  // a second click while the token is on its way would replace it under the first navigation
+  let going = false;
+  const go = (e: MouseEvent, id: string) => {
+    // a new tab or window (modifier, middle button) is another tab: a plain sign-in
+    if (!extContinues() || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    if (going) return;
+    going = true;
+    extContinueTo(id, props.next).catch(() => { going = false; });
+  };
   return (
     <Show when={externalMethod(props.id)}>{(m) => (
-      <a class={'btnlink ext' + (props.primary ? ' pri big' : '')} href={extStartURL(m().id, props.next)}
+      <a class={'btnlink ext' + (props.primary ? ' pri big' : '')} href={extStartURL(m().id, props.next)} onClick={(e) => go(e, m().id)}
         title={`go to ${m().title} to confirm it is you, then come back`} aria-label={`${props.verb ?? 'Continue'} with ${m().title}`}>{props.verb ?? 'Continue'} with {m().title}</a>
     )}</Show>
   );

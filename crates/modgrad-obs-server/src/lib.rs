@@ -22,6 +22,7 @@ pub mod broker;
 #[cfg(feature = "idp-broker")]
 pub mod idp;
 pub mod error;
+pub mod explore;
 pub mod extid;
 pub mod extroutes;
 pub mod files;

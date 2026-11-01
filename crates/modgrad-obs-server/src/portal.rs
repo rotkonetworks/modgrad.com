@@ -1008,7 +1008,7 @@ async fn me(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
         .into_iter()
         .map(|(name, o)| {
             let (runs, last) = project_stats(&st, &name);
-            json!({ "name": name, "visibility": o.visibility.as_str(), "runs": runs, "last_unix": last, "anon": name.starts_with(crate::auth::ANON_PREFIX), "expires": Value::Null, "created": o.created, "bytes": st.auth.quota.project_bytes(&name) })
+            json!({ "name": name, "visibility": o.visibility.as_str(), "description": o.description, "runs": runs, "last_unix": last, "anon": name.starts_with(crate::auth::ANON_PREFIX), "expires": Value::Null, "created": o.created, "bytes": st.auth.quota.project_bytes(&name) })
         })
         .collect();
     let small = st.auth.quota.small_account(&a);
@@ -1073,6 +1073,7 @@ async fn delete_me(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PR
         }
     }
     st.auth.delete_account(&account)?;
+    st.explore.clear();
     let mut r = StatusCode::NO_CONTENT.into_response();
     r.headers_mut().insert(header::SET_COOKIE, set_cookie(&st, &h, "", 0));
     Ok(r)
@@ -1148,7 +1149,7 @@ async fn profile(AxState(st): AxState<AppState>, Path(handle): Path<String>) -> 
         .filter(|(_, o)| o.visibility == Visibility::Public)
         .map(|(name, o)| {
             let (runs, last) = project_stats(&st, &name);
-            json!({ "name": name, "runs": runs, "last_unix": last, "created": o.created })
+            json!({ "name": name, "description": o.description, "runs": runs, "last_unix": last, "created": o.created })
         })
         .collect();
     Ok(axum::Json(json!({ "handle": a.handle, "since": a.created, "projects": projects })).into_response())
@@ -1158,12 +1159,28 @@ async fn patch_project(AxState(st): AxState<AppState>, Path(name): Path<String>,
     // making a private project public is not for a stale cookie (review r8)
     let (account, _) = need_fresh(&st, &h)?;
     let v = body(&b)?;
-    if v.get("visibility").is_none() {
-        return Err(bad("visibility is required"));
+    let (vis_in, desc_in) = (v.get("visibility"), v.get("description"));
+    if vis_in.is_none() && desc_in.is_none() {
+        return Err(bad("send visibility (\"private\" or \"public\") and/or description (a string, or null to remove it)"));
     }
-    let vis = visibility(&v, Visibility::Private)?;
-    st.auth.set_visibility(&account, &name, vis)?;
-    Ok(axum::Json(json!({ "name": name, "visibility": vis.as_str() })).into_response())
+    // both are checked before either is changed
+    let desc = match desc_in {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(t)) => Some(Some(crate::account::valid_description(t).map_err(bad)?.unwrap_or_default())),
+        Some(_) => return Err(bad("description is a string or null")),
+    };
+    let vis = vis_in.map(|_| visibility(&v, Visibility::Private)).transpose()?;
+    if let Some(vis) = vis {
+        st.auth.set_visibility(&account, &name, vis)?;
+    }
+    if let Some(d) = &desc {
+        st.auth.set_description(&account, &name, d.as_deref())?;
+    }
+    // Explore shows the change at once
+    st.explore.clear();
+    let o = st.auth.owned(&name).ok_or_else(|| perr(StatusCode::NOT_FOUND, "not_found", "project not found"))?;
+    Ok(axum::Json(json!({ "name": name, "visibility": o.visibility.as_str(), "description": o.description })).into_response())
 }
 
 /// `POST /api/v1/claim/peek {token}`: the anonymous project a claim link's `obsc_…` token, or an

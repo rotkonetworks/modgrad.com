@@ -807,7 +807,7 @@ impl Auth {
         if db.owned.values().filter(|o| o.owner == account).count() >= MAX_PROJECTS_PER_ACCOUNT {
             return Err(AccountError::Forbidden(format!("an account holds at most {MAX_PROJECTS_PER_ACCOUNT} projects")));
         }
-        db.owned.insert(name.into(), Owned { owner: account.into(), visibility, created: Self::now() });
+        db.owned.insert(name.into(), Owned { owner: account.into(), visibility, created: Self::now(), description: None });
         self.persist(&mut db).map_err(store)
     }
 
@@ -821,6 +821,39 @@ impl Auth {
         // only once the owner's change stands (review r4b: anyone could void any project's URLs)
         crate::files::bump_epoch(name);
         Ok(())
+    }
+
+    /// Set (or clear, with None or an empty text) the description of one of the account's projects.
+    /// The text is checked by [`valid_description`]; what is stored is what it returns.
+    pub fn set_description(&self, account: &str, name: &str, text: Option<&str>) -> Result<Option<String>, AccountError> {
+        let d = match text {
+            Some(t) => valid_description(t).map_err(AccountError::BadName)?,
+            None => None,
+        };
+        let mut db = self.db.write().unwrap();
+        match db.owned.get_mut(name) {
+            Some(o) if o.owner == account => o.description = d.clone(),
+            _ => return Err(AccountError::NotFound("project")),
+        }
+        self.persist(&mut db).map_err(store)?;
+        Ok(d)
+    }
+
+    /// What Explore may list, under one read of the store: owned projects that are public, whose
+    /// owner account exists and has signed in on the web (not an SSH key's automatic account), and
+    /// whose name is not an anonymous one (`anon-…`: an SSH key's project starts public, and an
+    /// anonymous board is listed only by its URL, as `/api/index` does). Each as (name, owner's
+    /// handle, description); never the owner's account id.
+    pub fn explore_projects(&self) -> Vec<(String, Option<String>, Option<String>)> {
+        let db = self.db.read().unwrap();
+        db.owned
+            .iter()
+            .filter(|(name, o)| o.visibility == Visibility::Public && !name.starts_with(ANON_PREFIX))
+            .filter_map(|(name, o)| {
+                let a = db.accounts.get(&o.owner).filter(|a| !a.auto)?;
+                Some((name.clone(), a.handle.clone(), o.description.clone()))
+            })
+            .collect()
     }
 
     /// Make an `anon-…` project the account's: `token` is a project token
@@ -845,7 +878,7 @@ impl Auth {
             Some(_) => return Err(AccountError::AlreadyOwned(format!("{project} already belongs to an account (an SSH key's project is claimed with `ssh <server> login`)"))),
             None => {}
         }
-        db.owned.insert(project.into(), Owned { owner: account.into(), visibility: Visibility::Private, created: now });
+        db.owned.insert(project.into(), Owned { owner: account.into(), visibility: Visibility::Private, created: now, description: None });
         // tokens issued while it was anonymous keep their expiry (they may have been shared while
         // the project was unlisted-but-open; review r3b): the owner mints lasting ones; the
         // claim links are spent
@@ -967,6 +1000,24 @@ pub const MAX_PROJECTS_PER_ACCOUNT: usize = 50;
 /// Handles that would read as something they are not.
 const RESERVED_HANDLES: &[&str] = &["admin", "administrator", "anon", "api", "app", "account", "auth", "help", "login", "logout", "me", "modgrad", "null", "official", "root", "security", "settings", "signin", "signup", "staff", "support", "system", "u", "www"];
 
+/// Characters a project description may have.
+pub const DESCRIPTION_MAX: usize = 200;
+
+/// A project description: plain text of at most [`DESCRIPTION_MAX`] characters on one line (no
+/// control characters, no newline, none of the invisible bidi or zero-width format characters
+/// that could make it read differently from what it holds), trimmed; empty means none.
+pub fn valid_description(t: &str) -> Result<Option<String>, String> {
+    let t = t.trim();
+    if t.chars().count() > DESCRIPTION_MAX {
+        return Err(format!("a description is at most {DESCRIPTION_MAX} characters"));
+    }
+    let hidden = |c: char| c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{00AD}');
+    if t.chars().any(hidden) {
+        return Err("a description is one line of plain text (no control or invisible formatting characters)".into());
+    }
+    Ok((!t.is_empty()).then(|| t.to_string()))
+}
+
 /// A handle: 3-32 of `[a-z0-9-]`, starting with a letter or digit, not
 /// ending in `-`, no `--`, and not reserved.
 pub fn valid_handle(h: &str) -> Result<String, AccountError> {
@@ -1080,7 +1131,8 @@ fn own_key_project(db: &mut crate::auth::Db, kind: &CredKind, account: &str) {
     if !live_owner {
         let created = db.owned.get(&p).map_or_else(modgrad_obs::now_unix, |o| o.created);
         let visibility = db.owned.get(&p).map_or(Visibility::Public, |o| o.visibility);
-        db.owned.insert(p, Owned { owner: account.into(), visibility, created });
+        let description = db.owned.get(&p).and_then(|o| o.description.clone());
+        db.owned.insert(p, Owned { owner: account.into(), visibility, created, description });
     }
 }
 

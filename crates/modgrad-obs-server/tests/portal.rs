@@ -1190,3 +1190,124 @@ async fn ending_a_session_kills_the_raw_urls_it_minted() {
     assert_eq!(call(&t, "POST", "/api/v1/auth/logout", as_cookie(Some(&second)), Value::Null).await.0, StatusCode::NO_CONTENT);
     assert_eq!(raw(&t, url, Req::default()).await.0, StatusCode::FORBIDDEN, "logout killed its URL");
 }
+
+/// `GET /api/v1/explore`: owned public projects with runs, newest first, a card each; never a private,
+/// unowned or anonymous project, and never the owner's account id or anything of a run but its
+/// metric names and one downsampled series. Readable by the landing page's origin, no credentials.
+#[tokio::test]
+async fn explore_lists_public_boards_only() {
+    let t = app("explore");
+    let (ada, ada_id) = signed_in(&t, "ada@example.org").await;
+    let (bob, bob_id) = signed_in(&t, "bob@example.org").await;
+    assert_eq!(call(&t, "PATCH", "/api/v1/me", as_cookie(Some(&ada)), json!({ "handle": "ada" })).await.0, StatusCode::OK);
+    let log = |token: String, rows: Vec<Value>| {
+        let t = &t;
+        async move {
+            for r in rows {
+                let (c, _, v) = call(t, "POST", "/api/v1/runs/r1/log", Req { token: Some(&token), ..Default::default() }, r).await;
+                assert_eq!(c, StatusCode::OK, "{v}");
+            }
+        }
+    };
+    let mint = |cookie: String, project: &'static str| {
+        let t = &t;
+        async move {
+            let (c, _, tk) = call(t, "POST", "/api/v1/me/tokens", as_cookie(Some(&cookie)), json!({ "project": project })).await;
+            assert_eq!(c, StatusCode::CREATED, "{tk}");
+            tk["token"].as_str().unwrap().to_string()
+        }
+    };
+    for (cookie, name, vis) in [(&ada, "open-lab", "public"), (&ada, "closed-lab", "private"), (&bob, "bob-open", "public"), (&bob, "bob-empty", "public")] {
+        let (c, _, v) = call(&t, "POST", "/api/v1/me/projects", as_cookie(Some(cookie)), json!({ "name": name, "visibility": vis })).await;
+        assert_eq!(c, StatusCode::CREATED, "{v}");
+    }
+    let rows: Vec<Value> = (0..100).map(|i| json!({ "step": i, "train/loss": 5.0 / (1.0 + i as f64), "acc": i as f64 / 100.0, "_runtime": i })).collect();
+    log(mint(ada.clone(), "open-lab").await, rows.clone()).await;
+    log(mint(ada.clone(), "closed-lab").await, rows.clone()).await;
+    // bob's run is written last: newest first
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    log(mint(bob.clone(), "bob-open").await, vec![json!({ "step": 0, "val_loss": 2.0 }), json!({ "step": 1, "val_loss": 1.5 })]).await;
+    // an anonymous project (unowned, open to anyone with its URL) with data
+    let (_, _, anon) = call(&t, "POST", "/api/v1/projects", Req { no_origin: true, ..Default::default() }, Value::Null).await;
+    log(anon["token"].as_str().unwrap().to_string(), rows.clone()).await;
+    let anon_name = anon["project"].as_str().unwrap().to_string();
+
+    // as the landing page asks: another origin, cross-site, no cookie
+    let get = |uri: &str| {
+        let req = Request::builder().method("GET").uri(uri).header("host", "obs.test").header("origin", "https://modgrad.com").header("sec-fetch-site", "cross-site").body(Body::empty()).unwrap();
+        let app = t.app.clone();
+        async move {
+            let r = app.oneshot(req).await.unwrap();
+            let (c, h) = (r.status(), r.headers().clone());
+            let b = to_bytes(r.into_body(), 1 << 24).await.unwrap();
+            (c, h, String::from_utf8(b.to_vec()).unwrap())
+        }
+    };
+    let (c, h, text) = get("/api/v1/explore").await;
+    assert_eq!(c, StatusCode::OK, "{text}");
+    assert_eq!(h.get("access-control-allow-origin").unwrap(), "https://modgrad.com");
+    assert!(h.get("access-control-allow-credentials").is_none());
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let names: Vec<&str> = v["projects"].as_array().unwrap().iter().map(|p| p["project"].as_str().unwrap()).collect();
+    assert_eq!(names, ["bob-open", "open-lab"], "public with runs, newest first: {text}");
+    assert_eq!(v["total"], 2);
+    for secret in ["closed-lab", "bob-empty", anon_name.as_str(), &ada_id, &bob_id, "acct_", "ada@example.org", "hostname"] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+    let open = &v["projects"][1];
+    assert_eq!((open["owner"].as_str(), open["runs"].as_u64(), open["run"].as_str()), (Some("ada"), Some(1), Some("open-lab/r1")));
+    assert!(open["last_unix"].is_f64() && open["description"].is_null());
+    assert_eq!(open["series"]["key"], "train/loss");
+    let steps = open["series"]["step"].as_array().unwrap();
+    assert!(steps.len() <= 64 && steps.len() >= 60 && steps.last().unwrap() == 99, "{}", open["series"]);
+    assert_eq!(open["metrics"][0], "train/loss");
+    assert!(!open["metrics"].to_string().contains("_runtime"));
+    assert!(v["projects"][0]["owner"].is_null(), "bob has no handle");
+    assert_eq!(v["projects"][0]["series"]["key"], "val_loss");
+    // the CORS header is on this route alone
+    for other in ["/api/index", "/api/v1/u/ada"] {
+        let (c, h, _) = get(other).await;
+        assert_eq!(c, StatusCode::OK);
+        assert!(h.get("access-control-allow-origin").is_none(), "{other}");
+    }
+
+    // pages: limit is clamped to 1..=50
+    let (_, _, p1) = get("/api/v1/explore?limit=1").await;
+    let p1: Value = serde_json::from_str(&p1).unwrap();
+    assert_eq!((p1["projects"].as_array().unwrap().len(), p1["next_offset"].as_u64()), (1, Some(1)));
+    let (_, _, p2) = get("/api/v1/explore?limit=1&offset=1").await;
+    let p2: Value = serde_json::from_str(&p2).unwrap();
+    assert_eq!((p2["projects"][0]["project"].as_str(), p2["next_offset"].as_u64()), (Some("open-lab"), None));
+    let (_, _, big) = get("/api/v1/explore?limit=1000").await;
+    assert_eq!(serde_json::from_str::<Value>(&big).unwrap()["limit"], 50);
+    assert_eq!(get("/api/v1/explore?limit=x").await.0, StatusCode::BAD_REQUEST);
+
+    // the owner's description: plain text, one line, at most 200 characters
+    let me = as_cookie(Some(&ada));
+    for bad in ["x".repeat(201), "two\nlines".into(), "bidi \u{202E}trick".into()] {
+        let (c, _, e) = call(&t, "PATCH", "/api/v1/me/projects/open-lab", me.clone(), json!({ "description": bad })).await;
+        assert_eq!(c, StatusCode::BAD_REQUEST, "{e}");
+    }
+    let (c, _, _) = call(&t, "PATCH", "/api/v1/me/projects/open-lab", as_cookie(Some(&bob)), json!({ "description": "mine now" })).await;
+    assert_eq!(c, StatusCode::NOT_FOUND, "not the owner");
+    let (c, _, _) = call(&t, "PATCH", "/api/v1/me/projects/open-lab", me.clone(), json!({})).await;
+    assert_eq!(c, StatusCode::BAD_REQUEST, "nothing to change");
+    let (c, _, v) = call(&t, "PATCH", "/api/v1/me/projects/open-lab", me.clone(), json!({ "description": "  Small <b>CTM</b> runs  " })).await;
+    assert_eq!((c, v["description"].as_str(), v["visibility"].as_str()), (StatusCode::OK, Some("Small <b>CTM</b> runs"), Some("public")), "{v}");
+    let (_, _, text) = get("/api/v1/explore").await;
+    assert!(text.contains("Small <b>CTM</b> runs"), "shown at once, as text (the client escapes it): {text}");
+    let (_, _, mine) = call(&t, "GET", "/api/v1/me", me.clone(), Value::Null).await;
+    assert!(mine["projects"].as_array().unwrap().iter().any(|p| p["description"] == "Small <b>CTM</b> runs"));
+    let (_, _, prof) = call(&t, "GET", "/api/v1/u/ada", Req::default(), Value::Null).await;
+    assert_eq!(prof["projects"][0]["description"], "Small <b>CTM</b> runs");
+    // a stale session changes neither
+    t.auth.backdate_session(&ada, 3600.0);
+    let (c, _, e) = call(&t, "PATCH", "/api/v1/me/projects/open-lab", me.clone(), json!({ "description": "stale" })).await;
+    assert_eq!((c, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("reauth")), "{e}");
+
+    // made private: gone from Explore at once (the cache is cleared)
+    let (c, _, _) = call(&t, "PATCH", "/api/v1/me/projects/bob-open", as_cookie(Some(&bob)), json!({ "visibility": "private" })).await;
+    assert_eq!(c, StatusCode::OK);
+    let (_, _, text) = get("/api/v1/explore").await;
+    assert!(!text.contains("bob-open") && text.contains("open-lab"), "{text}");
+}

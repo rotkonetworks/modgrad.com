@@ -445,6 +445,11 @@ pub struct Owned {
     pub owner: String,
     pub visibility: Visibility,
     pub created: f64,
+    /// The owner's one-line description (plain text, at most
+    /// [`crate::account::DESCRIPTION_MAX`] characters, no control characters); shown on the
+    /// public profile and in Explore when the project is public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -728,7 +733,7 @@ fn migrate_v1(db: &mut Db, now: f64) -> io::Result<()> {
         let id = new_account_id()?;
         let cred = Credential { kind: CredKind::Ssh { fingerprint: fp, public_key: None, label: None, verified: true }, added: now, last_used: None };
         db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![cred], auto: true, handle: None, notices: Vec::new() });
-        db.owned.entry(project).or_insert(Owned { owner: id, visibility: Visibility::Public, created: now });
+        db.owned.entry(project).or_insert(Owned { owner: id, visibility: Visibility::Public, created: now, description: None });
     }
     Ok(())
 }
@@ -973,7 +978,7 @@ impl Auth {
                 id
             }
         };
-        db.owned.insert(project.clone(), Owned { owner, visibility: Visibility::Public, created: now });
+        db.owned.insert(project.clone(), Owned { owner, visibility: Visibility::Public, created: now, description: None });
         self.persist(&mut db).map_err(store_err)?;
         Ok((project, true))
     }

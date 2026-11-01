@@ -226,11 +226,19 @@ Accounts (sign in on the web)
                                    usage: {bytes, limit_bytes (null = unlimited)}}
   PATCH  /api/v1/me                {"handle": "<3-32 of a-z 0-9 ->" | null}: the public profile handle; 409 name_taken
   DELETE /api/v1/me                {"confirm": "<account id>"}: account, sessions, tokens, project data
-  GET    /api/v1/u/<handle>        public profile: {handle, since, projects: [{name, runs, last_unix, created}]}
+  GET    /api/v1/u/<handle>        public profile: {handle, since, projects: [{name, description, runs, last_unix, created}]}
                                    (public projects only; no sign-in needed)
+  GET    /api/v1/explore           public boards, newest activity first (no sign-in; reads no cookie or token):
+                                   ?limit= (1-50, default 24) &offset= -> {total, offset, limit, next_offset,
+                                   projects: [{project, owner (handle | null), description, runs, last_unix,
+                                   run (the newest), metrics (≤8 names), series: {key, step, value} (≤64 points
+                                   of a loss-like metric of the newest run) | null}]}. Owned public projects
+                                   with runs only: never private, unowned or anon-… ones. Cached up to 60 s.
+                                   Access-Control-Allow-Origin: https://modgrad.com (this route alone)
   POST   /api/v1/me/projects       {"name", "visibility"?: "private"|"public"} -> 201; 409 name_taken; 400 bad_name
                                    name: 3-40 of a-z 0-9 '-', not anon-…, not reserved
-  PATCH  /api/v1/me/projects/<name> {"visibility"}
+  PATCH  /api/v1/me/projects/<name> {"visibility"?, "description"?: "<one line, ≤200 chars>" | null} (at least one;
+                                   a recent sign-in, as for the handle); public projects appear in Explore
   POST   /api/v1/me/claim          {"project": "anon-…", "token": "obsp_… or obsc_…"}: becomes yours,
                                    private, no longer expires
   POST   /api/v1/claim/peek        {"token": "obsc_… or obsp_…"} -> {project, claimed}: the anonymous project

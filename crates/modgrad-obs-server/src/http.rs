@@ -41,13 +41,15 @@ pub struct AppState {
     pub public_url: Option<String>,
     /// Sign-in: the mailer, email rate limits, the SSH login command.
     pub portal: crate::portal::Portal,
+    /// The caches behind `GET /api/v1/explore` (per server, not per process).
+    pub explore: crate::explore::Explore,
 }
 
 impl AppState {
     /// Wire the v1 extras around an ingest/read pair (spawns the [`Live`] task).
     pub fn new(ingest: IngestService, read: ReadState, static_dir: Option<PathBuf>, auth: Auth) -> AppState {
         let live = Live::spawn(read.clone());
-        AppState { ingest, read, static_dir, auth, live, boards: None, mcp_self: None, public_url: None, portal: Default::default() }
+        AppState { ingest, read, static_dir, auth, live, boards: None, mcp_self: None, public_url: None, portal: Default::default(), explore: Default::default() }
     }
     /// Store boards under `dir` (`<obs root>/boards`, the same place
     /// `modgrad mcp --dir` writes them).
@@ -820,7 +822,7 @@ async fn headers_layer(req: axum::extract::Request, next: axum::middleware::Next
 }
 
 pub fn router(st: AppState) -> Router {
-    let mut r = Router::new().route("/api/index", get(index));
+    let mut r = Router::new().route("/api/index", get(index)).route("/api/v1/explore", get(crate::explore::explore));
     if st.mcp_self.is_some() {
         // a tool call is a few hundred bytes; the cap bounds what 32 parallel callers hold (review r13)
         r = r.route("/mcp", post(crate::mcp_http::post_mcp).get(crate::mcp_http::get_mcp).layer(axum::extract::DefaultBodyLimit::max(crate::mcp_http::MAX_MCP_BODY)));

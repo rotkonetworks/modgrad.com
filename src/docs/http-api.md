@@ -7,14 +7,12 @@ description: Log metrics, raw log text, text samples and files to app.modgrad.co
 
 # HTTP API
 
-A small JSON API. Anything that can send an HTTP POST can log a run. The full
-reference is served by the app itself at
-[app.modgrad.com/api/v1](https://app.modgrad.com/api/v1), and a one-screen version
-for coding agents at [app.modgrad.com/llms.txt](https://app.modgrad.com/llms.txt).
+Anything that can send an HTTP POST can log a run. Full reference:
+[app.modgrad.com/api/v1](https://app.modgrad.com/api/v1); one screen for agents:
+[app.modgrad.com/llms.txt](https://app.modgrad.com/llms.txt).
 
-Below, `$MODGRAD_TOKEN` is a project token from `POST /api/v1/projects`
-(see the [quickstart](/docs/quickstart)). Bodies are JSON whatever the
-`Content-Type`, so plain `curl -d` works.
+`$MODGRAD_TOKEN` below is a project token from the [quickstart](/docs/quickstart).
+Bodies are read as JSON whatever the `Content-Type`, so plain `curl -d` works.
 
 ## Log metrics
 
@@ -23,8 +21,8 @@ curl -X POST https://app.modgrad.com/api/v1/runs/my-run/log \
   -H "Authorization: Bearer $MODGRAD_TOKEN" -d '{"step": 10, "loss": 0.52}'
 ```
 
-The run is created on its first write. A run id without `/` is put in the token's
-project: `my-run` becomes `<project>/my-run`.
+The first write creates the run. An id without `/` goes in the token's project:
+`my-run` becomes `<project>/my-run`.
 
 A body is one of:
 
@@ -34,18 +32,16 @@ A body is one of:
 
 Row rules:
 
-- `step` is optional; a row without one goes one past the run's last step.
-  W&B's `_step` is accepted too.
+- `step` is optional (default: one past the last step). `_step` works too.
 - Values are numbers or numeric strings (`"3.4"`, `"7.5%"`, `"1e-3"`). `null`,
   `"nan"` and `"inf"` are stored as gaps; `true`/`false` as 1/0. Units are
   dropped: `"7.5%"` is stored as 7.5.
 - Nested objects are flattened with `/`: `{"train": {"loss": 1}}` is `train/loss`.
 - `{"histogram": {"edges": [...], "counts": [...]}}` and
   `{"tensor": {"shape": [...], "data": [...]}}` are stored as arrays.
-- Other text values are skipped and listed under `ignored` in the reply.
+- Other text values are skipped and listed under `ignored`.
 
-Re-sending a row is harmless: rows are appended, and reads merge by step, last write
-wins per (step, key).
+Re-sending a row is harmless: reads merge by step, last write wins per (step, key).
 
 ## Finish a run
 
@@ -54,21 +50,21 @@ curl -X POST https://app.modgrad.com/api/v1/runs/my-run/finish \
   -H "Authorization: Bearer $MODGRAD_TOKEN"
 ```
 
-Until it is finished, a run shows as running. You can also finish with
-`"finish": true` in a log envelope, or `?finish=1` on `/text`. An optional body is
-merged into the summary, e.g. `{"exit_code": 0}`.
+Until then it shows as running. `"finish": true` in a log envelope or `?finish=1`
+on `/text` also finish it. An optional body is merged into the summary, e.g.
+`{"exit_code": 0}`.
 
 ## Log raw text
 
-`POST /api/v1/runs/<id>/text` takes a training script's stdout as it is. Each line
-is parsed for metrics: `step 1250: loss 3.48 acc 7.5%`,
+`POST /api/v1/runs/<id>/text` takes a script's stdout as is. Each line is parsed
+for metrics: `step 1250: loss 3.48 acc 7.5%`,
 `iter 100 | loss=2.31 | lr 3e-4`, `[epoch 2/10] train_loss: 0.45`, tqdm postfixes,
 `{'loss': 0.4}` dicts. Printed names become lower-case keys (`Train Loss` becomes
 `train_loss`). `?events=unparsed` also keeps the lines without metrics as events.
 
-To stream, post new whole lines every few seconds, and print the step on every
-metric line. The app serves a small stdlib Python script that does this, at
-[app.modgrad.com/pipe.py](https://app.modgrad.com/pipe.py):
+Print the step on every metric line. To stream, post new whole lines every few
+seconds; [pipe.py](https://app.modgrad.com/pipe.py), a stdlib Python script, does
+it for you:
 
 ```bash
 curl -s https://app.modgrad.com/pipe.py -o modgrad_pipe.py
@@ -76,11 +72,9 @@ export MODGRAD_TOKEN=<token>
 python3 modgrad_pipe.py my-run -- python -u train.py
 ```
 
-It echoes every line, posts new lines every few seconds, records the command's exit
-code in the run summary and finishes the run at the end. A failed send is reported
-and retried; it never stops training.
-
-The [SSH pipe](/docs/ssh) does the same with nothing to download.
+It echoes every line, records the exit code in the summary and finishes the run.
+A failed send is retried and never stops training. The [SSH pipe](/docs/ssh) does
+the same with nothing to download.
 
 ## Text samples
 
@@ -90,18 +84,18 @@ The [SSH pipe](/docs/ssh) does the same with nothing to download.
 {"step": 1200, "key": "eval/gsm8k", "prompt": "...", "completion": "...", "reward": 0.73}
 ```
 
-Log the same prompts at every eval step and the dashboard shows how the completions
-of one prompt change across steps.
+Log the same prompts at every eval step to see each prompt's completions change
+over training.
 
 ## Files
 
-`PUT /api/v1/runs/<id>/files/<path>` stores a file (a checkpoint, a config) with an
-existing run; `GET` the same path downloads it. Plain relative names only.
+`PUT /api/v1/runs/<id>/files/<path>` stores a file with an existing run; `GET`
+downloads it. Plain relative names only.
 
 ## Read
 
-Reads of a public project need no token; reads of a private one need the owner's
-session or a token for the project.
+Public projects need no token. Private ones need the owner's session or a project
+token.
 
 | request | returns |
 |---|---|
@@ -121,9 +115,16 @@ session or a token for the project.
 
 ## Errors
 
-Every error is JSON `{"error", "example", "help", "message"}`: what was wrong, a
-corrected request, and both as one paragraph. 400 is a bad body, 401 a missing,
-unknown or expired token, 403 a token that does not cover this run, 413 a body or
-storage limit (see [limits](/docs/limits)), 409 a run that has its own run token,
-429 too many MCP calls at once, 507 the server is short of disk (retry later; the
-reply has `Retry-After`), and 503 and 504 mean overloaded: retry.
+Errors are JSON `{"error", "example", "help", "message"}`: what was wrong, a
+corrected request, and both as one paragraph.
+
+| status | meaning |
+|---|---|
+| 400 | bad body |
+| 401 | missing, unknown or expired token |
+| 403 | token does not cover this run |
+| 409 | the run has its own run token |
+| 413 | body or storage [limit](/docs/limits) |
+| 429 | too many MCP calls at once |
+| 503, 504 | overloaded: retry |
+| 507 | server short of disk: retry after `Retry-After` |

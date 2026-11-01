@@ -21,7 +21,8 @@ An anonymous project is deleted after **30 days without new data**, unless you
 claim it. Each write resets that clock, but not the token's: the token stops working
 **30 days after it was made** (`expires_unix` in the reply), however often you
 write. To keep logging past that, [claim the project](#claiming-a-project) and make
-a new token.
+a new token. Today that works for a board started with *Start tracking*, from the
+same browser tab, before its token expires.
 
 The [SSH pipe](/docs/ssh) gives every SSH key its own project. It belongs to the key
 and is kept, not deleted after 30 days.
@@ -58,10 +59,20 @@ to another account is refused.
 
 ## Claiming a project
 
-Signed in, claim an anonymous project with its token: open the `claim` link from
-the reply that created it. The link keeps working after the token has expired, as
-long as the project still exists. A claimed project is yours. It becomes private,
-and it is no longer deleted for inactivity.
+You claim an anonymous project on the account page of
+[app.modgrad.com](https://app.modgrad.com). Today the page offers a **claim**
+button only for boards started with *Start tracking* in the same browser tab: the
+tab keeps the board's token, and the claim needs it while it is still live (30 days
+from when it was made). So start the board, sign in in that tab, open the account
+page and press **claim**.
+
+Claiming a project you started from the command line (with `curl` or the wandb
+package) is coming to the account page. Keep the `claim` URL from the reply that
+created the project: its claim token does not expire while the project exists, though opening the URL today
+only shows instructions and does not claim the project.
+
+A claimed project is yours. It becomes private, and it is no longer deleted for
+inactivity. An unclaimed project is deleted after 30 days without new data.
 
 Claiming does not renew the old token: tokens issued while the project was
 anonymous keep their 30-day expiry. Make a new token for the project (see

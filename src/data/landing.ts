@@ -37,7 +37,7 @@ export const sections = {
     h2: "No account to start.",
     body: [
       "A project needs no account. You get a token that can write to it and a board link anyone you send it to can watch.",
-      "The token works for 30 days from when it was made. To keep logging after that, sign in, claim the project and make a new token; a claimed project is yours to keep, private or public. An unclaimed project is deleted after 30 days without new data.",
+      "The token works for 30 days from when it was made. To keep a board you started with Start tracking, sign in in the same browser tab within those 30 days, claim it on the account page and make a new token; a claimed project is yours to keep, private or public. Claiming a board you started from the command line is coming to the account page. An unclaimed project is deleted after 30 days without new data.",
     ],
   },
   browser: {

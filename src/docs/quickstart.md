@@ -25,8 +25,10 @@ The reply is JSON:
 
 - `token` writes to this project. Keep it like a password.
 - `board` is the project's dashboard. Anyone with the link can watch it.
-- `claim` is where you make the project yours after you sign in
-  (see [projects and tokens](/docs/projects)).
+- `claim` holds a claim token for this project, which does not expire. Opening it
+  only shows instructions; it does not claim anything. Claiming a project you
+  started from the command line is coming to the account page (see
+  [claiming a project](/docs/projects#claiming-a-project)).
 
 To give the project a readable name, send one:
 `curl -s -X POST https://app.modgrad.com/api/v1/projects -d '{"name": "coldstart"}'`

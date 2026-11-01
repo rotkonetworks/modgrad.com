@@ -7,7 +7,7 @@
 - [HTTP API](https://modgrad.com/docs/http-api): log metrics, raw log text, samples and files; read runs back; live updates
 - [SSH pipe](https://modgrad.com/docs/ssh): `python train.py 2>&1 | ssh ssh.modgrad.com`, your SSH key is your identity
 - [MCP for agents](https://modgrad.com/docs/mcp): POST https://app.modgrad.com/mcp, seven tools
-- [Projects and tokens](https://modgrad.com/docs/projects): anonymous projects (tokens expire 30 days after issue; the project is deleted after 30 days without new data unless claimed), tokens, sign-in, private and public
+- [Projects and tokens](https://modgrad.com/docs/projects): anonymous projects (tokens expire 30 days after issue; the project is deleted after 30 days without new data unless claimed; today a project can be claimed only on the account page, from the browser tab where it was started with Start tracking, and claiming one started from the command line is coming), tokens, sign-in, private and public
 - [Limits and pricing](https://modgrad.com/docs/limits): 1 GB per account, 200 MB per anonymous project, 100 runs per project
 - [Agent quickstart on the app](https://app.modgrad.com/llms.txt)
 

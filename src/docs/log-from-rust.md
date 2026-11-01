@@ -35,9 +35,10 @@ export MODGRAD_TOKEN=<token>
 python3 modgrad_pipe.py my-run -- cargo run --release -p my-trainer
 ```
 
-The SDK's own `minictm` example already prints lines of this shape
-(`step 100: loss=2.310 avg50=2.400 ...`) on stderr, so `2>&1 | ssh ssh.modgrad.com`
-works on it as it is. Line formats the parser understands are listed under
+The SDK's own `minictm` example prints lines of this shape on stderr
+(`step   100: loss=2.310 avg50=2.400 acc=31/64`): the parser takes the step, `loss`
+and the other values, and reads a fraction like `31/64` as `acc` and `acc_total`.
+The line formats it understands are listed under
 [log raw text](/docs/http-api#log-raw-text).
 
 ## Post JSON rows

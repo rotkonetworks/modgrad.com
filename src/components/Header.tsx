@@ -61,7 +61,7 @@ export default function Header() {
           >
             {theme() === "dark" ? "☾" : "☀"}
           </button>
-          <a href={appUrl} rel="external" class="hidden lg:inline-flex btn btn-primary h-9 ml-2 px-4 text-[.88rem]">
+          <a href={appUrl} rel="external" class="inline-flex btn btn-primary h-9 ml-2 px-4 text-[.88rem]">
             Open app
           </a>
         </nav>

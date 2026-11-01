@@ -123,7 +123,7 @@ from the image. Measured on the demo's own engine and weights (200 random 9×9 m
 | steps matching the shortest route | 4.3 of 17.4 on average |
 | route correct to the goal | 0 / 200 |
 
-It gets the first steps right and drifts; most routes end in a step into a wall.
+It gets the first steps right and drifts.
 
 On our development branch, a pre-registered, parameter-matched test found no
 advantage for a graph of blocks over one block, and new work uses one block. See

@@ -1505,10 +1505,7 @@ export default function Play() {
               (cortex 32) brain: first step right in {MEASURED.firstStep}; on
               average the first {MEASURED.meanMatch} of about {MEASURED.meanLen}{" "}
               steps match the shortest route; {MEASURED.fullyCorrect} of{" "}
-              {MEASURED.n} routes correct all the way to the goal. Most routes end
-              in a predicted step into a wall. The other widths are no better on
-              the first step (87–98%); the cortex-64 brain got 12 of 200 routes
-              fully right in the same test, the others none.
+              {MEASURED.n} routes correct all the way to the goal.
               The session numbers on this page are your own sample.
             </div>
             <div>

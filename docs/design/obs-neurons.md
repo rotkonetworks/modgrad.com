@@ -234,13 +234,22 @@ cadence).
 * Python: `run.inspect(model, probe, every=N)` with forward hooks on MLP
   activations (PyTorch first); readers from the next layer's weights; health
   scalars logged as metrics.
-* Rust: `modgrad_ctm::inspect` writes schema 2 (adds the binary writer; the CTM
-  is the first producer).
+* Rust: `modgrad_ctm::sketch` is the schema 2 writer and reader;
+  `Inspection::to_sketch` fills one from the collector (the CTM is the first
+  producer), `modgrad_ctm::health` the tier-0 metrics.
 
 ## 8. Slices
 
 1. Tier 0 health metrics, then schema 2 writer/reader in `modgrad-obs-format` and `modgrad_ctm::inspect`;
    round-trip and size tests; probe blob format.
+   *Landed 2026-11-01*: tier 0 (`modgrad_ctm::health`, §4.3), the schema 2
+   writer/reader in modgrad and the reader here, the shared test vector, the
+   size test (§4.2). *Moved to slice 2*: the probe blob format and a real
+   `probe_hash` (writers put zeros), a producer that samples units (format
+   and readers support `sampled`; the vector exercises it), health scalars
+   into a run's metrics stream (`episodes inspect` prints them). Note for
+   slice 3: `index_bits` may differ between checkpoints of a run, so compare
+   unpacked `(probe index, position)`, never raw `pos_idx` words.
 2. Server routes (probe, neurons, raw, manifest), caps, quota; tests including
    the review replay scripts.
 3. Wasm `NeuronStore` and the Unit + Units views (text and `fen` renderers).

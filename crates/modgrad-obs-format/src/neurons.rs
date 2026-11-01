@@ -92,12 +92,14 @@ impl<'a> Col<'a> {
     /// The raw little-endian bytes (for a zero-copy typed array).
     pub fn bytes(&self) -> &'a [u8] { self.bytes }
     pub fn u32(&self, i: usize) -> Option<u32> {
-        let b = self.bytes.get(i.checked_mul(4)?..i.checked_mul(4)? + 4)?;
+        let at = i.checked_mul(4)?;
+        let b = self.bytes.get(at..at.checked_add(4)?)?;
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
     pub fn f32(&self, i: usize) -> Option<f32> { self.u32(i).map(f32::from_bits) }
     pub fn u16(&self, i: usize) -> Option<u16> {
-        let b = self.bytes.get(i.checked_mul(2)?..i.checked_mul(2)? + 2)?;
+        let at = i.checked_mul(2)?;
+        let b = self.bytes.get(at..at.checked_add(2)?)?;
         Some(u16::from_le_bytes([b[0], b[1]]))
     }
     pub fn f16(&self, i: usize) -> Option<f32> { self.u16(i).map(f16_to_f32) }

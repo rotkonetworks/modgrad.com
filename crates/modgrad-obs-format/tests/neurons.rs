@@ -85,6 +85,8 @@ fn test_vector_decodes_to_the_spelled_out_values() {
     assert_eq!(f16s(m.r_weight), [-1.0, 0.0078125]);
     assert_eq!(u32s(m.regimes), [0, 0, 0, 77, 77, 0, 0, 0]);
 
+    // Accessors are total too: out-of-range indices are None, not a panic.
+    assert_eq!((a.pos_idx.u32(usize::MAX), a.pos_val.u16(usize::MAX), a.stats.f32(12), a.r_weight.f16(3)), (None, None, None, None));
     assert_eq!(s.sinks.len(), 2);
     assert_eq!((s.sinks[0].name, s.sinks[0].coord, s.sinks[0].width, s.sinks[0].share), ("z", 3, 10, 0.375));
     assert_eq!((s.sinks[1].name, s.sinks[1].coord, s.sinks[1].width, s.sinks[1].share), ("sync_out", 0, 4096, 0.0));

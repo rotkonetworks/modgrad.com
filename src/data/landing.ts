@@ -8,7 +8,7 @@ export const hero = {
   h1: "Track your training runs. No signup to start.",
   sub: "Keep the wandb package you already use and point it here. Run your script, open the board, watch it live. Source on GitHub, running on our own servers.",
   stepGet: "1. Press Start tracking. You get a board and a token, no account.",
-  stepRun: "2. Run your wandb script unchanged. The app shows these lines with your token and project filled in.",
+  stepRun: "2. Run your wandb script unchanged, with the token and project name the app shows you.",
   run: `export WANDB_BASE_URL=https://app.modgrad.com
 export WANDB_API_KEY=<token>
 export WANDB_PROJECT=<project>

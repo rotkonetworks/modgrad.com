@@ -3,10 +3,12 @@ import { api, ApiError, projectNameProblem, type Cred, type MintedToken } from '
 import { webauthn } from '@/logic/account';
 import { me, meError, refreshMe, signOut, goLogin, heldAnonTokens, extPending, extLink, extCancel } from '@/stores/account';
 import { showToast } from '@/stores/ui';
-import { EmailMethod, ExternalButton, externalMethods, PasskeyMethod, SshMethod, ZafuMethod } from '@/components/SignInMethods';
+import { EmailMethod, ExternalButton, externalMethod, externalMethods, PasskeyMethod, SshMethod, ZafuMethod } from '@/components/SignInMethods';
 import { ConfirmButton, CopyLine, Msg, When, useAction } from '@/components/PortalBits';
 
 const KIND: Record<string, string> = { ssh: 'SSH key', email: 'email', zafu: 'zafu', passkey: 'passkey', huggingface: 'Hugging Face', github: 'GitHub' };
+// a credential's kind -> the provider id of its sign-in route (/auth/ext/<id>/start)
+const EXT_ID: Record<string, string> = { huggingface: 'hf', github: 'github' };
 const boardHref = (project: string) => location.pathname + location.search + '#project=' + encodeURIComponent(project);
 
 /** #view=account: credentials, projects, API tokens, sessions, account deletion */
@@ -48,7 +50,7 @@ function AddLogin() {
     <Show when={extPending()}>{(p) => (
       <div class="pbox createlink" role="group" aria-label={`Add the ${p().title} login to this account`}>
         <p><b>Add the {p().title} login <span class="mono">{p().display}</span> to this account?</b></p>
-        <p class="note">After this, signing in with {p().title} opens this account. It needs a sign-in from the last 10 minutes; if you are asked to confirm, use a method below, then press Add again.</p>
+        <p class="note">After this, signing in with {p().title} opens this account. It needs a sign-in from the last 10 minutes; if you are asked to confirm, use a method under "Confirm it's you" below (this login keeps waiting), then press Add again.</p>
         <div class="prow">
           <button type="button" class="pri" disabled={a.busy()} title={`add the ${p().title} login to this account`} aria-label={`add the ${p().title} login`} onClick={() => a.run(() => extLink(p().title + ' login'))}>{a.busy() ? 'adding…' : 'Add it'}</button>
           <button type="button" disabled={a.busy()} title="do not add it" aria-label="cancel" onClick={() => void extCancel()}>Cancel</button>
@@ -127,6 +129,8 @@ function PublicProfile() {
 
 function Credentials() {
   const a = useAction();
+  // the account's own Hugging Face / GitHub logins, offered by this server: each confirms it's you
+  const ownExternal = () => [...new Set(me()!.creds.map((c) => EXT_ID[c.kind]).filter((id): id is string => !!id && !!externalMethod(id)))];
   const remove = (c: Cred) => a.run(async () => { await api.removeCred(c.id); await refreshMe(); showToast(`removed ${KIND[c.kind] || c.kind}`); });
   return (
     <>
@@ -148,6 +152,7 @@ function Credentials() {
       <h3 class="psub">Confirm it's you</h3>
       <p class="note">Adding or removing a sign-in method, creating a token that may spend credits and deleting the account need a sign-in from the last 10 minutes. Sign in again here with a method this account already has (an email link to one of its addresses works too).</p>
       <div class="pgrid">
+        <For each={ownExternal()}>{(id) => <div class="pbox"><h3>{externalMethod(id)!.title}</h3><ExternalButton id={id} next="account" verb="Confirm" /><p class="note">Signs in again with this account's {externalMethod(id)!.title} login. A login waiting to be added stays.</p></div>}</For>
         <Show when={webauthn().available()}><div class="pbox"><h3>Passkey</h3><PasskeyMethod mode="login" /></div></Show>
         <div class="pbox"><h3>zafu wallet</h3><ZafuMethod mode="login" /></div>
       </div>

@@ -65,9 +65,9 @@ compounds over a walk.
 fixed bits and recall of a delayed symbol), a graph of 3 CTM blocks against one
 block with at least its parameters, 3 seeds. Version 1: graph 96.5 ± 4.5, block
 99.8 ± 0.3. Version 2 (harder): graph 23.4 ± 2.9, block 20.5 ± 7.0. Decision: the
-single block is the model; a graph returns only if it wins a new pre-registered
+single block is the model; a graph is used only if it wins a new pre-registered
 comparison. The SDK README's 21×21 maze result favouring an 8-region graph predates
-two training bugs; see [known issues](/docs/sdk#known-issues-in-the-published-code).
+the fixes for two training bugs; see [known issues](/docs/sdk#known-issues-in-the-published-code).
 
 ## Ticks
 

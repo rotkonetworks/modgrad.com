@@ -48,13 +48,8 @@ higher ones, so you can take only the parts you need.
 
 ## Not published yet
 
-On the development branch only: `modgrad-autograd` (a reverse-mode tape over
-existing kernels), `modgrad-tasks` (mazes, chess, sudoku, addition; the harness
-behind the [results](/research/results)), `modgrad-chess`, `modgrad-lm-memory`
-(memory for a frozen language model), `modgrad-mouth`, `modgrad-pc` (predictive
-coding), `modgrad-sheaf`, and in `modgrad-ctm` the single-block CTM with pluggable
-working memory (after the Continuous Memory Machine, Regan et al.,
-arXiv 2610.07907) and per-neuron inspection.
+Newer crates, including the task harness behind the [results](/research/results),
+are on the development branch only.
 
 ## Research code
 

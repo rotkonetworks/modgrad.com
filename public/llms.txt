@@ -7,12 +7,12 @@
 - [HTTP API](https://modgrad.com/docs/http-api): log metrics, raw log text, samples and files; read runs back; live updates
 - [SSH pipe](https://modgrad.com/docs/ssh): `python train.py 2>&1 | ssh ssh.modgrad.com`, your SSH key is your identity
 - [MCP for agents](https://modgrad.com/docs/mcp): POST https://app.modgrad.com/mcp, seven tools
-- [Projects and tokens](https://modgrad.com/docs/projects): tokens expire 30 days after issue; unclaimed projects are deleted after 30 days without new data (SSH-key projects are kept); claiming currently works from the account page of the browser tab that started the board
+- [Projects and tokens](https://modgrad.com/docs/projects): tokens expire 30 days after issue; unclaimed projects are deleted after 30 days without new data (SSH-key projects are kept); claim from the account page of the tab that started the board
 - [Limits and pricing](https://modgrad.com/docs/limits): 1 GB per account, 200 MB per anonymous project, 100 runs per project
 - [Agent quickstart on the app](https://app.modgrad.com/llms.txt)
 
 ## Rust SDK
-- [Rust SDK](https://modgrad.com/docs/sdk): what is published, a first brain, which packages need ROCm, known issues; does not build from a clean clone yet
+- [Rust SDK](https://modgrad.com/docs/sdk): a first brain, which packages need ROCm, known issues; does not build from a clean clone yet
 - [The CTM](https://modgrad.com/docs/continuous-thought-machine): ticks, neuron-level memory, U-Net synapse, synchronization, early exit, BPTT
 - [Crates](https://modgrad.com/docs/crates): the crates, the isis runtime, the debugger, examples
 - [Compute backends](https://modgrad.com/docs/compute-gpu): CPU/CUDA/ROCm/KFD/Vulkan dispatch and GPU residency

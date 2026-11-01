@@ -51,8 +51,3 @@ Most recent verdicts are NO, and we publish those too.
   its old ones both came out NO.
 
 Every number above, with its date and verdict: [results](/research/results).
-
-## What is published
-
-The experiments ran on our development branch, which is not published yet; see
-[the SDK overview](/docs/sdk#what-is-published).

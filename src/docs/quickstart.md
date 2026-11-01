@@ -22,8 +22,8 @@ curl -s -X POST https://app.modgrad.com/api/v1/projects
 
 - `token` writes to this project. Keep it like a password.
 - `board` is the dashboard. Anyone with the link can watch it.
-- `claim` holds the project's claim token. Keep it; see
-  [claiming a project](/docs/projects#claiming-a-project).
+- `claim` holds the project's claim token. Keep it; opening it does not claim the
+  project yet. See [claiming a project](/docs/projects#claiming-a-project).
 
 To name the project, send `-d '{"name": "coldstart"}'`; you get
 `anon-coldstart-<16 hex>`.

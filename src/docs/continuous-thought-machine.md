@@ -18,17 +18,16 @@ tick.
 
 At each of the `T` ticks the model:
 
-1. **Attends.** A query projected from the current activations runs multi-head
-   attention over the (layer-normed) input tokens.
-2. **Mixes.** The attention output, concatenated with the activations, goes through
-   the **U-Net synapse** and gives every neuron its next pre-activation.
-3. **Remembers.** Each neuron appends that pre-activation to a trace of its last `M`
-   values, and a small per-neuron network maps the trace to its next activation.
+1. **Attends.** A query from the current activations attends over the
+   (layer-normed) input tokens.
+2. **Mixes.** The attention output and the activations go through the **U-Net
+   synapse**, giving each neuron its next pre-activation.
+3. **Remembers.** Each neuron keeps a trace of its last `M` pre-activations, and a
+   small per-neuron network maps it to the next activation.
 4. **Synchronizes.** Pairs of neurons accumulate a decaying product of their
-   activations over ticks. Two such vectors are kept: one for the output, one for
-   the attention query.
-5. **Predicts.** The output synchronization is projected to a prediction and a
-   certainty for this tick.
+   activations: one vector for the output, one for the attention query.
+5. **Predicts.** The output synchronization gives a prediction and a certainty for
+   this tick.
 
 More thinking costs more ticks, not more parameters.
 
@@ -68,7 +67,8 @@ power-of-two widths; see [known issues](/docs/sdk#known-issues-in-the-published-
 | `Certainty` | stop when an entropy-derived certainty passes a threshold |
 | `AdaptiveGate` | a learned linear halt gate on the synchronization: each tick gives λ, and the loop stops when the cumulative exit probability passes a threshold |
 
-The gate is regularized with a KL term. λ can be read at every tick.
+The gate is regularized with a KL term. Depth then depends on the input, and λ can
+be read at every tick.
 
 ## Loss
 
@@ -100,12 +100,12 @@ the backward pass against finite differences. Hot operations go through
 ## The region graph and the /play brain
 
 `modgrad_ctm::graph` wires CTMs into a directed graph of regions (`RegionalConfig`,
-`RegionalWeights`). Each region is its own CTM; regions pass activations over
-learned linear connections, and an optional router learns which regions feed which
-on each tick. A global synchronization over all regions feeds one read-out. The
-`eight_region_small` preset has four cortical regions of 32 neurons and four of 8,
-named input, attention, output, motor, cerebellum, basal ganglia, insula and
-hippocampus. The names are intended roles; no test shows the regions take them on.
+`RegionalWeights`). Regions pass activations over learned linear connections, an
+optional router learns which regions feed which on each tick, and a global
+synchronization over all regions feeds one read-out. `eight_region_small` has four
+cortical regions of 32 neurons and four of 8, named input, attention, output, motor,
+cerebellum, basal ganglia, insula and hippocampus. No test shows the regions take on
+those roles.
 
 The brain on [/play](/play) is an `eight_region_small` brain (cortex width 32),
 trained on 9×9 maze images and compiled to WebAssembly. It predicts a 20-step route

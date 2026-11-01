@@ -1,0 +1,77 @@
+{
+  "script": "scripts/measure-maze.ts",
+  "what": "walk-solve: the route walked from the start on the model's path mask alone (never the walls), at the most certain tick within the budget, verified by the maze rules",
+  "ticks": 160,
+  "model": {
+    "checkpoint": "S2_spatial_11_s1.ckpt.json",
+    "name": "S2_spatial_11",
+    "params": 27522,
+    "train_ticks": [
+      20,
+      40
+    ],
+    "params_loaded_by_wasm": 27522
+  },
+  "sets": {
+    "11s": {
+      "side": 11,
+      "cells": 5,
+      "n": 1000,
+      "solve": {
+        "20": 0.916,
+        "40": 0.998,
+        "80": 0.997,
+        "120": 0.997,
+        "160": 0.997
+      }
+    },
+    "17a": {
+      "side": 17,
+      "cells": 8,
+      "n": 1000,
+      "solve": {
+        "20": 0.621,
+        "40": 0.873,
+        "80": 0.995,
+        "120": 0.995,
+        "160": 0.995
+      }
+    },
+    "25a": {
+      "side": 25,
+      "cells": 12,
+      "n": 300,
+      "solve": {
+        "20": 0.43333333333333335,
+        "40": 0.6166666666666667,
+        "80": 0.8333333333333334,
+        "120": 0.94,
+        "160": 0.9766666666666667
+      }
+    },
+    "33a": {
+      "side": 33,
+      "cells": 16,
+      "n": 300,
+      "solve": {
+        "20": 0.32,
+        "40": 0.4533333333333333,
+        "80": 0.6566666666666666,
+        "120": 0.7733333333333333,
+        "160": 0.87
+      }
+    }
+  },
+  "wasm_parity": {
+    "per_set": 100000,
+    "mismatches": 0
+  },
+  "wasm_ms_per_forward_node": {
+    "11s": 126,
+    "17a": 299,
+    "25a": 664,
+    "33a": 1145
+  },
+  "sdk_commit": "a015a0971f57ce9148e071206dac2667e6c7f3a8",
+  "measured": "2026-11-02"
+}

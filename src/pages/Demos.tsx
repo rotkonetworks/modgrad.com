@@ -8,6 +8,8 @@ import "@/demos/demos.css";
 // One chunk per demo: its code and data load only when its page opens.
 const pages: Record<string, Component> = {
   magnus: lazy(() => import("@/demos/magnus/Magnus")),
+  maze: lazy(() => import("@/demos/maze/MazeDemo")),
+  neurons: lazy(() => import("@/demos/neurons/Neurons")),
 };
 
 export function DemoHub() {

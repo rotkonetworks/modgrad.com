@@ -85,6 +85,24 @@ emit(
   ),
 );
 
+emit(
+  "/demos/maze",
+  variant(
+    "Maze solver — modgrad",
+    "A Continuous Thought Machine on the pixel lattice solves mazes in your browser: watch its path estimate spread over internal ticks, then the route it walks.",
+    "/demos/maze",
+  ),
+);
+
+emit(
+  "/demos/neurons",
+  variant(
+    "What a chess neuron sees — modgrad",
+    "Twelve neurons of a small chess CTM: the positions that push each one up and down, how that formed over training, and whether a one-line description survives a near-miss check.",
+    "/demos/neurons",
+  ),
+);
+
 // community / contact
 emit(
   "/contact",
@@ -125,11 +143,11 @@ for (const [from, to] of Object.entries(redirects)) {
 }
 
 // sitemap.xml
-const urls = ["/", "/demos", "/demos/magnus", "/contact", ...pagePaths];
+const urls = ["/", "/demos", "/demos/magnus", "/demos/maze", "/demos/neurons", "/contact", ...pagePaths];
 const sitemap =
   `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
   urls.map((u) => `  <url><loc>${SITE}${u}</loc></url>`).join("\n") +
   `\n</urlset>\n`;
 writeFileSync(join(dist, "sitemap.xml"), sitemap);
 
-console.log(`prerendered ${pagePaths.length + 6} routes, ${Object.keys(redirects).length} redirects + sitemap`);
+console.log(`prerendered ${pagePaths.length + 8} routes, ${Object.keys(redirects).length} redirects + sitemap`);

@@ -1,0 +1,8 @@
+{
+  "sdk_commit": "a015a0971f57ce9148e071206dac2667e6c7f3a8",
+  "sdk_dirty_files": 0,
+  "exporter": "crates/modgrad-wasm/examples/maze_demo_export.rs",
+  "engine": "crates/modgrad-wasm (wasm32-unknown-unknown, release, wasm-bindgen 0.2.129)",
+  "checkpoint": "S2_spatial_11_s1.ckpt.json",
+  "checkpoint_sha256": "f6c7bd3720773d19456c75c0f74cdf7041cbbe5176912e02f3a4948255f08879"
+}

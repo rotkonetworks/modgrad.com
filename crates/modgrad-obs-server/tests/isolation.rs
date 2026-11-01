@@ -67,3 +67,22 @@ async fn the_api_keeps_serving_other_origins() {
         assert_eq!(hv(h, "cross-origin-embedder-policy").as_deref(), Some("require-corp"), "{uri}");
     }
 }
+
+#[tokio::test]
+async fn the_app_shell_is_not_stored_and_its_assets_are_left_alone() {
+    // review r25, R25-01 (defence in depth): the HTML shell carries no-store, so a browser that honours
+    // it keeps the page out of the back/forward cache and Back loads it afresh; the hashed assets do not
+    let app = app("nostore");
+    for uri in ["/", "/login", "/account", "/index.html"] {
+        let (code, h) = get(&app, uri).await;
+        assert_eq!(code, StatusCode::OK, "{uri}");
+        assert_eq!(hv(&h, "cache-control").as_deref(), Some("no-store"), "{uri}");
+        assert_eq!(hv(&h, "cross-origin-opener-policy").as_deref(), Some("same-origin"), "isolation is kept: {uri}");
+        assert_eq!(hv(&h, "cross-origin-embedder-policy").as_deref(), Some("require-corp"), "{uri}");
+    }
+    for uri in ["/assets/worker.js", "/assets/store.wasm"] {
+        let (code, h) = get(&app, uri).await;
+        assert_eq!(code, StatusCode::OK, "{uri}");
+        assert_eq!(hv(&h, "cache-control"), None, "{uri}");
+    }
+}

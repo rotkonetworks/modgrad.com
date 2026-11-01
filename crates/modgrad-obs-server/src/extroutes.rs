@@ -504,8 +504,32 @@ pub(crate) async fn link(AxState(st): AxState<AppState>, peer: Option<ConnectInf
     let (id, p) = pending_of(&st, &h)?;
     let current = session(&st, &h);
     let kind = p.identity.cred();
-    st.auth.take_challenge(id.as_bytes());
-    let f = finish_core(&st, &h, peer, current, kind.clone(), false, true)?;
+    // held for this link in place, as create holds it: a second link (or create) racing this one
+    // finds no match and is refused, instead of finishing too (review r25, R25-02)
+    let held = st.auth.update_challenge(id.as_bytes(), |c| match c {
+        Challenge::ExtPending(q) if !q.tab.is_empty() && nonce_matches(&h, &q.tab) => Some(std::mem::take(&mut q.tab)),
+        _ => None,
+    });
+    let tab = held.flatten().ok_or_else(|| perr(StatusCode::GONE, "ext_expired", "this sign-in expired; start again"))?;
+    let f = match finish_core(&st, &h, peer, current, kind.clone(), false, true) {
+        Ok(f) => {
+            st.auth.take_challenge(id.as_bytes());
+            f
+        }
+        Err(e) => {
+            // refused (taken meanwhile, a limit): the tab nonce goes back, unless a sign-in ended the
+            // pending identity (or a continuation renewed it) meanwhile
+            st.auth.update_challenge(id.as_bytes(), |c| {
+                if let Challenge::ExtPending(q) = c
+                    && q.tab.is_empty()
+                    && q.ticket.is_none()
+                {
+                    q.tab = tab;
+                }
+            });
+            return Err(e);
+        }
+    };
     debug_assert_eq!(f.account, account);
 
     let mut r = json_status(StatusCode::OK, json!({ "account": { "id": f.account, "created": f.created_at }, "linked": f.linked, "created": false, "next": p.dest.fragment() }));

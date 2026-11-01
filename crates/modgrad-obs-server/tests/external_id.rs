@@ -1542,3 +1542,64 @@ async fn a_sign_in_racing_claims_always_ends_the_waiting_login() {
     }
     assert_eq!(survived, 0, "{survived} of {rounds} waiting logins survived a non-continuation sign-in");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_links_of_one_pending_identity_succeed_once() {
+    // R25-02 (probe Q1): `link` took the entry without checking that it got it, so concurrent links
+    // with the same session, cookie and nonce all finished (97 of 150 rounds had more than one 200).
+    // It now holds the entry in place as `create` does: exactly one 200 per round
+    use std::sync::Arc;
+    let t = Arc::new(app("r25-links").await);
+    let line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl r25";
+    let rounds = 60;
+    let mut not_one = 0;
+    for i in 0..rounds {
+        let ip = format!("10.4.{}.{}", i / 200, i % 200 + 1);
+        let tok = t.auth.ssh_login_token(&"SHA256:r25links", line).unwrap();
+        let so = call(&t, "POST", "/api/v1/auth/ssh/consume", R { ip: Some(&ip), ..Default::default() }, json!({ "token": tok })).await;
+        assert_eq!(so.status, StatusCode::OK, "{}", so.body);
+        let s = so.set("mg_session").unwrap();
+        t.fake.set(|k| k.hf_sub = format!("r25-links-{i}"));
+        let (f, query) = flow(&t, "hf", "?next=account", R { session: Some(&s), ip: Some(&ip), ..Default::default() }).await;
+        let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&s), ip: Some(&ip), ..Default::default() }).await;
+        let pf = pend(&t, &c).await;
+        let mut hs = vec![];
+        for k in 0..4 {
+            let (t, s, pf) = (t.clone(), s.clone(), pf.clone());
+            let lip = format!("10.5.{i}.{k}");
+            hs.push(tokio::spawn(async move { call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&s), pending: Some(&pf), ip: Some(&lip), ..Default::default() }, Value::Null).await.status }));
+        }
+        let mut oks = 0;
+        for h in hs {
+            let st = h.await.unwrap();
+            if st == StatusCode::OK {
+                oks += 1;
+            } else {
+                assert!(matches!(st, StatusCode::GONE | StatusCode::NOT_FOUND), "a losing link is refused as expired or not found ({st})");
+            }
+        }
+        if oks != 1 {
+            not_one += 1;
+        }
+        assert!(t.auth.cred_registered(&hf_cred(&format!("r25-links-{i}"))));
+    }
+    assert_eq!(not_one, 0, "{not_one} of {rounds} rounds did not have exactly one successful link");
+}
+
+#[tokio::test]
+async fn a_refused_link_keeps_the_pending_identity() {
+    // R25-02: link holds the entry in place, so a refusal from finish_core gives the tab its nonce back
+    // (before, the entry was taken out first and lost). Played by a login another account took meanwhile
+    let t = app("r25-link-refused").await;
+    let (s, _) = email_session(&t, "me@example.org", None).await;
+    let (f, query) = flow(&t, "hf", "?next=account", R { session: Some(&s), ..Default::default() }).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    // another browser signs up with the same Hugging Face login while this one waits
+    let (_, other) = sign_up_with_hf(&t).await;
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert!(r.status.is_client_error(), "{} {}", r.status, r.body);
+    assert_eq!(t.auth.holder_of(&hf_cred("hf-sub-1")).as_deref(), Some(other.as_str()), "not moved");
+    let g = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!(g.status, StatusCode::OK, "the tab still holds it: {}", g.body);
+}

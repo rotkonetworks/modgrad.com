@@ -742,8 +742,9 @@ const CORP: header::HeaderName = header::HeaderName::from_static("cross-origin-r
 /// downloads carry a sandboxing CSP): nosniff and a referrer policy always;
 /// the app's CSP, no framing and cross-origin isolation (COOP `same-origin`
 /// with COEP `require-corp`, which the wasm reader's thread pool needs) on
-/// HTML; COEP and CORP `same-origin` on the app's files; no-store on API
-/// responses, which may be authenticated.
+/// HTML, and no-store on it (the shell; not the hashed assets); COEP and CORP
+/// `same-origin` on the app's files; no-store on API responses, which may be
+/// authenticated.
 async fn headers_layer(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let api = req.uri().path().contains("/api/") || req.uri().path().starts_with("/graphql") || req.uri().path().starts_with("/files/");
     let mut r = next.run(req).await;
@@ -764,6 +765,11 @@ async fn headers_layer(req: axum::extract::Request, next: axum::middleware::Next
         if app_page {
             // cross-origin isolation: the run worker's thread pool needs SharedArrayBuffer
             set(h, COOP, "same-origin");
+            // the page is a small shell, fetched again on every visit; no-store also keeps it out of
+            // the back/forward cache where browsers honour that, so Back loads it afresh (defence in
+            // depth for review r25, R25-01: the page itself ends a waiting login on a bfcache restore).
+            // The hashed assets it loads carry no cache header here and are not affected.
+            set(h, header::CACHE_CONTROL, "no-store");
         }
     }
     // COEP on everything the app serves, not only its HTML: a worker (and the workers it starts)

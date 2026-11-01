@@ -1,7 +1,7 @@
 import { A, useLocation } from "@solidjs/router";
 import { createSignal, For, Show } from "solid-js";
 import Logo from "@/components/Logo";
-import { nav, site } from "@/data/site";
+import { appUrl, nav, site } from "@/data/site";
 import { theme, toggleTheme } from "@/lib/theme";
 
 export default function Header() {
@@ -61,8 +61,8 @@ export default function Header() {
           >
             {theme() === "dark" ? "☾" : "☀"}
           </button>
-          <a href="/docs" class="hidden lg:inline-flex btn btn-primary h-9 ml-2 px-4 text-[.88rem]">
-            Get started
+          <a href={appUrl} rel="external" class="hidden lg:inline-flex btn btn-primary h-9 ml-2 px-4 text-[.88rem]">
+            Open app
           </a>
         </nav>
 
@@ -96,8 +96,8 @@ export default function Header() {
               }
             </For>
             <div class="flex items-center gap-3 pt-2">
-              <a href="/docs" class="btn btn-primary h-10 flex-1 justify-center" onClick={() => setOpen(false)}>
-                Get started
+              <a href={appUrl} rel="external" class="btn btn-primary h-10 flex-1 justify-center">
+                Open app
               </a>
               <button onClick={toggleTheme} class="btn h-10 px-4" aria-label="toggle theme">
                 {theme() === "dark" ? "☾ dark" : "☀ light"}

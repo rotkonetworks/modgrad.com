@@ -4,7 +4,7 @@ import { site } from "@/data/site";
 
 const cols = [
   {
-    title: "Architecture",
+    title: "Research",
     links: [
       ["Continuous Thought Machine", "/docs/continuous-thought-machine"],
       ["Brain composition", "/docs/brain-composition"],
@@ -41,7 +41,7 @@ export default function Footer() {
               <span class="text-[1.02rem] font-600">modgrad</span>
             </A>
             <p class="text-dim text-sm max-w-[30ch] leading-relaxed">
-              Continuous Thought Machines and multi-region brains, as plain Rust crates. No framework, no YAML.
+              Experiment tracking for training runs, and the research behind it. Open source.
             </p>
             <div class="flex flex-wrap gap-2 mt-4">
               <a href={site.repo} target="_blank" rel="noopener" class="chip">GitHub ↗</a>

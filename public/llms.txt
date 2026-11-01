@@ -1,8 +1,14 @@
 # modgrad
 
-> Composable Rust crates for building brains: Continuous Thought Machines, multi-region composition, bio-inspired learning, and full-residency GPU training. No framework. No YAML. Just functions.
+> Experiment tracking for training runs. A drop-in for the W&B SDK, no signup to start: `pip install modgrad`, run your script, open the board link it prints. Open source (MIT, Rotko Networks), early beta. The app is at https://app.modgrad.com.
 
-modgrad is an open-source SDK (MIT, by Rotko Networks) for building general intelligence out of composable parts. You assemble neural runtimes from primitives you can reason about — a Continuous Thought Machine (a faithful Rust port of the Sakana AI CTM, arXiv 2505.05522), multi-region brains, neuromodulated learning, multimodal codecs, transformers, and GPU residency.
+## Use it
+- [The app](https://app.modgrad.com/): live dashboards that your browser parses (Rust compiled to wasm); anonymous projects are kept 30 days and can be claimed
+- [Agent quickstart](https://app.modgrad.com/llms.txt): HTTP API, SSH pipe (`python train.py 2>&1 | ssh ssh.modgrad.com`), MCP
+- [Source](https://github.com/rotkonetworks/modgrad)
+
+## Research
+modgrad also holds our research: Continuous Thought Machines and multi-region brains, as Rust crates.
 
 ## Docs
 - [Introduction](https://modgrad.com/docs/introduction): What modgrad is and its design philosophy

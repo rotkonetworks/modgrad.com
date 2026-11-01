@@ -53,7 +53,7 @@ export default function Footer() {
           {cols.map((col) => (
             <div>
               <div class="eyebrow mb-3">{col.title}</div>
-              <ul class="flex flex-col gap-2">
+              <ul class="flex flex-col gap-2 list-none p-0 m-0">
                 {col.links.map((l) => (
                   <li>
                     {l.ext ? (

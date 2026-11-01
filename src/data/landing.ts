@@ -21,22 +21,22 @@ export const evidence = {
   cards: [
     {
       tag: "reasoning",
-      title: "Solves bigger problems by thinking longer",
-      body: "A CTM trained only on 11×11 mazes solves 99.4% of them. Run for more internal ticks, the same model solves 93% of 25×25 mazes and 81% of 33×33 mazes, sizes it never trained on.",
+      title: "Solves bigger mazes when given more ticks",
+      body: "Trained only on 11×11 mazes, a CTM that marks the path square by square (a simpler setup than the CTM paper's, which writes the route out as moves) solves 99.4% of new 11×11 mazes. A plain recurrent network that is not a CTM does that too. The CTM's edge is size: given more internal ticks than it trained with, it solves 89% of 25×25 and 77% of 33×33 mazes at the registered budget of 4 ticks per side, and 93% and 81% at 160 ticks, the most we tested (mean of 3 training seeds).",
       href: "/demos/maze",
       link: "Watch it solve a maze",
     },
     {
       tag: "memory",
       title: "Learns what to remember",
-      body: "Given 32 bytes per chess game, a small trained encoder recalls who played a position 26–27 points more often than random codes of the same size, picking among 8 players. It works on positions far from anything a raw-board memory keeps.",
+      body: "Given 32 bytes per chess game, a small trained encoder recalls who played a position 26–27 points more often than random codes of the same size, picking among 8 players. It works on positions far from anything a raw-board memory keeps. The demo asks a different question, naming the one game out of 10,000, so its numbers differ.",
       href: "/demos/magnus",
       link: "Try the recall test",
     },
     {
       tag: "interpretability",
-      title: "Reads the network's own neurons",
-      body: "For every neuron, at every saved checkpoint: its strongest inputs up and down, how it fires and what reads it, so you can watch neurons form as the network learns. In our development SDK; publishing next.",
+      title: "Shows every neuron, checkpoint by checkpoint",
+      body: "For each neuron of a CTM, at every saved checkpoint: the inputs that push it up and down and how its activity is spread. On a small chess model the clearest neurons track the phase of the game (AUROC up to 0.96). We test our own labels too: none of 12 one-line descriptions survived a one-move near-miss check, so we don't claim to know what the neurons compute yet. In our development SDK; publishing next.",
       href: "/demos/neurons",
       link: "See what a chess neuron sees",
     },

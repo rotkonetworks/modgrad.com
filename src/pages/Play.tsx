@@ -58,8 +58,10 @@ const SIZE = 9;
 const MODEL_VER = "20260703-full-brain-training";
 const STEP_LABELS = ["Up", "Down", "Left", "Right", "Wait"] as const;
 
-// Measured offline (headless, the shipped wasm + weights, 200 random 9×9 mazes,
-// the brain's final-tick route from the start image, argmax per step).
+// Measured offline during development, 2026-10-10 (headless, the shipped wasm + weights,
+// 200 random 9×9 mazes, the brain's final-tick route from the start image, argmax per
+// step). The numbers are recorded in site commit 4f106c8's message; the measuring
+// script is not committed.
 const MEASURED = {
   n: 200,
   firstStep: "199",
@@ -1501,8 +1503,8 @@ export default function Play() {
             </div>
             <div>
               <div class="eyebrow mb-1.5">How good it is</div>
-              Early. Measured on {MEASURED.n} random 9×9 mazes with the default
-              (cortex 32) brain: first step right in {MEASURED.firstStep}; on
+              Early. Measured during development on {MEASURED.n} random 9×9 mazes
+              with the default (cortex 32) brain (the script is not committed): first step right in {MEASURED.firstStep}; on
               average the first {MEASURED.meanMatch} of about {MEASURED.meanLen}{" "}
               steps match the shortest route; {MEASURED.fullyCorrect} of{" "}
               {MEASURED.n} routes correct all the way to the goal.

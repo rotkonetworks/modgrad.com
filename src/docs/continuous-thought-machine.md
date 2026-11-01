@@ -114,8 +114,8 @@ regions take them on.
 
 The brain on [/play](/play) is an `eight_region_small` brain (cortex width 32),
 trained on 9×9 maze images and compiled to WebAssembly. It predicts a 20-step route
-from the image. Measured on the demo's own engine and weights (200 random 9×9 mazes,
-2026-10-10):
+from the image. Measured during development on the demo's own engine and weights
+(200 random 9×9 mazes, 2026-10-10; the script is not committed):
 
 | | |
 |---|---|

@@ -1,0 +1,229 @@
+//! The wire between the app and the identity broker (docs/design/obs-external-identity.md §5),
+//! the client the app uses, and the server loop the broker binary runs. The providers themselves
+//! (the only code that makes outbound calls) are [`crate::idp`].
+//!
+//! One JSON line each way over a unix socket, one request per connection:
+//!
+//! * `{"op":"providers"}` -> `{"ok":true,"providers":["hf","github"]}` (those with a client secret)
+//! * `{"op":"begin","provider":"hf","redirect_uri":"…"}` -> `{"ok":true,"url","state","verifier","nonce"}`
+//! * `{"op":"finish","provider":"hf","redirect_uri","code","verifier","nonce","iss"?}` ->
+//!   `{"ok":true,"identity":{issuer,subject,display}}`
+//!
+//! A failure is `{"ok":false,"error":"…"}`; the text goes to the app's log, never to the browser.
+//! Both ends check the peer's UID (`SO_PEERCRED`): the broker serves only the app's UID, and the
+//! app talks only to a socket whose owner is the broker's UID. Every line is bounded and every
+//! call has a deadline.
+
+use crate::auth::{Issuer, VerifiedIdentity};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+
+/// The largest request or reply line.
+pub const MAX_LINE: usize = 16 << 10;
+/// How long one call may take end to end (the broker's provider calls have their own, shorter).
+pub const CALL_DEADLINE: Duration = Duration::from_secs(25);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum Request {
+    Providers,
+    Begin { provider: Issuer, redirect_uri: String },
+    Finish { provider: Issuer, redirect_uri: String, code: String, verifier: String, nonce: String, #[serde(default)] iss: Option<String> },
+}
+
+/// What `begin` hands the app to keep for the callback.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Begun {
+    pub url: String,
+    pub state: String,
+    pub verifier: String,
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub providers: Option<Vec<Issuer>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub begun: Option<Begun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<VerifiedIdentity>,
+}
+
+impl Reply {
+    fn empty() -> Reply {
+        Reply { ok: true, error: None, providers: None, begun: None, identity: None }
+    }
+    pub fn err(e: impl Into<String>) -> Reply {
+        Reply { ok: false, error: Some(e.into()), ..Reply::empty() }
+    }
+}
+
+/// What the broker serves; [`crate::idp::Idp`] is the real one.
+pub trait Providers: Send + Sync + 'static {
+    fn configured(&self) -> Vec<Issuer>;
+    fn begin(&self, provider: Issuer, redirect_uri: &str) -> Result<Begun, String>;
+    fn finish(&self, provider: Issuer, redirect_uri: &str, code: &str, verifier: &str, nonce: &str, iss: Option<&str>) -> Result<VerifiedIdentity, String>;
+}
+
+/// Which peer UIDs the broker serves: inclusive ranges (`61184-65519,1000`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UidSet(pub Vec<(u32, u32)>);
+
+impl UidSet {
+    pub fn parse(s: &str) -> Result<UidSet, String> {
+        let mut v = Vec::new();
+        for p in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let (a, b) = p.split_once('-').unwrap_or((p, p));
+            let (a, b): (u32, u32) = (a.parse().map_err(|_| format!("{p:?} is not a uid or a uid range"))?, b.parse().map_err(|_| format!("{p:?} is not a uid or a uid range"))?);
+            if a > b {
+                return Err(format!("{p:?}: the range is backwards"));
+            }
+            v.push((a, b));
+        }
+        if v.is_empty() {
+            return Err("no uid given".into());
+        }
+        Ok(UidSet(v))
+    }
+    pub fn contains(&self, uid: u32) -> bool {
+        self.0.iter().any(|(a, b)| (*a..=*b).contains(&uid))
+    }
+    /// Just the calling process's own UID (tests, single-user setups).
+    pub fn current() -> UidSet {
+        let u = unsafe { libc::geteuid() };
+        UidSet(vec![(u, u)])
+    }
+}
+
+/// Bind the broker socket at `path` (mode 0666: the peer-UID check, not the file mode, decides).
+pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
+    let _ = std::fs::remove_file(path);
+    let l = UnixListener::bind(path)?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    Ok(l)
+}
+
+/// Serve until the task is dropped. A connection from a UID outside `allow` is closed unread.
+pub async fn serve(listener: UnixListener, allow: UidSet, idp: Arc<dyn Providers>) {
+    // bounded concurrency: a connection storm from the app's UID costs a queue, not threads
+    let slots = Arc::new(tokio::sync::Semaphore::new(16));
+    loop {
+        let Ok((s, _)) = listener.accept().await else { continue };
+        match s.peer_cred() {
+            Ok(c) if allow.contains(c.uid()) => {}
+            Ok(c) => {
+                tracing::warn!("idp broker: refused a peer with uid {}", c.uid());
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!("idp broker: no peer credentials: {e}");
+                continue;
+            }
+        }
+        let Ok(permit) = slots.clone().acquire_owned().await else { continue };
+        let idp = idp.clone();
+        tokio::spawn(async move {
+            let _p = permit;
+            let r = tokio::time::timeout(CALL_DEADLINE, handle(s, idp)).await;
+            if r.is_err() {
+                tracing::warn!("idp broker: a call timed out");
+            }
+        });
+    }
+}
+
+async fn read_line(s: &mut UnixStream) -> Result<String, String> {
+    let mut line = Vec::new();
+    let mut r = BufReader::new(s).take(MAX_LINE as u64 + 1);
+    r.read_until(b'\n', &mut line).await.map_err(|e| e.to_string())?;
+    if line.len() > MAX_LINE {
+        return Err("line too long".into());
+    }
+    String::from_utf8(line).map_err(|_| "not utf-8".into())
+}
+
+async fn handle(mut s: UnixStream, idp: Arc<dyn Providers>) {
+    let reply = match read_line(&mut s).await.and_then(|l| serde_json::from_str::<Request>(&l).map_err(|e| format!("bad request: {e}"))) {
+        Err(e) => Reply::err(e),
+        Ok(Request::Providers) => Reply { providers: Some(idp.configured()), ..Reply::empty() },
+        Ok(req) => {
+            // provider calls block (ureq); keep them off the reactor
+            tokio::task::spawn_blocking(move || match req {
+                Request::Begin { provider, redirect_uri } => match idp.begin(provider, &redirect_uri) {
+                    Ok(b) => Reply { begun: Some(b), ..Reply::empty() },
+                    Err(e) => Reply::err(e),
+                },
+                Request::Finish { provider, redirect_uri, code, verifier, nonce, iss } => match idp.finish(provider, &redirect_uri, &code, &verifier, &nonce, iss.as_deref()) {
+                    Ok(i) => Reply { identity: Some(i), ..Reply::empty() },
+                    Err(e) => Reply::err(e),
+                },
+                Request::Providers => unreachable!(),
+            })
+            .await
+            .unwrap_or_else(|_| Reply::err("broker task failed"))
+        }
+    };
+    let mut line = serde_json::to_vec(&reply).unwrap_or_default();
+    line.push(b'\n');
+    let _ = s.write_all(&line).await;
+}
+
+/// The app's end. `expect_uid` is the broker's UID: a socket answering from any other UID is
+/// not trusted (a squatter on the path).
+#[derive(Debug, Clone)]
+pub struct Client {
+    path: PathBuf,
+    expect_uid: u32,
+}
+
+impl Client {
+    pub fn new(path: impl Into<PathBuf>, expect_uid: u32) -> Client {
+        Client { path: path.into(), expect_uid }
+    }
+    /// Expect the broker to run as this process's own UID (tests).
+    pub fn same_user(path: impl Into<PathBuf>) -> Client {
+        Client::new(path, unsafe { libc::geteuid() })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    async fn call(&self, req: &Request) -> Result<Reply, String> {
+        tokio::time::timeout(CALL_DEADLINE + Duration::from_secs(2), async {
+            let mut s = UnixStream::connect(&self.path).await.map_err(|e| format!("broker unreachable: {e}"))?;
+            let peer = s.peer_cred().map_err(|e| format!("no peer credentials: {e}"))?;
+            if peer.uid() != self.expect_uid {
+                return Err(format!("the socket is served by uid {}, not the broker's {}", peer.uid(), self.expect_uid));
+            }
+            let mut line = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+            line.push(b'\n');
+            s.write_all(&line).await.map_err(|e| e.to_string())?;
+            let l = read_line(&mut s).await?;
+            let r: Reply = serde_json::from_str(&l).map_err(|e| format!("bad broker reply: {e}"))?;
+            if r.ok { Ok(r) } else { Err(r.error.unwrap_or_else(|| "refused".into())) }
+        })
+        .await
+        .map_err(|_| "broker timed out".to_string())?
+    }
+
+    pub async fn providers(&self) -> Result<Vec<Issuer>, String> {
+        self.call(&Request::Providers).await?.providers.ok_or_else(|| "no provider list".into())
+    }
+    pub async fn begin(&self, provider: Issuer, redirect_uri: &str) -> Result<Begun, String> {
+        self.call(&Request::Begin { provider, redirect_uri: redirect_uri.into() }).await?.begun.ok_or_else(|| "no flow".into())
+    }
+    pub async fn finish(&self, provider: Issuer, redirect_uri: &str, code: &str, verifier: &str, nonce: &str, iss: Option<&str>) -> Result<VerifiedIdentity, String> {
+        let r = Request::Finish { provider, redirect_uri: redirect_uri.into(), code: code.into(), verifier: verifier.into(), nonce: nonce.into(), iss: iss.map(String::from) };
+        self.call(&r).await?.identity.ok_or_else(|| "no identity".into())
+    }
+}

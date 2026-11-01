@@ -18,6 +18,9 @@
 pub mod account;
 pub mod auth;
 pub mod bounded;
+pub mod broker;
+#[cfg(feature = "idp-broker")]
+pub mod idp;
 pub mod error;
 pub mod extid;
 pub mod files;

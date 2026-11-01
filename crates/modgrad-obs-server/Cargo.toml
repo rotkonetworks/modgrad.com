@@ -6,13 +6,21 @@ description = "Zebra-style tower services (Ingest, State, ReadState) serving mod
 license = "MIT"
 
 [features]
-default = ["h3", "ssh"]
+default = ["h3", "ssh", "idp-broker"]
 # HTTP/3 (QUIC) listener next to the TCP one: `modgrad-server --h3 <udp addr>`.
 h3 = ["dep:quinn", "dep:h3", "dep:h3-quinn", "dep:rustls", "dep:rcgen", "dep:bytes", "dep:http-body-util"]
 # The SSH door: `modgrad-server --ssh <tcp addr>`; `python train.py | ssh <host>`.
 ssh = ["dep:russh", "dep:bytes"]
 # `--mail jmap`: sign-in emails through a JMAP server (Stalwart). Off by default.
 jmap = ["dep:ureq"]
+# modgrad-idp-broker (src/idp.rs): the only process that talks to Hugging Face / GitHub
+# (docs/design/obs-external-identity.md §5). modgrad-server itself never calls this code.
+idp-broker = ["dep:ureq"]
+
+[[bin]]
+name = "modgrad-idp-broker"
+path = "src/bin/modgrad-idp-broker.rs"
+required-features = ["idp-broker"]
 
 [dependencies]
 modgrad-obs = { path = "../modgrad-obs", default-features = false }
@@ -21,7 +29,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 # the metadata store (meta.rs); bundled: no system libsqlite3 needed
 rusqlite = { version = "0.32", features = ["bundled"] }
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util"] }
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio", "server", "service"] }
 http-body = "1"

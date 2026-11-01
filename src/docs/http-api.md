@@ -124,4 +124,6 @@ session or a token for the project.
 Every error is JSON `{"error", "example", "help", "message"}`: what was wrong, a
 corrected request, and both as one paragraph. 400 is a bad body, 401 a missing,
 unknown or expired token, 403 a token that does not cover this run, 413 a body or
-storage limit (see [limits](/docs/limits)), 503 and 504 mean overloaded: retry.
+storage limit (see [limits](/docs/limits)), 409 a run that has its own run token,
+429 too many MCP calls at once, 507 the server is short of disk (retry later; the
+reply has `Retry-After`), and 503 and 504 mean overloaded: retry.

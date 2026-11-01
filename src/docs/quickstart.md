@@ -55,7 +55,8 @@ until `wandb.finish()` (or the end of the script).
 ## What the W&B door covers
 
 The server answers the calls the `wandb` client makes to log a run: run creation
-and resume, history, config, summary, finish, and file uploads. Media,
+and resume, history, config, summary, finish, and file uploads; also `wandb.Api()`
+reads, sweeps and `use_artifact` downloads. Media,
 `wandb.save()` files and artifact files are stored as the run's files;
 `wandb.Table` and `wandb.Image` also show up as a table event and an image.
 
@@ -63,8 +64,8 @@ The unmodified client is tested against the server with a suite of 25 cases,
 among them the basic loop, context manager, resume by id, config access, `define_metric`,
 tables, images, histograms, plots, artifacts, `wandb.watch`, the Hugging Face
 Trainer, Lightning's `WandbLogger`, environment variables, offline and disabled
-modes, several runs in one process and summary semantics. All 25 pass on the build
-that runs app.modgrad.com.
+modes, several runs in one process and summary semantics. All 25 pass against the
+server code that runs app.modgrad.com (run 2026-10-31).
 
 ## Not using wandb?
 

@@ -30,10 +30,11 @@ export default function Home() {
             </div>
 
             <div id="quickstart" class="min-w-0 flex flex-col gap-3 scroll-mt-24">
-              <CopyCode text={hero.install} label="install command" />
-              <CopyCode text={hero.snippet} label="Python example" />
-              <p class="text-[.86rem] text-mute mt-1">{hero.keepWandbIntro}</p>
-              <CopyCode text={hero.keepWandb} label="environment variables for the wandb package" />
+              <p class="text-[.86rem] text-mute">{hero.stepGet}</p>
+              <CopyCode text={hero.get} label="command that creates a project" />
+              <p class="text-[.86rem] text-mute mt-2">{hero.stepRun}</p>
+              <CopyCode text={hero.run} label="environment for the wandb package" />
+              <p class="text-[.86rem] text-mute mt-1">{hero.note}</p>
             </div>
           </div>
         </div>
@@ -70,7 +71,23 @@ export default function Home() {
         </dl>
       </section>
 
-      {/* 4 research */}
+      {/* 4 neurons (coming) */}
+      <section class="container-page pt-20" aria-labelledby={s.neurons.id}>
+        <h2 id={s.neurons.id} class={h2}>{s.neurons.h2}</h2>
+        <div class="mt-5 flex flex-col gap-4">
+          <For each={s.neurons.body}>{(t) => <p class={para}>{t}</p>}</For>
+        </div>
+      </section>
+
+      {/* 5 pricing */}
+      <section class="container-page pt-20" aria-labelledby={s.pricing.id}>
+        <h2 id={s.pricing.id} class={h2}>{s.pricing.h2}</h2>
+        <div class="mt-5 flex flex-col gap-4">
+          <For each={s.pricing.body}>{(t) => <p class={para}>{t}</p>}</For>
+        </div>
+      </section>
+
+      {/* 6 research */}
       <section class="container-page pt-20" aria-labelledby={s.research.id}>
         <h2 id={s.research.id} class={h2}>{s.research.h2}</h2>
         <div class="mt-5 flex flex-col gap-4">

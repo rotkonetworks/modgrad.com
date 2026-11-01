@@ -22,7 +22,7 @@ claim it. Each write resets that clock, but not the token's: the token stops wor
 **30 days after it was made** (`expires_unix` in the reply), however often you
 write. To keep logging past that, [claim the project](#claiming-a-project) and make
 a new token. Today that works for a board started with *Start tracking*, from the
-same browser tab, before its token expires.
+browser tab that started it, before its token expires.
 
 The [SSH pipe](/docs/ssh) gives every SSH key its own project. It belongs to the key
 and is kept, not deleted after 30 days.
@@ -63,8 +63,9 @@ You claim an anonymous project on the account page of
 [app.modgrad.com](https://app.modgrad.com). Today the page offers a **claim**
 button only for boards started with *Start tracking* in the same browser tab: the
 tab keeps the board's token, and the claim needs it while it is still live (30 days
-from when it was made). So start the board, sign in in that tab, open the account
-page and press **claim**.
+from when it was made). So sign in (in any tab), then go back to the tab that
+started the board, reload it, open the account page there and press **claim**.
+Closing that tab loses the token.
 
 Claiming a project you started from the command line (with `curl` or the wandb
 package) is coming to the account page. Keep the `claim` URL from the reply that

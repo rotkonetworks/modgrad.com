@@ -23,7 +23,7 @@
 - [Results](https://modgrad.com/research/results): dated log of pre-registered results with their verdicts
 
 ## Links
-- [Tracker source on GitHub](https://github.com/rotkonetworks/modgrad.com) (the published branch predates the live build: last updated 2026-10-13; the W&B support is not in it yet)
+- [Tracker source on GitHub](https://github.com/rotkonetworks/modgrad.com) (the published branch predates the live build: last updated 2026-10-13; its W&B-compatible server (WANDB_BASE_URL) is not in it yet)
 - [Tracker issues](https://github.com/rotkonetworks/modgrad.com/issues)
 - [Rust SDK source on GitHub](https://github.com/rotkonetworks/modgrad)
 - [Discussions, in the SDK repository](https://github.com/rotkonetworks/modgrad/discussions) (the tracker repository has none)

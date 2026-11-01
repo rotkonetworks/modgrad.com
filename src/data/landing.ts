@@ -14,7 +14,7 @@ export const hero = {
     pre: "Running on our own servers; ",
     link: "the source is on GitHub",
     href: repos.tracker,
-    post: " (the published branch predates the live build: last updated 2026-10-13; the W&B support is not in it yet).",
+    post: " (the published branch is older than the live app).",
   },
   stepGet: "1. Press Start tracking. You get a board and a token, no account.",
   stepRun: "2. Copy the token, and the project name from the board's address (#project=anon-…), into the lines below. Then run your wandb script. It needs no code changes, unless it passes project= to wandb.init(); then drop that argument.",
@@ -37,7 +37,7 @@ export const sections = {
     h2: "No account to start.",
     body: [
       "A project needs no account. You get a token that can write to it and a board link anyone you send it to can watch.",
-      "The token works for 30 days from when it was made. To keep a board you started with Start tracking, sign in in the same browser tab within those 30 days, claim it on the account page and make a new token; a claimed project is yours to keep, private or public. Claiming a board you started from the command line is coming to the account page. An unclaimed project is deleted after 30 days without new data.",
+      "The token works for 30 days from when it was made. To keep a board you started with Start tracking, sign in, then claim it from the account page of the tab that started it within those 30 days, and make a new token; a claimed project is yours to keep, private or public. Claiming a board you started from the command line is coming to the account page. An unclaimed project is deleted after 30 days without new data.",
     ],
   },
   browser: {
@@ -102,7 +102,7 @@ export const sections = {
       pre: "The ",
       link: "tracker's source on GitHub",
       href: repos.tracker,
-      post: " is behind the live build: its published branch was last updated 2026-10-13, and the W&B support is not in it yet.",
+      post: " is behind the live build: its published branch was last updated 2026-10-13, and its W&B-compatible server (WANDB_BASE_URL) is not in it yet.",
     },
     issues: ["Report an issue on GitHub", repos.trackerIssues],
   },

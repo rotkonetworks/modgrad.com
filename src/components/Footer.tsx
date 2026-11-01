@@ -7,7 +7,7 @@ import { appUrl, site } from "@/data/site";
 type Link = { label: string; href: string; app?: boolean; ext?: boolean; title?: string };
 
 const trackerSourceNote =
-  "The published branch predates the live build: last updated 2026-10-13; the W&B support is not in it yet.";
+  "The published branch predates the live build: last updated 2026-10-13; its W&B-compatible server (WANDB_BASE_URL) is not in it yet.";
 
 const cols: { title: string; links: Link[] }[] = [
   {

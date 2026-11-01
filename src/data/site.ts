@@ -30,8 +30,7 @@ export const nav: readonly { label: string; href: string; ext?: boolean; app?: b
   { label: "Play", href: "/play" },
   {
     label: "GitHub",
-    href: site.trackerRepo,
+    href: "https://github.com/rotkonetworks",
     ext: true,
-    title: "Tracker source on GitHub. The published branch predates the live build: last updated 2026-10-13; the W&B support is not in it yet.",
   },
 ];

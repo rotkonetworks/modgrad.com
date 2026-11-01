@@ -15,4 +15,6 @@ export const redirects: Record<string, string> = {
   "/docs/multimodal": "/docs/crates",
   "/docs/foundation-models": "/docs/crates",
   "/docs/faq": "/docs/quickstart",
+  // the old maze demo; the demos now live at /demos
+  "/play": "/demos",
 };

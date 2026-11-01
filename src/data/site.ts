@@ -27,7 +27,7 @@ export const appUrl = `${APP}/`;
 export const nav: readonly { label: string; href: string; ext?: boolean; app?: boolean; title?: string }[] = [
   { label: "Docs", href: "/docs" },
   { label: "Research", href: "/research" },
-  { label: "Play", href: "/play" },
+  { label: "Demos", href: "/demos" },
   {
     label: "GitHub",
     href: "https://github.com/rotkonetworks",

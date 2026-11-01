@@ -22,7 +22,7 @@ const cols: { title: string; links: Link[] }[] = [
       { label: "Overview", href: "/research" },
       { label: "The CTM", href: "/docs/continuous-thought-machine" },
       { label: "Results", href: "/research/results" },
-      { label: "Play", href: "/play" },
+      { label: "Demos", href: "/demos" },
     ],
   },
   {

@@ -1,0 +1,8 @@
+{
+  "sdk_commit": "74b2e9b50d82d3cd77c4e13c63bf997141789c58",
+  "sdk_dirty_files": 0,
+  "exporter": "crates/modgrad-tasks/src/bin/magnus_export.rs",
+  "args": "--store recall_store_10000_0.jsonl --encoder m3c/encoder.bin --cues 2000 --seed 0",
+  "store_sha256": "5f1b2d0222efed68132427a932c1e9df94084bfe8883532d624232f4377d0243",
+  "encoder_sha256": "ba858789272c2ce4079cd374c4146de5e1735c0418dd2408e32c0307131bd7d0"
+}

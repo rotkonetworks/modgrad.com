@@ -67,13 +67,21 @@ const homeBody =
   `<p><a href="${status.issues[1]}">${h(status.issues[0])}</a></p></main>`;
 emit("/", variant(siteCopy.title, DEFAULT_DESC, "/").replace('<div id="app"></div>', `<div id="app">${homeBody}</div>`));
 
-// play — interactive demo
+// demos: the hub and one page per demo
 emit(
-  "/play",
+  "/demos",
   variant(
-    "Watch it think — modgrad",
-    "A small 8-region CTM brain looks at a maze image and predicts a 20-step route over its internal ticks, live in your browser. It usually gets the first steps right and then drifts. Runs as the modgrad SDK compiled to WebAssembly.",
-    "/play",
+    "Demos — modgrad",
+    "Our models, running in your browser: a chess memory that names a game from one position, and more. Every number on these pages comes from a committed script.",
+    "/demos",
+  ),
+);
+emit(
+  "/demos/magnus",
+  variant(
+    "The Magnus test — modgrad",
+    "Show a memory one position from 10,000 stored chess games and it names the game. A learned 64-bit key against raw boards, both in 32 bytes a game, live in your browser.",
+    "/demos/magnus",
   ),
 );
 
@@ -117,11 +125,11 @@ for (const [from, to] of Object.entries(redirects)) {
 }
 
 // sitemap.xml
-const urls = ["/", "/play", "/contact", ...pagePaths];
+const urls = ["/", "/demos", "/demos/magnus", "/contact", ...pagePaths];
 const sitemap =
   `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
   urls.map((u) => `  <url><loc>${SITE}${u}</loc></url>`).join("\n") +
   `\n</urlset>\n`;
 writeFileSync(join(dist, "sitemap.xml"), sitemap);
 
-console.log(`prerendered ${pagePaths.length + 5} routes, ${Object.keys(redirects).length} redirects + sitemap`);
+console.log(`prerendered ${pagePaths.length + 6} routes, ${Object.keys(redirects).length} redirects + sitemap`);

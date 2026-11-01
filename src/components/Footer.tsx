@@ -46,7 +46,7 @@ export default function Footer() {
               <span class="text-[1.02rem] font-600">modgrad</span>
             </A>
             <p class="text-dim text-sm max-w-[30ch] leading-relaxed">
-              Experiment tracking, a Rust SDK, and the research we use them for.
+              A research lab for memory and interpretability, and the tools we use.
             </p>
           </div>
 

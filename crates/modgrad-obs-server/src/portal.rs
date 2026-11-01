@@ -536,7 +536,8 @@ pub(crate) fn json_status(status: StatusCode, v: Value) -> Response {
 }
 
 /// What presenting a credential did: the account, whether the credential joined a signed-in
-/// account or made a new one, and the session cookie to set when there was no session.
+/// account or made a new one, and the session cookie to set: a new session when there was none, or
+/// the rotated one when a credential was proven again in its own session (review r21, R21-01).
 pub(crate) struct Finished {
     pub account: String,
     pub created_at: Option<f64>,
@@ -562,19 +563,22 @@ pub(crate) fn finish_core(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo
     if current.is_none() && acct.as_ref().is_some_and(|a| a.auto) && !may_create() {
         return Err(AccountError::RateLimited("too many new accounts; try again later".into()).into());
     }
-    match &current {
-        // a credential of this account proven again in its session: fresh for a while
-        Some((cur, c)) if !linked && *cur == account => st.auth.mark_proven(c, &kind)?,
-        _ => {}
-    }
     if linked && let Some(a) = &acct {
         cred_notice(st, h, a, &kind, true);
     }
-    let cookie = if current.is_none() {
-        let c = st.auth.new_session_with(&account, &ua(h), Some(&kind))?;
-        Some(session_cookie(st, h, &c))
-    } else {
-        None
+    let cookie = match &current {
+        None => {
+            let c = st.auth.new_session_with(&account, &ua(h), Some(&kind))?;
+            Some(session_cookie(st, h, &c))
+        }
+        // a credential of this account proven again in its session: a new cookie, fresh for a
+        // while, and the old one ends, so a stolen copy of it never becomes fresh, whatever route
+        // or link made its owner prove a credential (review r21, R21-01)
+        Some((cur, c)) if !linked && *cur == account => match st.auth.rotate_session(c, &ua(h), &kind)? {
+            Some(n) => Some(session_cookie(st, h, &n)),
+            None => return Err(signed_out()),
+        },
+        Some(_) => None,
     };
     Ok(Finished { created_at: acct.as_ref().map(|a| a.created), account, linked, created, cookie })
 }
@@ -674,6 +678,10 @@ async fn logout(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
     }
     let mut r = StatusCode::NO_CONTENT.into_response();
     r.headers_mut().insert(header::SET_COOKIE, set_cookie(&st, &h, "", 0));
+    // an external sign-in in flight or waiting for its choice ends with the session (review r21, R21-02)
+    for c in crate::extroutes::end_with_session(&st, &h) {
+        r.headers_mut().append(header::SET_COOKIE, c);
+    }
     Ok(r)
 }
 

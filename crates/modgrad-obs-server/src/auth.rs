@@ -249,11 +249,20 @@ pub struct VerifiedIdentity {
 }
 
 impl VerifiedIdentity {
-    /// The credential this identity is. The display name is cleaned (no control characters, 100 chars).
+    /// The credential this identity is. The display name is cleaned (no control characters, no
+    /// invisible format characters such as bidi overrides, review r21; 100 chars).
     pub fn cred(&self) -> CredKind {
-        let display = self.display.as_ref().map(|d| d.chars().filter(|c| !c.is_control()).take(100).collect::<String>()).filter(|d| !d.is_empty());
+        let display = self.display.as_ref().map(|d| d.chars().filter(|c| !c.is_control() && !invisible_format(*c)).take(100).collect::<String>()).filter(|d| !d.is_empty());
         CredKind::External { issuer: self.issuer, subject: self.subject.clone(), display }
     }
+}
+
+/// Unicode format characters (category Cf) that change how the text around them is shown without
+/// being seen: bidi embeddings, overrides, isolates and marks, zero-width characters, the soft
+/// hyphen, the BOM and the interlinear annotation marks. A provider's display name is free text
+/// (review r21, R21-02: it is shown on the "add this login?" prompt).
+fn invisible_format(c: char) -> bool {
+    matches!(c as u32, 0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
 }
 
 /// An in-app notice of a change to the account's sign-in methods (design §1.5): accounts without

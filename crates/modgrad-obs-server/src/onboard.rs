@@ -50,7 +50,7 @@ async fn pipe(AxState(st): AxState<AppState>, h: HeaderMap) -> Response {
     ([(header::CONTENT_TYPE, TEXT)], render(PIPE_PY, &st.base_url(&h))).into_response()
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 

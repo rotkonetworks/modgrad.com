@@ -24,7 +24,9 @@ use tokio::net::{UnixListener, UnixStream};
 
 /// The largest request or reply line.
 pub const MAX_LINE: usize = 16 << 10;
-/// How long one call may take end to end (the broker's provider calls have their own, shorter).
+/// How long one call may take once its line is read, waiting for a worker included (the broker's
+/// provider calls have their own, shorter; the app gives up 2 s after this). Review r21, R21-03:
+/// the wait had no deadline, and a call was made for a client that had long given up.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(25);
 /// How long a connection may take to send its request line. Only then does it take one of the
 /// [`WORKERS`] (review r20, R20-03: 20 idle connections held all 16 and sign-in stopped).
@@ -33,6 +35,11 @@ pub const READ_DEADLINE: Duration = Duration::from_secs(2);
 pub const WORKERS: usize = 16;
 /// Connections still sending their request line, at most; past it a new one is closed unread.
 pub const READERS: usize = 256;
+/// Requests read and waiting for a worker, at most; past it one is answered `busy` at once (R21-03).
+pub const WAITERS: usize = 64;
+/// After `accept` fails (no descriptors left, EMFILE), wait this long before the next: the error
+/// repeats until a connection closes, and retrying at once spins a core (R21-03).
+pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -121,13 +128,34 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
 
 /// Serve until the task is dropped. A connection from a UID outside `allow` is closed unread.
 pub async fn serve(listener: UnixListener, allow: UidSet, idp: Arc<dyn Providers>) {
+    serve_with(listener, allow, idp, CALL_DEADLINE).await
+}
+
+/// [`serve`] with another call deadline (tests).
+pub async fn serve_with(listener: UnixListener, allow: UidSet, idp: Arc<dyn Providers>, deadline: Duration) {
     // bounded concurrency: a connection storm from the app's UID costs a queue, not threads. A
     // connection reads its request line first (at most READ_DEADLINE, among READERS), then waits for
-    // one of the WORKERS: one that never sends a line never holds a worker, and the accept loop never waits
+    // one of the WORKERS (among at most WAITERS, all within `deadline`): one that never sends a line
+    // never holds a worker, and the accept loop never waits
     let slots = Arc::new(tokio::sync::Semaphore::new(WORKERS));
     let readers = Arc::new(tokio::sync::Semaphore::new(READERS));
+    let waiters = Arc::new(tokio::sync::Semaphore::new(WAITERS));
+    let mut accept_failing = false;
     loop {
-        let Ok((s, _)) = listener.accept().await else { continue };
+        let (s, _) = match listener.accept().await {
+            Ok(c) => {
+                accept_failing = false;
+                c
+            }
+            Err(e) => {
+                if !accept_failing {
+                    tracing::warn!("idp broker: accept: {e}");
+                }
+                accept_failing = true;
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
         match s.peer_cred() {
             Ok(c) if allow.contains(c.uid()) => {}
             Ok(c) => {
@@ -143,7 +171,7 @@ pub async fn serve(listener: UnixListener, allow: UidSet, idp: Arc<dyn Providers
             tracing::warn!("idp broker: {READERS} connections are still sending; refused one");
             continue;
         };
-        let (idp, slots) = (idp.clone(), slots.clone());
+        let (idp, slots, waiters) = (idp.clone(), slots.clone(), waiters.clone());
         tokio::spawn(async move {
             let mut s = s;
             let line = match tokio::time::timeout(READ_DEADLINE, read_line(&mut s)).await {
@@ -151,8 +179,24 @@ pub async fn serve(listener: UnixListener, allow: UidSet, idp: Arc<dyn Providers
                 Err(_) => return, // sent nothing in time: closed, no reply
             };
             drop(reading);
-            let Ok(_p) = slots.acquire_owned().await else { return };
-            let r = tokio::time::timeout(CALL_DEADLINE, handle(s, line, idp)).await;
+            let Ok(waiting) = waiters.try_acquire_owned() else {
+                reply(&mut s, &Reply::err("busy")).await;
+                return;
+            };
+            // one deadline over the wait for a worker and the call
+            let r = tokio::time::timeout(deadline, async move {
+                let Ok(_p) = slots.acquire_owned().await else { return };
+                drop(waiting);
+                // a client that hung up while it waited gets no provider call made for it. Cheap:
+                // it sent its one line, so the read side is empty until it closes (0 = EOF; the
+                // app never half-closes, it waits for the reply with its write side open)
+                let mut b = [0u8; 1];
+                if matches!(s.try_read(&mut b), Ok(0)) {
+                    return;
+                }
+                handle(s, line, idp).await
+            })
+            .await;
             if r.is_err() {
                 tracing::warn!("idp broker: a call timed out");
             }
@@ -191,7 +235,11 @@ async fn handle(mut s: UnixStream, line: Result<String, String>, idp: Arc<dyn Pr
             .unwrap_or_else(|_| Reply::err("broker task failed"))
         }
     };
-    let mut line = serde_json::to_vec(&reply).unwrap_or_default();
+    self::reply(&mut s, &reply).await;
+}
+
+async fn reply(s: &mut UnixStream, r: &Reply) {
+    let mut line = serde_json::to_vec(r).unwrap_or_default();
     line.push(b'\n');
     let _ = s.write_all(&line).await;
 }

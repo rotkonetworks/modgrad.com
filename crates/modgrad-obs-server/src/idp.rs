@@ -79,8 +79,11 @@ struct DiscoCache {
     disco: Option<Disco>,
     /// The last failed fetch and why (see [`FAILURE_TTL`]).
     failed: Option<(Instant, String)>,
-    /// The last JWKS re-read for an unknown key (see [`JWKS_REFETCH_EVERY`]).
+    /// The last JWKS re-read for an unknown key that succeeded (see [`JWKS_REFETCH_EVERY`]).
     refetched: Option<Instant>,
+    /// The last one that failed: the next may come [`FAILURE_TTL`] later, not a minute (review r21,
+    /// R21-06: a blip during a real rotation blocked Hugging Face sign-in for 60 s).
+    refetch_failed: Option<Instant>,
 }
 
 pub struct Idp {
@@ -208,15 +211,15 @@ impl Idp {
         }
         let _one = self.fetching.lock().unwrap();
         let uri = {
-            let mut g = self.disco.lock().unwrap();
+            let g = self.disco.lock().unwrap();
             // another caller re-read it while this one waited
             if let Some(d) = g.disco.as_ref().filter(|d| jwks_has(&d.jwks, kid)) {
                 return d.jwks.clone();
             }
-            if g.refetched.is_some_and(|t| t.elapsed() < JWKS_REFETCH_EVERY) {
+            if g.refetched.is_some_and(|t| t.elapsed() < JWKS_REFETCH_EVERY) || g.refetch_failed.is_some_and(|t| t.elapsed() < FAILURE_TTL) {
                 return cached;
             }
-            g.refetched = Some(Instant::now());
+            // the window starts when a re-read is done (single flight: `fetching` is held across it)
             match g.disco.as_ref() {
                 Some(d) => d.jwks_uri.clone(),
                 None => return cached,
@@ -225,13 +228,16 @@ impl Idp {
         match self.get_json(&uri, &[]) {
             Ok(jwks) => {
                 tracing::info!("idp: re-read the JWKS for a key it did not have");
-                if let Some(d) = self.disco.lock().unwrap().disco.as_mut() {
+                let mut g = self.disco.lock().unwrap();
+                (g.refetched, g.refetch_failed) = (Some(Instant::now()), None);
+                if let Some(d) = g.disco.as_mut() {
                     d.jwks = jwks.clone();
                 }
                 jwks
             }
             Err(e) => {
                 tracing::warn!("idp: JWKS re-read failed: {e}");
+                self.disco.lock().unwrap().refetch_failed = Some(Instant::now());
                 cached
             }
         }

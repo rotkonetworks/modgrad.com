@@ -235,8 +235,9 @@ async fn an_unknown_identity_makes_no_account_until_create_is_chosen() {
     let pf = c.set("__Host-mg_ext_pending").unwrap();
     assert_ne!(pf, f);
     // what the screen may show: the provider and the display name, nothing else
-    let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
-    assert_eq!(p.json(), json!({ "issuer": "huggingface", "title": "Hugging Face", "display": "alice", "signed_in": false }));
+    let mut p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await.json();
+    assert!(p.as_object_mut().unwrap().remove("age").is_some_and(|a| a.as_u64().is_some()), "seconds since it was started (review r21)");
+    assert_eq!(p, json!({ "issuer": "huggingface", "title": "Hugging Face", "display": "alice", "signed_in": false }));
     // cross-site POSTs are refused
     let x = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pf), fetch_site: Some("cross-site"), ..Default::default() }, Value::Null).await;
     assert_eq!(x.status, StatusCode::FORBIDDEN);
@@ -555,25 +556,38 @@ const PENDING: &str = "__Host-mg_ext_pending";
 
 #[tokio::test]
 async fn start_is_refused_cross_site() {
-    // R20-01: start passes the CSRF rule of the state-changing routes, though it is a GET
+    // R20-01: start passes the CSRF rule of the state-changing routes, though it is a GET; review
+    // r21 (R21-01): signed in, only `same-origin` (`none` is also a link opened from a mail app)
     let t = app("r20-csrf").await;
     let (s, _) = email_session(&t, "me@example.org", None).await;
-    for (site, session, ok) in [
-        (Some("cross-site"), None, false),
-        (Some("cross-site"), Some(s.as_str()), false),
-        (Some("same-site"), Some(s.as_str()), false),
-        (Some("same-origin"), Some(s.as_str()), true),
-        (Some("none"), Some(s.as_str()), true),
-        // no Sec-Fetch-Site (an old browser, curl): as for a POST, refused only with the session cookie
-        (None, None, true),
-        (None, Some(s.as_str()), false),
+    for (method, site, session, ok) in [
+        ("GET", Some("cross-site"), None, false),
+        ("GET", Some("cross-site"), Some(s.as_str()), false),
+        ("GET", Some("same-site"), Some(s.as_str()), false),
+        ("GET", Some("same-origin"), Some(s.as_str()), true),
+        ("GET", Some("none"), Some(s.as_str()), false),
+        ("GET", Some("none"), None, true),
+        // spellings that are not exactly `same-origin` fail closed (r21 probe P4)
+        ("GET", Some("Same-Origin"), Some(s.as_str()), false),
+        ("GET", Some("same-origin, cross-site"), Some(s.as_str()), false),
+        ("GET", Some(""), Some(s.as_str()), false),
+        ("HEAD", Some("cross-site"), Some(s.as_str()), false),
+        ("HEAD", Some("same-origin"), Some(s.as_str()), true),
+        // no Sec-Fetch-Site (an old browser, curl): refused only with the session cookie, with a page
+        // that says why (R21-07)
+        ("GET", None, None, true),
+        ("HEAD", None, None, true),
+        ("GET", None, Some(s.as_str()), false),
     ] {
-        let r = call(&t, "GET", "/auth/ext/hf/start", R { session, fetch_site: site, ..Default::default() }, Value::Null).await;
+        let r = call(&t, method, "/auth/ext/hf/start", R { session, fetch_site: site, ..Default::default() }, Value::Null).await;
         if ok {
-            assert_eq!(r.status, StatusCode::SEE_OTHER, "{site:?} {session:?}: {}", r.body);
+            assert_eq!(r.status, StatusCode::SEE_OTHER, "{method} {site:?} {session:?}: {}", r.body);
             assert!(r.set("__Host-mg_ext").is_some());
         } else {
-            assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("csrf")), "{site:?} {session:?}");
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{method} {site:?} {session:?}");
+            if site.is_some() && method == "GET" {
+                assert_eq!(r.json()["code"], json!("csrf"), "{site:?} {session:?}");
+            }
             assert!(r.set("__Host-mg_ext").is_none() && r.location().is_empty(), "no flow, no trip to the provider");
         }
     }
@@ -603,8 +617,10 @@ async fn a_stale_cookie_and_a_cross_site_start_cannot_become_fresh() {
     let (f, query) = flow(&t, "hf", "?next=account", R { session: Some(&s), ..Default::default() }).await;
     let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&s), pending: Some(&pf), ..Default::default() }).await;
     assert!(c.location().starts_with("https://app.example.test/#view=account"), "{}", c.location());
-    assert!(t.auth.session_state(&s).unwrap().2);
-    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    // in a new session (review r21, R21-01): the old cookie ended
+    let n = c.set("mg_session").unwrap();
+    assert!(t.auth.session_state(&n).unwrap().2 && t.auth.session_state(&s).is_none());
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&n), ..Default::default() }, Value::Null).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.json()["account"]["id"], json!(acct));
 }
@@ -685,9 +701,11 @@ async fn confirming_with_the_accounts_own_login_keeps_the_pending_identity() {
     // "Confirm with Hugging Face": a new flow while the GitHub identity waits in its own cookie
     let (f, query) = flow(&t, "hf", "?next=account", R { session: Some(&s), pending: Some(&pf), ..Default::default() }).await;
     let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&s), pending: Some(&pf), ..Default::default() }).await;
-    // back to the account page, told that something is waiting; the pending cookie is untouched
+    // back to the account page, told that something is waiting; the pending cookie is untouched;
+    // the session is a new one (review r21, R21-01)
     assert_eq!(c.location(), "https://app.example.test/#view=account&ext=pending");
     assert!(c.set(PENDING).is_none(), "{:?}", c.h);
+    let s = c.set("mg_session").unwrap();
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
     assert_eq!(p.json()["issuer"], json!("github"));
     let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
@@ -702,4 +720,163 @@ async fn confirming_with_the_accounts_own_login_keeps_the_pending_identity() {
     let x = call(&t, "DELETE", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
     assert_eq!((x.status, x.set(PENDING).as_deref()), (StatusCode::NO_CONTENT, Some("")));
     assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await.status, StatusCode::GONE);
+}
+
+// ---------------------------------------------------------------- review r21
+
+#[tokio::test]
+async fn a_start_link_opened_from_a_mail_app_cannot_refresh_a_stolen_stale_cookie() {
+    // R21-01 (probe P1): a link opened from another application arrives with Sec-Fetch-Site: none and
+    // the session cookie; r20 let `none` through, the provider bounced straight back, and the
+    // callback made the session, and the attacker's copy of its cookie, fresh
+    let t = app("r21-none").await;
+    let (s, _) = sign_up_with_hf(&t).await;
+    t.auth.backdate_session(&s, modgrad_obs_server::account::REAUTH_SECS + 5.0);
+    let r = call(&t, "GET", "/auth/ext/hf/start?next=account", R { session: Some(&s), fetch_site: Some("none"), ..Default::default() }, Value::Null).await;
+    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("csrf")));
+    assert!(r.set("__Host-mg_ext").is_none() && r.location().is_empty(), "no flow, no trip to the provider");
+    assert!(!t.auth.session_state(&s).unwrap().2, "still stale");
+    // so the attacker's own GitHub cannot be added with the copy
+    t.fake.set(|k| k.gh_id = 666);
+    let (f, query) = flow(&t, "github", "?next=account", R { session: Some(&s), ..Default::default() }).await;
+    let c = cb(&t, "github", &query, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
+    let pf = c.set(PENDING).unwrap();
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("reauth")));
+    // signed out, a typed address or a bookmark (`none`) still starts a sign-in
+    let r = call(&t, "GET", "/auth/ext/hf/start", R { fetch_site: Some("none"), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn proving_a_credential_again_rotates_the_session_and_ends_the_old_cookie() {
+    // R21-01: whatever starts a re-proof, the copy of the cookie someone else holds stays stale; the
+    // browser that proved gets a new cookie, fresh
+    let t = app("r21-rotate").await;
+    let (old, acct) = sign_up_with_hf(&t).await;
+    t.auth.backdate_session(&old, modgrad_obs_server::account::REAUTH_SECS + 5.0);
+    // a GitHub login waits to be added (the attacker's, or the owner's own: the server cannot tell)
+    let (f, query) = flow(&t, "github", "?next=account", R { session: Some(&old), ..Default::default() }).await;
+    let c = cb(&t, "github", &query, R { flow: Some(&f), session: Some(&old), ..Default::default() }).await;
+    let pf = c.set(PENDING).unwrap();
+    // the owner confirms with Hugging Face from the app's own page
+    let (f, query) = flow(&t, "hf", "?next=account", R { session: Some(&old), pending: Some(&pf), ..Default::default() }).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&old), pending: Some(&pf), ..Default::default() }).await;
+    assert_eq!(c.location(), "https://app.example.test/#view=account&ext=pending");
+    let new = c.set("mg_session").expect("the callback sets the rotated session");
+    assert_ne!(new, old);
+    assert!(c.raw_cookie("mg_session").contains("Max-Age=") && !c.raw_cookie("mg_session").contains("Max-Age=0"), "{}", c.raw_cookie("mg_session"));
+    // the old cookie is dead, not merely stale: the copy can neither read nor add
+    assert!(t.auth.session(&old).is_none() && t.auth.session_state(&old).is_none());
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&old), ..Default::default() }, Value::Null).await;
+    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::UNAUTHORIZED, json!("signed_out")));
+    // the new one is fresh, the same account, and adds the login
+    assert_eq!(t.auth.session_state(&new).map(|s| (s.0, s.2)), Some((acct.clone(), true)));
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&new), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["account"]["id"], json!(acct));
+    // the other re-proof routes share finish_core: an email link proven again in its own session
+    let (e, _) = email_session(&t, "me@example.org", None).await;
+    t.auth.backdate_session(&e, modgrad_obs_server::account::REAUTH_SECS + 5.0);
+    let (e2, _) = email_session(&t, "me@example.org", Some(&e)).await;
+    assert_ne!(e2, e, "a new cookie");
+    assert!(t.auth.session(&e).is_none(), "the old one ended");
+    assert!(t.auth.session_state(&e2).unwrap().2, "the new one is fresh");
+    // a new session is not a sign-out: the session list holds the new one, not both
+    let me = call(&t, "GET", "/api/v1/me", R { session: Some(&e2), ..Default::default() }, Value::Null).await.json();
+    assert_eq!(me["sessions"].as_array().map(|v| v.len()), Some(1), "{}", me["sessions"]);
+}
+
+#[tokio::test]
+async fn sign_out_ends_the_flow_and_the_pending_identity() {
+    // R21-02 (probe P2b): logout cleared only mg_session; a pending identity minted in account A's
+    // session was then added to account B by whoever signed in next in that browser
+    let t = app("r21-logout").await;
+    let (a, _) = sign_up_with_hf(&t).await;
+    let (f, query) = flow(&t, "github", "?next=account", R { session: Some(&a), ..Default::default() }).await;
+    let c = cb(&t, "github", &query, R { flow: Some(&f), session: Some(&a), ..Default::default() }).await;
+    let pa = c.set(PENDING).unwrap();
+    // a second flow, started and not yet back
+    let s2 = call(&t, "GET", "/auth/ext/hf/start?next=account", R { session: Some(&a), fetch_site: Some("same-origin"), ..Default::default() }, Value::Null).await;
+    let f2 = s2.set("__Host-mg_ext").unwrap();
+    let lo = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&a), pending: Some(&pa), flow: Some(&f2), ..Default::default() }, Value::Null).await;
+    assert_eq!(lo.status, StatusCode::NO_CONTENT);
+    assert_eq!(lo.set("mg_session").as_deref(), Some(""));
+    assert_eq!(lo.set(PENDING).as_deref(), Some(""));
+    assert_eq!(lo.set("__Host-mg_ext").as_deref(), Some(""));
+    assert!(lo.raw_cookie(PENDING).contains("Max-Age=0") && lo.raw_cookie(PENDING).contains("Path=/") && lo.raw_cookie(PENDING).contains("Secure"));
+    // and server side, should the jar keep them
+    assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pa), ..Default::default() }, Value::Null).await.status, StatusCode::GONE);
+    let (b, _) = email_session(&t, "b@example.org", None).await;
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&b), pending: Some(&pa), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::GONE, "{}", r.body);
+    let r = cb(&t, "hf", "code=x&state=y", R { flow: Some(&f2), ..Default::default() }).await;
+    assert!(r.location().ends_with("ext_error=ext_expired"), "{}", r.location());
+    // a pending identity started signed out ends with the next sign-out in this browser too
+    t.fake.set(|k| k.gh_id = 31337);
+    let (f, query) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &query, R { flow: Some(&f), ..Default::default() }).await;
+    let pm = c.set(PENDING).unwrap();
+    let lo = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&b), pending: Some(&pm), ..Default::default() }, Value::Null).await;
+    assert_eq!(lo.set(PENDING).as_deref(), Some(""));
+    assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pm), ..Default::default() }, Value::Null).await.status, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn a_pending_identity_started_in_an_account_is_only_that_accounts() {
+    // R21-02: the pending identity records the account its flow started from; another account signed
+    // in in the same browser neither sees nor adds it, and a signed-out browser cannot create with it
+    let t = app("r21-owner").await;
+    let (a, acct_a) = sign_up_with_hf(&t).await;
+    let (f, query) = flow(&t, "github", "?next=account", R { session: Some(&a), ..Default::default() }).await;
+    let c = cb(&t, "github", &query, R { flow: Some(&f), session: Some(&a), ..Default::default() }).await;
+    let pa = c.set(PENDING).unwrap();
+    let (b, acct_b) = email_session(&t, "b@example.org", None).await;
+    assert_ne!(acct_a, acct_b);
+    let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { session: Some(&b), pending: Some(&pa), ..Default::default() }, Value::Null).await;
+    assert_eq!((p.status, p.json()["code"].clone()), (StatusCode::CONFLICT, json!("ext_other_session")), "{}", p.body);
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&b), pending: Some(&pa), ..Default::default() }, Value::Null).await;
+    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::CONFLICT, json!("ext_other_session")), "{}", r.body);
+    let r = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pa), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert_eq!(t.auth.account(&acct_b).unwrap().creds.len(), 1, "nothing added to B");
+    // still A's to add
+    let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { session: Some(&a), pending: Some(&pa), ..Default::default() }, Value::Null).await;
+    assert_eq!(p.status, StatusCode::OK);
+    assert!(p.json()["age"].as_u64().is_some_and(|s| s < 60), "how long ago it was started: {}", p.body);
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&a), pending: Some(&pa), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["account"]["id"], json!(acct_a));
+}
+
+#[tokio::test]
+async fn a_display_name_loses_invisible_format_characters() {
+    // R21-02 (4): a bidi override in a provider's free-text name could make the "add this login?"
+    // prompt read as something else
+    let t = app("r21-bidi").await;
+    t.fake.set(|k| k.hf_name = "alice\u{202E}gh-ecila\u{200B}\u{2066}x\u{FEFF}".into());
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = c.set(PENDING).unwrap();
+    let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
+    let d = p.json()["display"].as_str().unwrap().to_string();
+    assert!(d.contains("alicegh-ecilax"), "{d:?}");
+    assert!(!d.chars().any(|c| matches!(c, '\u{202E}' | '\u{200B}' | '\u{2066}' | '\u{FEFF}')), "{d:?}");
+}
+
+#[tokio::test]
+async fn a_signed_in_start_without_fetch_metadata_gets_a_page_saying_why() {
+    // R21-07: a browser that sends no Sec-Fetch-Site (Safari before 16.4, some webviews) is refused
+    // a signed-in start; it was shown the CSRF layer's bare JSON
+    let t = app("r21-old").await;
+    let (s, _) = email_session(&t, "me@example.org", None).await;
+    let r = call(&t, "GET", "/auth/ext/hf/start?next=account", R { session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.h.get("content-type").unwrap().to_str().unwrap().starts_with("text/html"));
+    assert_eq!(r.h.get("cache-control").unwrap(), "no-store");
+    assert!(r.body.contains("Sec-Fetch-Site") && r.body.contains("passkey") && r.body.contains("Nothing was changed"), "{}", r.body);
+    assert!(r.set("__Host-mg_ext").is_none() && r.location().is_empty());
+    // signed out, the same browser still signs in with the provider
+    let r = call(&t, "GET", "/auth/ext/hf/start", R::default(), Value::Null).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
 }

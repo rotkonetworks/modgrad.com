@@ -453,6 +453,22 @@ impl Auth {
         self.persist(&mut db).map_err(store)
     }
 
+    /// A credential of the session's own account was just proven in it: the session gets a new
+    /// cookie, fresh, and the old cookie ends (review r21, R21-01). A copy of the old cookie (stolen,
+    /// stale) therefore never becomes fresh, whatever made its owner prove a credential again. Same
+    /// account, same opening credential; not a sign-out, so no project epoch moves (signed URLs the
+    /// owner minted stay). None if the old cookie names no live session.
+    pub fn rotate_session(&self, cookie: &str, ua: &str, cred: &CredKind) -> Result<Option<String>, AccountError> {
+        let new = random_b64url(32).map_err(store)?;
+        let now = Self::now();
+        let mut db = self.db.write().unwrap();
+        let Some(old) = db.sessions.remove(&hash(cookie)).filter(|s| s.expires > now) else { return Ok(None) };
+        let ua: String = ua.chars().filter(|c| !c.is_control()).take(200).collect();
+        db.sessions.insert(hash(&new), Session { created: now, last_seen: now, expires: now + self.portal.session_days * 86400.0, ua, proven: Some(now), proven_cred: Some(cred.key()), written: now, ..old });
+        self.persist(&mut db).map_err(store)?;
+        Ok(Some(new))
+    }
+
     /// Signed raw URLs a session minted for the account's projects outlive it by up to their
     /// TTL unless the projects' epoch moves (review r14: a stolen session's URLs lived an hour
     /// after the owner ended it). Ending a session is when the owner says "that was not me".

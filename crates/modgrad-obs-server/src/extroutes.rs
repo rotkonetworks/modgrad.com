@@ -11,9 +11,19 @@
 //! Nothing about the provider's reply is ever in a URL; failures go back as a code from a closed set.
 //!
 //! `start` is a GET but passes [`crate::portal::csrf`]: a flow that ends in the session's own
-//! account makes the session fresh, so another site must not be able to begin one (review r20,
-//! R20-01). The callback cannot pass it (it arrives from the provider); it is bound to the flow by
-//! the cookie and the state, and nothing another site sends it spends the flow (R20-04).
+//! account proves a credential again, so another site must not be able to begin one (review r20,
+//! R20-01). Signed in, it takes `Sec-Fetch-Site: same-origin` only: `none` is also a link opened from
+//! a mail or chat app (review r21, R21-01), and a browser that sends no fetch metadata gets a page
+//! saying so (R21-07). Proving a credential again rotates the session in any case (see
+//! [`crate::portal::finish_core`]), so a stolen copy of the cookie never becomes fresh. The callback
+//! cannot pass the rule (it arrives from the provider); it is bound to the flow by the cookie and the
+//! state, and nothing another site sends it spends the flow (R20-04).
+//!
+//! A pending identity remembers the account its flow started from: one started signed in is only
+//! that account's to add, one started signed out is any account's that signs in next *in this
+//! browser* (the "sign in another way, then add it" choice; the server cannot tell two people in one
+//! browser apart, so the web app asks only in the tab that came back from the provider, and says how
+//! long ago). Sign-out ends both the flow and the pending identity (review r21, R21-02).
 //!
 //! All network traffic is the broker's ([`crate::broker`]); this process has no egress.
 
@@ -65,6 +75,22 @@ fn pending_id(h: &HeaderMap) -> Option<String> {
     cookie_id(h, PENDING_COOKIE)
 }
 
+/// Sign-out: the flow and the pending identity of this browser end with the session, server side
+/// and in the cookie jar (review r21, R21-02). Returns the cookies that clear them.
+pub(crate) fn end_with_session(st: &AppState, h: &HeaderMap) -> [HeaderValue; 2] {
+    if let Some(id) = flow_id(h)
+        && let Some(Challenge::ExtFlow(_)) = st.auth.peek_challenge(id.as_bytes())
+    {
+        st.auth.take_challenge(id.as_bytes());
+    }
+    if let Some(id) = pending_id(h)
+        && let Some(Challenge::ExtPending(_)) = st.auth.peek_challenge(id.as_bytes())
+    {
+        st.auth.take_challenge(id.as_bytes());
+    }
+    [flow_cookie("", 0), pending_cookie("", 0)]
+}
+
 fn ttl_secs(st: &AppState) -> u64 {
     st.auth.portal.ext_ttl.ceil() as u64
 }
@@ -104,14 +130,50 @@ fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
 }
 
+/// A signed-in start from a browser that sends no `Sec-Fetch-Site` (Safari before 16.4, some
+/// embedded webviews): it cannot show that the request came from this site's own page, so it is
+/// refused, with a page that says why instead of the CSRF layer's JSON (review r21, R21-07).
+fn no_fetch_metadata(st: &AppState, h: &HeaderMap, p: Issuer) -> Response {
+    let b = crate::onboard::esc(&st.base_url(h));
+    let t = crate::onboard::esc(p.title());
+    let page = format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>modgrad: this browser cannot use {t} sign-in here</title>
+<style>
+body{{margin:0;background:#f6f1e7;color:#1d1b18;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}}
+@media (prefers-color-scheme: dark){{body{{background:#171512;color:#ebe5d8}}}}
+main{{max-width:640px;margin:0 auto;padding:24px 16px}} h1{{font-size:18px;margin:0 0 12px}} a{{color:#cf3a24}}
+</style></head>
+<body><main>
+<h1>This browser cannot add or confirm a {t} login while signed in</h1>
+<p>To keep another site from starting a sign-in in your name, modgrad needs the browser to say which page a request came from (the <code>Sec-Fetch-Site</code> header). This browser does not send it: it may be too old (Safari before 16.4) or an app's built-in browser.</p>
+<p>Nothing was changed. Update the browser or open modgrad in another one, or use another way to sign in: a passkey, an email link, a zafu wallet or an SSH key.</p>
+<p><a href="{b}/#view=account">Back to your account</a></p>
+</main></body></html>
+"#
+    );
+    (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], page).into_response()
+}
+
 /// `GET /auth/ext/<provider>/start?next=<allow-listed place>`: remember the flow, go to the provider.
 async fn start(AxState(st): AxState<AppState>, Path(slug): Path<String>, Query(q): Query<HashMap<String, String>>, peer: Option<ConnectInfo<SocketAddr>>, h: HeaderMap) -> Response {
     let Some(p) = Issuer::from_slug(&slug) else { return not_found() };
     let Some(ext) = offered(&st, p).await else { return not_found() };
-    // only this site's own pages (or a typed address) begin a flow: one that comes back with the
-    // account's own identity makes the session fresh (review r20, R20-01)
+    // only this site's own pages begin a flow: one that comes back with the account's own identity
+    // proves a credential in the session (review r20, R20-01). Signed out, a typed address or a
+    // bookmark (`none`) may too; signed in, only `same-origin`: `none` is also a link opened from a
+    // mail or chat app, the ordinary way a phishing link arrives (review r21, R21-01)
+    let site = h.get("sec-fetch-site").map(|v| v.to_str().unwrap_or(""));
+    let signed_in = crate::portal::cookie(&h).is_some();
+    if signed_in && site.is_none() {
+        return no_fetch_metadata(&st, &h, p);
+    }
     if let Err(e) = csrf(&st, &h) {
         return e.into_response();
+    }
+    if signed_in && site != Some("same-origin") {
+        return perr(StatusCode::FORBIDDEN, "csrf", "cross-site request refused: signed in, a sign-in starts only from this site's own pages").into_response();
     }
     // the per-address and per-network limits of every challenge (R20-02)
     if let Err(e) = challenge_limit(&st, peer, &h) {
@@ -196,7 +258,7 @@ async fn callback(AxState(st): AxState<AppState>, Path(slug): Path<String>, Quer
             Ok(f) => {
                 // a pending identity waiting in this browser (this sign-in was the confirmation it
                 // needed): the page asks for it again
-                let waiting = if pending_of(&st, &h).is_ok() { "&ext=pending" } else { "" };
+                let waiting = if pending_for(&st, &h, Some(&f.account)).is_ok() { "&ext=pending" } else { "" };
                 back(&st, &h, &format!("{}{waiting}", flow.dest.fragment()), f.cookie.into_iter().chain([clear]).collect())
             }
             Err(e) => failed(&st, &h, err_code(&e)),
@@ -208,7 +270,8 @@ async fn callback(AxState(st): AxState<AppState>, Path(slug): Path<String>, Quer
                 Ok(i) => i,
                 Err(_) => return failed(&st, &h, "ext_failed"),
             };
-            if st.auth.put_challenge_for(pid.as_bytes(), Challenge::ExtPending(ExtPending { identity, dest: flow.dest }), st.auth.portal.ext_ttl).is_err() {
+            let pending = ExtPending { identity, dest: flow.dest, account: flow.account.clone(), started: modgrad_obs::now_unix() };
+            if st.auth.put_challenge_for(pid.as_bytes(), Challenge::ExtPending(pending), st.auth.portal.ext_ttl).is_err() {
                 return failed(&st, &h, "ext_failed");
             }
             // one pending identity per browser: a newer one replaces it
@@ -230,13 +293,27 @@ fn err_code(e: &PortalError) -> &'static str {
     }
 }
 
+/// This browser's pending identity, if the request may see it: one started from an account's
+/// session is that account's only (another account signed in here gets 409 and cannot add it, nor
+/// can a signed-out browser create an account with it; review r21, R21-02).
 fn pending_of(st: &AppState, h: &HeaderMap) -> Result<(String, ExtPending), PortalError> {
+    pending_for(st, h, session(st, h).map(|(a, _)| a).as_deref())
+}
+
+/// [`pending_of`] for the account `me` (the callback: the request's cookie may just have been rotated).
+fn pending_for(st: &AppState, h: &HeaderMap, me: Option<&str>) -> Result<(String, ExtPending), PortalError> {
     let gone = || perr(StatusCode::GONE, "ext_expired", "this sign-in expired; start again");
     let id = pending_id(h).ok_or_else(gone)?;
-    match st.auth.peek_challenge(id.as_bytes()) {
-        Some(Challenge::ExtPending(p)) => Ok((id, p)),
-        _ => Err(gone()),
+    let p = match st.auth.peek_challenge(id.as_bytes()) {
+        Some(Challenge::ExtPending(p)) => p,
+        _ => return Err(gone()),
+    };
+    if let Some(started_from) = &p.account
+        && me != Some(started_from.as_str())
+    {
+        return Err(perr(StatusCode::CONFLICT, "ext_other_session", "this login was started from another account's session; only that account can add it"));
     }
+    Ok((id, p))
 }
 
 /// `GET /api/v1/auth/ext/pending`: who the provider said this is, for the create-or-link screen.
@@ -244,7 +321,10 @@ fn pending_of(st: &AppState, h: &HeaderMap) -> Result<(String, ExtPending), Port
 pub(crate) async fn pending(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
     let (_, p) = pending_of(&st, &h)?;
     let kind = p.identity.cred();
-    Ok(axum::Json(json!({ "issuer": p.identity.issuer.as_str(), "title": p.identity.issuer.title(), "display": kind.label(), "signed_in": session(&st, &h).is_some() })).into_response())
+    // how long ago it was started: the page says so, so that a login someone else began in this
+    // browser does not pass for one's own (review r21, R21-02)
+    let age = (modgrad_obs::now_unix() - p.started).max(0.0).round() as u64;
+    Ok(axum::Json(json!({ "issuer": p.identity.issuer.as_str(), "title": p.identity.issuer.title(), "display": kind.label(), "signed_in": session(&st, &h).is_some(), "age": age })).into_response())
 }
 
 /// `DELETE /api/v1/auth/ext/pending`: forget it.
@@ -288,9 +368,9 @@ pub(crate) async fn create(AxState(st): AxState<AppState>, peer: Option<ConnectI
 /// `POST /api/v1/auth/ext/link`: add the pending identity to the signed-in account, from a
 /// session that proved a credential in the last 10 minutes (design §4.3), with a notice.
 pub(crate) async fn link(AxState(st): AxState<AppState>, peer: Option<ConnectInfo<SocketAddr>>, h: HeaderMap) -> PResult {
-    let (id, p) = pending_of(&st, &h)?;
     // a stale session keeps the pending identity: sign in again here, then confirm
     let (account, _) = need_fresh(&st, &h)?;
+    let (id, p) = pending_of(&st, &h)?;
     let current = session(&st, &h);
     let kind = p.identity.cred();
     st.auth.take_challenge(id.as_bytes());
@@ -299,6 +379,10 @@ pub(crate) async fn link(AxState(st): AxState<AppState>, peer: Option<ConnectInf
 
     let mut r = json_status(StatusCode::OK, json!({ "account": { "id": f.account, "created": f.created_at }, "linked": f.linked, "created": false, "next": p.dest.fragment() }));
     r.headers_mut().append(header::SET_COOKIE, pending_cookie("", 0));
+    // an identity this account already holds is a credential proven again: the session rotated
+    if let Some(c) = f.cookie {
+        r.headers_mut().append(header::SET_COOKIE, c);
+    }
     Ok(r)
 }
 

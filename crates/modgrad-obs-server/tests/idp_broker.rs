@@ -341,3 +341,131 @@ async fn several_audiences_need_azp_to_be_us() {
         }
     }
 }
+
+// ---------------------------------------------------------------- review r21
+
+/// A provider whose calls take as long as asked, and that counts the `finish` calls made.
+struct Slow {
+    begin: std::time::Duration,
+    finish: std::time::Duration,
+    finishes: std::sync::atomic::AtomicUsize,
+}
+
+impl Providers for Slow {
+    fn configured(&self) -> Vec<Issuer> {
+        vec![Issuer::HuggingFace, Issuer::GitHub]
+    }
+    fn begin(&self, _: Issuer, _: &str) -> Result<broker::Begun, String> {
+        std::thread::sleep(self.begin);
+        Err("slow".into())
+    }
+    fn finish(&self, provider: Issuer, _: &str, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<modgrad_obs_server::auth::VerifiedIdentity, String> {
+        self.finishes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(self.finish);
+        Ok(modgrad_obs_server::auth::VerifiedIdentity { issuer: provider, subject: "1".into(), display: None })
+    }
+}
+
+const BEGIN: &[u8] = b"{\"op\":\"begin\",\"provider\":\"huggingface\",\"redirect_uri\":\"https://app.example.test/auth/ext/hf/callback\"}\n";
+const FINISH: &[u8] = b"{\"op\":\"finish\",\"provider\":\"github\",\"redirect_uri\":\"https://app.example.test/auth/ext/github/callback\",\"code\":\"c\",\"verifier\":\"v\",\"nonce\":\"n\"}\n";
+
+/// Connect and send one line, keeping the connection.
+async fn send(path: &std::path::Path, line: &[u8]) -> tokio::net::UnixStream {
+    use tokio::io::AsyncWriteExt;
+    let mut s = tokio::net::UnixStream::connect(path).await.unwrap();
+    s.write_all(line).await.unwrap();
+    s
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wait_for_a_worker_is_inside_the_call_deadline_and_the_queue_is_capped() {
+    // R21-03: after its line was read, a request waited for a worker with no deadline and in a queue
+    // of any length; the deadline started only once it had a worker
+    use tokio::io::AsyncReadExt;
+    let path = sock("r21-wait");
+    let l = broker::bind(&path).unwrap();
+    let secs = std::time::Duration::from_secs;
+    let slow = Arc::new(Slow { begin: secs(5), finish: secs(5), finishes: Default::default() });
+    let deadline = secs(1);
+    let _h = tokio::spawn(broker::serve_with(l, UidSet::current(), slow.clone(), deadline));
+    // every worker busy with a call that outlives the deadline
+    let mut held = Vec::new();
+    for _ in 0..broker::WORKERS {
+        held.push(send(&path, BEGIN).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // WAITERS more wait for a worker; one past them is told "busy" at once
+    let t0 = std::time::Instant::now();
+    let mut waiting = Vec::new();
+    for _ in 0..broker::WAITERS {
+        waiting.push(send(&path, FINISH).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let mut over = send(&path, FINISH).await;
+    let mut out = String::new();
+    tokio::time::timeout(std::time::Duration::from_millis(500), over.read_to_string(&mut out)).await.expect("answered at once").unwrap();
+    assert_eq!(out.trim(), r#"{"ok":false,"error":"busy"}"#);
+    // each waiter is closed unanswered within one deadline of sending its line (waiting included),
+    // not one deadline after it got a worker
+    for mut w in waiting {
+        let mut out = Vec::new();
+        let n = tokio::time::timeout(std::time::Duration::from_secs(3), w.read_to_end(&mut out)).await.expect("closed");
+        assert!(matches!(n, Ok(0)), "{n:?} {out:?}");
+    }
+    assert!(t0.elapsed() < deadline + std::time::Duration::from_millis(900), "{:?}", t0.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_hung_up_while_waiting_costs_no_provider_call() {
+    // R21-03 (probe P3: 300 token-endpoint calls were made for 300 clients that had hung up)
+    use tokio::io::AsyncReadExt;
+    let path = sock("r21-gone");
+    let l = broker::bind(&path).unwrap();
+    let slow = Arc::new(Slow { begin: std::time::Duration::from_millis(1500), finish: std::time::Duration::ZERO, finishes: Default::default() });
+    let _h = tokio::spawn(broker::serve(l, UidSet::current(), slow.clone()));
+    let mut held = Vec::new();
+    for _ in 0..broker::WORKERS {
+        held.push(send(&path, BEGIN).await);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    for _ in 0..40 {
+        drop(send(&path, FINISH).await);
+    }
+    // and one that stays
+    let mut stays = send(&path, FINISH).await;
+    let mut out = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), stays.read_to_string(&mut out)).await.expect("served once a worker is free").unwrap();
+    assert!(out.contains(r#""ok":true"#), "{out}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(slow.finishes.load(std::sync::atomic::Ordering::SeqCst), 1, "only the client still there was served");
+}
+
+#[tokio::test]
+async fn a_failed_jwks_re_read_may_be_retried_after_seconds() {
+    // R21-06: the 60 s window started before the fetch, so a re-read that failed (a blip during a
+    // real rotation) blocked the next one for a minute
+    let f = fake_idp::start().await;
+    let (c, _h) = go(&f, "r21-jwks").await;
+    assert!(hf_round(&c).await.is_ok());
+    let jwks = || f.seen.lock().unwrap().jwks_calls;
+    assert_eq!(jwks(), 1);
+    // the provider rotates, and its JWKS is down for a moment
+    f.set(|k| {
+        k.rotated_kid = Some("fake-key-2".into());
+        k.jwks_down = true;
+    });
+    assert!(hf_round(&c).await.is_err());
+    assert_eq!(jwks(), 2);
+    // not retried at once (a provider that is down is not asked once per sign-in)
+    assert!(hf_round(&c).await.is_err());
+    assert_eq!(jwks(), 2);
+    // but a few seconds later, not a minute
+    f.set(|k| k.jwks_down = false);
+    tokio::time::sleep(std::time::Duration::from_millis(5200)).await;
+    assert!(hf_round(&c).await.is_ok());
+    assert_eq!(jwks(), 3);
+    // a successful re-read starts the minute: a kid nobody published is not re-read again
+    f.set(|k| k.header_kid = Some("never-published".into()));
+    assert!(hf_round(&c).await.is_err());
+    assert_eq!(jwks(), 3);
+}

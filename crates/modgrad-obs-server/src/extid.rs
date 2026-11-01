@@ -59,6 +59,12 @@ pub struct ExtFlow {
 pub struct ExtPending {
     pub identity: VerifiedIdentity,
     pub dest: Dest,
+    /// The account whose session started the flow (None: signed out). Only that account may add
+    /// it; one started signed out may be created, or added by an account signed in here next
+    /// (review r21, R21-02).
+    pub account: Option<String>,
+    /// When the provider's answer came back (unix seconds), for "started N minutes ago".
+    pub started: f64,
 }
 
 /// Why a callback failed, as a closed set of codes for the fragment (never free text).

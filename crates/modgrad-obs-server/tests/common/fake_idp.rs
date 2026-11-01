@@ -43,6 +43,8 @@ pub struct Knobs {
     pub header_kid: Option<String>,
     /// Discovery answers 500.
     pub discovery_down: bool,
+    /// The JWKS answers 500.
+    pub jwks_down: bool,
     /// Discovery answers after this long.
     pub discovery_delay_ms: u64,
     pub token_iss: Option<String>,
@@ -57,7 +59,7 @@ pub struct Knobs {
 
 impl Default for Knobs {
     fn default() -> Self {
-        Knobs { hf_sub: "hf-sub-1".into(), hf_name: "alice".into(), hf_email: "alice@example.org".into(), gh_id: 4242, gh_login: "alice-gh".into(), token_nonce: None, token_aud: None, token_aud_list: None, token_azp: None, rotated_kid: None, header_kid: None, discovery_down: false, discovery_delay_ms: 0, token_iss: None, token_exp_offset: 3600, wrong_key: false, send_iss: None, deny: false }
+        Knobs { hf_sub: "hf-sub-1".into(), hf_name: "alice".into(), hf_email: "alice@example.org".into(), gh_id: 4242, gh_login: "alice-gh".into(), token_nonce: None, token_aud: None, token_aud_list: None, token_azp: None, rotated_kid: None, header_kid: None, discovery_down: false, jwks_down: false, discovery_delay_ms: 0, token_iss: None, token_exp_offset: 3600, wrong_key: false, send_iss: None, deny: false }
     }
 }
 
@@ -170,6 +172,9 @@ async fn discovery(State(s): State<S>) -> Response {
 
 async fn jwks(State(s): State<S>) -> Response {
     s.seen.lock().unwrap().jwks_calls += 1;
+    if s.knobs.lock().unwrap().jwks_down {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     let mut keys = vec![jwk(&s.key, KID)];
     if let Some(kid) = s.knobs.lock().unwrap().rotated_kid.clone() {
         keys.push(jwk(&s.other, &kid));

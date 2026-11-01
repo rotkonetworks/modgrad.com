@@ -1,5 +1,5 @@
 import { For, Show } from 'solid-js';
-import { genMeta, S, reloadIndex, indexURL } from '@/stores/runs';
+import { genMeta, S, reloadIndex, indexURL, runsVersion, catalogVersion } from '@/stores/runs';
 import { liveStatus } from '@/stores/live';
 import { localCount, ingest, forgetLocal } from '@/stores/drop';
 import { themeMode, cycleTheme } from '@/lib/theme';
@@ -9,8 +9,34 @@ import { resetDefault, exportBoard, inspector, setInspector } from '@/stores/boa
 import { openImport, SettingsPop } from '@/views/BoardView';
 import { anomaliesOpen, setAnomaliesOpen } from '@/components/Anomalies';
 import { accountId, accountLabel, available, goAccount, goLogin, portalView, signOut } from '@/stores/account';
+import { kindsOf } from '@/logic/chase';
+import { LEDGER_RUN } from '@/logic/research';
+import type { Run } from '@/logic/types';
 
 export const currentTab = (): Tab => { const v = hash().view; return (TABS.some(([t]) => t === v) ? v : 'board') as Tab; };
+
+/** what each research view reads, as a test on the loaded runs: a tab shows only when some run
+ *  carries its data (Board and Runs always). The same tests the views use to pick their runs. */
+const NEEDS: Partial<Record<Tab, (runs: Run[]) => boolean>> = {
+  samples: (rs) => rs.some((r) => (r.n_samples || 0) > 0),
+  evals: (rs) => rs.some((r) => Object.keys(r.metrics).some((m) => m.startsWith('eval/'))),
+  cross: (rs) => rs.filter((r) => Object.values(r.config || {}).some((v) => typeof v === 'number')).length >= 2,
+  arrays: (rs) => rs.some((r) => Object.keys(r.arrays).length > 0),
+  chase: (rs) => rs.some((r) => kindsOf(Object.keys(r.arrays)).length > 0),
+  // the ledger is a file of the project's research run (scripts/research_ledger.py --push); without a
+  // project it is research.json next to the page, which only a static export or ?research= has
+  research: (rs) => {
+    if (new URLSearchParams(location.search).has('research')) return true;
+    const p = hash().project;
+    return p ? rs.some((r) => r.id === p + '/' + LEDGER_RUN) : !S.api && rs.length > 0;
+  },
+};
+/** the tabs to list: those with data, and the open one (a shared #view= link keeps its tab) */
+export function shownTabs(): [Tab, string][] {
+  runsVersion(); catalogVersion();
+  const cur = currentTab();
+  return TABS.filter(([t]) => t === cur || !NEEDS[t] || NEEDS[t]!(S.runs));
+}
 
 export default function Header() {
   let files!: HTMLInputElement, dir!: HTMLInputElement;
@@ -56,7 +82,7 @@ export default function Header() {
       <button type="button" class="wideonly" title="cycle theme: auto / light / dark" aria-label={'theme: ' + themeMode() + ', click to cycle'} onClick={cycleTheme}>theme: {themeMode()}</button>
       <AccountButton />
       <nav class="tabs" aria-label="views">
-        <For each={TABS}>{([t, label]) => (
+        <For each={shownTabs()}>{([t, label]) => (
           <a href={'#view=' + t} classList={{ on: !portalView() && currentTab() === t }} aria-current={!portalView() && currentTab() === t ? 'page' : undefined}
             onClick={(e) => { e.preventDefault(); setHash({ view: t === 'board' ? null : t }); }}>{label}</a>
         )}</For>

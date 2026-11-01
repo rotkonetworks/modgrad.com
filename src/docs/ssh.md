@@ -52,10 +52,23 @@ and `help` until such a link confirms it.
 
 ## Using the token with wandb
 
+First get a token:
+
+```bash
+ssh ssh.modgrad.com token
+```
+
+It prints the token on stdout, and on stderr a line
+`modgrad: project token for <project> (expires in 30 days; ...)` that names this
+key's project. Put both into the environment:
+
 ```bash
 export WANDB_BASE_URL=https://app.modgrad.com
-export WANDB_API_KEY=$(ssh ssh.modgrad.com token)
+export WANDB_API_KEY=<token>
+export WANDB_PROJECT=<project>
 python train.py
 ```
 
-The token is for this key's project, so wandb runs land next to your piped ones.
+wandb needs `WANDB_PROJECT`: inside a git checkout it otherwise names the project
+after the repository, and the token refuses that. The token is for this key's
+project, so wandb runs land next to your piped ones.

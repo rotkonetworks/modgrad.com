@@ -20,7 +20,8 @@ if (cssLink) {
   template = template.replace(cssLink[0], `<style>${css}</style>`);
 }
 
-const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+const esc = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 function variant(title: string, desc: string, path: string): string {
   const url = SITE + path;

@@ -1,6 +1,6 @@
 # modgrad
 
-> See inside your training runs. Experiment tracking at https://app.modgrad.com: the unmodified wandb package logs to it, no signup to start. Get a token with `curl -s -X POST https://app.modgrad.com/api/v1/projects`, then run your script with WANDB_BASE_URL=https://app.modgrad.com WANDB_API_KEY=<token>. Early beta, by Rotko Networks; source on GitHub.
+> See inside your training runs. Experiment tracking at https://app.modgrad.com: the unmodified wandb package logs to it, no signup to start. Get a token with `curl -s -X POST https://app.modgrad.com/api/v1/projects`, then run your script with WANDB_BASE_URL=https://app.modgrad.com WANDB_API_KEY=<token> WANDB_PROJECT=<project> (the `project` field of the reply). Early beta, by Rotko Networks; source on GitHub.
 
 ## Track runs
 - [Quickstart](https://modgrad.com/docs/quickstart): a project token with one curl, then the unmodified wandb package

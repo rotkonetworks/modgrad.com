@@ -8,12 +8,12 @@ export const hero = {
   h1: "Track your training runs. No signup to start.",
   sub: "Keep the wandb package you already use and point it here. Run your script, open the board, watch it live. Source on GitHub, running on our own servers.",
   stepGet: "1. Press Start tracking. You get a board and a token, no account.",
-  stepRun: "2. Run your wandb script unchanged, with the token and project name the app shows you.",
+  stepRun: "2. Copy the token, and the project name from the board's address (#project=anon-…), into the lines below. Then run your wandb script. It needs no code changes, unless it passes project= to wandb.init(); then drop that argument.",
   run: `export WANDB_BASE_URL=https://app.modgrad.com
 export WANDB_API_KEY=<token>
 export WANDB_PROJECT=<project>
 python train.py`,
-  note: "A token writes to one project, so leave the project name out of wandb.init(). Rather script it? curl -s -X POST https://app.modgrad.com/api/v1/projects prints the board link, project and token.",
+  note: "A token writes to one project. Set WANDB_PROJECT to it: inside a git checkout wandb otherwise names the project after the repository, and the token refuses that. Rather script it? curl -s -X POST https://app.modgrad.com/api/v1/projects prints the board link, project and token.",
   shot: "/board.webp",
   shotAlt: "A modgrad board: loss and accuracy charts for seven runs, with mean and standard deviation over seeds",
   shotCaption: "A real board: seven runs of three model sizes, mean ± sd over seeds.",

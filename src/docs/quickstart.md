@@ -2,14 +2,14 @@
 title: Quickstart
 section: Track runs
 order: 10
-description: Track a training run on app.modgrad.com with the unmodified wandb package. No account needed: one curl for a project token, two environment variables, run your script.
+description: Track a training run on app.modgrad.com with the unmodified wandb package. No account needed: one curl for a project token, three environment variables, run your script.
 ---
 
 # Quickstart
 
 [app.modgrad.com](https://app.modgrad.com) tracks training runs. It speaks the
-W&B protocol, so the `wandb` package you already use logs to it unchanged. You do
-not need an account to start.
+W&B protocol, so the `wandb` package you already use logs to it; the only change is
+the project name (below). You do not need an account to start.
 
 ## 1. Get a project
 
@@ -38,12 +38,14 @@ gives `anon-coldstart-<16 hex>`.
 pip install wandb
 export WANDB_BASE_URL=https://app.modgrad.com
 export WANDB_API_KEY=<token>
+export WANDB_PROJECT=<project>
 python train.py
 ```
 
-Leave `project=` out of `wandb.init()`, or set it to the project the token is for
-(the same applies to `WANDB_PROJECT`). The token decides the project. Each W&B run
-becomes the run `<project>/<run id>`.
+`<project>` is the `project` field of the reply (`anon-…`). Set it: inside a git
+checkout wandb otherwise names the project after the repository, and the token
+refuses it. Don't pass a different `project=` to `wandb.init()`, which overrides
+`WANDB_PROJECT`. Each W&B run becomes the run `<project>/<run id>`.
 
 ## 3. Open the board
 

@@ -46,7 +46,7 @@ export const sections = {
       ["Plain HTTP", "A small JSON API. Log from curl, from Rust, from anything."],
       ["An SSH pipe", "python train.py 2>&1 | ssh ssh.modgrad.com. No signup: your SSH key is your identity, and the same key always lands in the same project."],
       ["MCP for agents", "An endpoint where an agent can read your runs and analyse them."],
-      ["The modgrad Rust SDK", "Our own Rust training runs feed into it, today through a small log feeder; a native logger is next. The neuron summaries described below come from the SDK."],
+      ["The modgrad Rust SDK", "Our own Rust training runs feed into it through an internal log feeder; a native logger for SDK users is next. The neuron summaries described below will come from the SDK."],
     ],
   },
   neurons: {

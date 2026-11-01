@@ -7,7 +7,7 @@ import { fileURLToPath } from "url";
 import { buildDocs, buildResearch, type DocPage } from "./docs-build";
 import { redirects } from "./src/data/redirects";
 import { siteCopy } from "./src/data/copy";
-import { hero, sections as sec } from "./src/data/landing";
+import { evidence, hero, open, status, track } from "./src/data/landing";
 
 const dist = join(dirname(fileURLToPath(import.meta.url)), "dist");
 let template = readFileSync(join(dist, "index.html"), "utf-8");
@@ -52,21 +52,19 @@ const DEFAULT_DESC = siteCopy.description;
 const h = esc;
 const p = (t: string) => `<p>${h(t)}</p>`;
 const homeBody =
-  `<main data-prerender><h1>${h(hero.h1)}</h1>` +
-  `<p>${h(hero.sub)}</p>` +
-  `<p>${h(hero.stepGet)} <a href="${hero.primaryHref}">${h(hero.primary)}</a></p>` +
-  `<p>${h(hero.stepRun)}</p><pre><code>${h(hero.run)}</code></pre><p>${h(hero.note)}</p>` +
-  `<figure><img src="${hero.shot}" alt="${h(hero.shotAlt)}" width="1400" height="860"><figcaption>${h(hero.shotCaption)}</figcaption></figure>` +
-  `<p><a href="${process.env.VITE_APP_URL || "https://app.modgrad.com"}/">${h(hero.secondary)}</a></p>` +
-  `<h2>${h(sec.noAccount.h2)}</h2>${sec.noAccount.body.map(p).join("")}` +
-  `<h2>${h(sec.browser.h2)}</h2>${sec.browser.body.map(p).join("")}` +
-  `<h2>${h(sec.works.h2)}</h2><ul>${sec.works.items.map(([a, b, c]) => `<li><strong><a href="${c}">${h(a)}</a></strong> ${h(b)}</li>`).join("")}</ul>` +
-  `<h2>${h(sec.neurons.h2)}</h2>${sec.neurons.body.map(p).join("")}` +
-  `<h2>${h(sec.pricing.h2)}</h2>${sec.pricing.body.map(p).join("")}` +
-  `<h2>${h(sec.research.h2)}</h2>${sec.research.body.map(p).join("")}` +
-  `<ul>${sec.research.links.map(([a, b]) => `<li><a href="${b}">${h(a)}</a></li>`).join("")}</ul>` +
-  `<h2>${h(sec.status.h2)}</h2>${sec.status.body.map(p).join("")}` +
-  `<p><a href="${sec.status.issues[1]}">${h(sec.status.issues[0])}</a></p></main>`;
+  `<main data-prerender><h1>${h(hero.h1)}</h1>${p(hero.sub)}` +
+  `<p><a href="${hero.primaryHref}">${h(hero.primary)}</a> · <a href="${hero.secondaryHref}">${h(hero.secondary)}</a></p>` +
+  `<h2>${h(evidence.h2)}</h2>` +
+  evidence.cards.map((c) => `<h3>${h(c.title)}</h3>${p(c.body)}<p><a href="${c.href}">${h(c.link)}</a></p>`).join("") +
+  `<h2>${h(open.h2)}</h2>${open.body.map(p).join("")}<p><a href="${open.link[1]}">${h(open.link[0])}</a></p>` +
+  `<h2 id="${track.id}">${h(track.h2)}</h2>${p(track.sub)}` +
+  `<p>${h(track.stepGet)} <a href="${track.primaryHref}">${h(track.primary)}</a></p>` +
+  `<p>${h(track.stepRun)}</p><pre><code>${h(track.run)}</code></pre>${p(track.note)}` +
+  `<figure><img src="${track.shot}" alt="${h(track.shotAlt)}" width="1400" height="860"><figcaption>${h(track.shotCaption)}</figcaption></figure>` +
+  `<ul>${track.works.map(([a, b, c]) => `<li><strong><a href="${c}">${h(a)}</a></strong> ${h(b)}</li>`).join("")}</ul>` +
+  track.details.map(p).join("") +
+  `<h2>${h(status.h2)}</h2>${status.body.map(p).join("")}` +
+  `<p><a href="${status.issues[1]}">${h(status.issues[0])}</a></p></main>`;
 emit("/", variant(siteCopy.title, DEFAULT_DESC, "/").replace('<div id="app"></div>', `<div id="app">${homeBody}</div>`));
 
 // play — interactive demo

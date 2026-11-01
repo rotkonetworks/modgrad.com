@@ -1,6 +1,6 @@
 # modgrad
 
-> Track your training runs. Experiment tracking at https://app.modgrad.com: the unmodified wandb package logs to it, no signup to start. Get a token with `curl -s -X POST https://app.modgrad.com/api/v1/projects`, then run your script with WANDB_BASE_URL=https://app.modgrad.com WANDB_API_KEY=<token> WANDB_PROJECT=<project> (the `project` field of the reply; a token writes to one project). Early beta, by Rotko Networks.
+> A research lab working on memory and interpretability (Continuous Thought Machines in Rust; results with verdicts at https://modgrad.com/research/results; live demos at https://modgrad.com/demos). Our tracker is free at https://app.modgrad.com: the unmodified wandb package logs to it, no signup to start. Get a token with `curl -s -X POST https://app.modgrad.com/api/v1/projects`, then run your script with WANDB_BASE_URL=https://app.modgrad.com WANDB_API_KEY=<token> WANDB_PROJECT=<project> (the `project` field of the reply; a token writes to one project). Early beta, by Rotko Networks.
 
 ## Track runs
 - [Quickstart](https://modgrad.com/docs/quickstart): a project token with one curl, then the unmodified wandb package

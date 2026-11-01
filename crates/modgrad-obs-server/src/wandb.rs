@@ -136,10 +136,21 @@ pub(crate) fn gql_err(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 fn api_err(e: ApiError) -> Response {
+    // the SDK shows this text to the user: say why for refusals the client can act on (a key or
+    // bin cap, a quota, the disk floor, a bad run name); storage and server errors stay generic
+    // (review r19: "request refused (400)" told a W&B user nothing)
+    let reason = match &e {
+        ApiError::Ingest(crate::error::IngestError::State(se)) if !matches!(se, crate::error::StateError::Io(_)) => Some(se.to_string()),
+        ApiError::Auth(a) => Some(a.to_string()),
+        ApiError::Bad(m) => Some(m.clone()),
+        ApiError::Teach { error, .. } => Some(error.clone()),
+        _ => None,
+    };
     let status = e.into_response().status();
-    gql_err(status, match status {
-        StatusCode::UNAUTHORIZED => "modgrad-obs: the API key is not a valid token for this server (WANDB_API_KEY=obsp_...)".to_string(),
-        _ => format!("modgrad-obs: request refused ({status})"),
+    gql_err(status, match (status, reason) {
+        (StatusCode::UNAUTHORIZED, _) => "modgrad-obs: the API key is not a valid token for this server (WANDB_API_KEY=obsp_...)".to_string(),
+        (s, Some(r)) if s.is_client_error() => format!("modgrad-obs: {}", r.chars().take(400).collect::<String>()),
+        (s, _) => format!("modgrad-obs: request refused ({s})"),
     })
 }
 
@@ -911,6 +922,22 @@ mod tests {
         let (h, b) = gz(MAX_STREAM + 1000);
         assert_eq!(body_of(&h, &b, MAX_STREAM).await.unwrap_err().status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(BIG_PARSE.available_permits(), 2);
+    }
+
+    /// Review r19: a refusal the W&B user can act on says why; server errors stay generic.
+    #[test]
+    fn refusals_say_why() {
+        let body = |r: Response| async move {
+            let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+            serde_json::from_slice::<Value>(&b).unwrap()["errors"][0]["message"].as_str().unwrap().to_string()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let cap = api_err(ApiError::Ingest(crate::error::IngestError::State(crate::error::StateError::Obs("a run has at most 4096 distinct metric and array keys".into()))));
+        assert_eq!(cap.status(), StatusCode::BAD_REQUEST);
+        assert!(rt.block_on(body(cap)).contains("at most 4096 distinct"));
+        let io = api_err(ApiError::Ingest(crate::error::IngestError::State(crate::error::StateError::Io(std::sync::Arc::new(std::io::Error::other("/var/lib/secret/path"))))));
+        let m = rt.block_on(body(io));
+        assert!(!m.contains("/var/lib"), "{m}");
     }
 
     /// Review r18 (R18-01): history lines become records a batch at a time, in order, and a body of

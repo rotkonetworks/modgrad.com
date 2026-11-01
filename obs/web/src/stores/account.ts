@@ -4,7 +4,7 @@
 // are entry aliases only: on load they are rewritten to the parent path + #view=…, and a one-time
 // token in the fragment is taken into memory and removed from the URL and history before anything
 // else reads it.
-import { createSignal } from 'solid-js';
+import { createEffect, createSignal, on } from 'solid-js';
 import { api, onReauth, onSignedOut, useLayers, useTabNonce, ApiError, type ExtPending, type Me, type Methods, type SignedIn } from '@/logic/account';
 import { hash, setHash } from '@/lib/hash';
 import { serverURL } from '@/lib/base';
@@ -45,6 +45,8 @@ export const EXT_ERRORS: Record<string, string> = {
   ext_reauth: 'Confirm it is you first: sign in again with a method this account already has, then add the login.',
   ext_limit: 'Too many new accounts from this network just now. Try again later.',
   ext_other_session: 'You signed in or out while that was going on. Start it again.',
+  // a continuation that came back after the waiting login's few minutes were up (review r26)
+  ext_stale: 'The login that was waiting to be added was used in this browser more than a few minutes ago, so it has ended and nothing was added. Start that sign-in again if you still want to add it.',
 };
 const [extError, setExtError] = createSignal('');
 const [extPending, setExtPending] = createSignal<ExtPending | null>(null);
@@ -53,7 +55,8 @@ const [extPending, setExtPending] = createSignal<ExtPending | null>(null);
 // (claimExt) for the tab's nonce. The nonce is kept in this page's memory only, never in a URL or in storage:
 // a reload, a session restore after a browser restart, Ctrl+Shift+T, "Duplicate tab" or a window.open copy
 // carries nothing (review r24, R24-01). A page brought back by Back from the back/forward cache keeps its
-// memory, so it is treated as a reload on `pageshow` (review r25, R25-01). The server shows, adds or creates the login only with it. A link to
+// memory, so it is treated as a reload on `pageshow` (review r25, R25-01). Leaving the sign-in or account page
+// for another view of the app (same document) ends it too (review r26, R26-01). The server shows, adds or creates the login only with it. A link to
 // #…&ext=pending, a URL from the browser's history (its ticket is spent) or another tab has no nonce: on a
 // shared browser the waiting login may be someone else's (reviews r21 R21-02, r22 R22-01/02, r23 R23-01).
 // A provider continuation comes back with a new ticket; a passkey or zafu one stays in the page.
@@ -66,20 +69,20 @@ let tabNonce = '';
 const extNonce = (): string => tabNonce;
 const extInThisTab = (): boolean => !!tabNonce;
 const forgetExtTab = (): void => { tabNonce = ''; ssSet(EXT_TAB_KEY, ''); };
-export const EXT_INTERRUPTED = 'This sign-in was interrupted (the page was reloaded or reopened), so nothing was changed. Start it again.';
+export const EXT_INTERRUPTED = 'This sign-in was interrupted (the page was reloaded, reopened or left), so nothing was changed. Start it again.';
 const EXT_TITLES = ['GitHub', 'Hugging Face'];
 /** a provider's error ended the login that waited in this tab (its continuation failed): name it (review r25, R25-04) */
 const extEndedToo = (mark: string): string => {
   const what = EXT_TITLES.includes(mark) ? `the ${mark} sign-in` : 'the sign-in you were adding';
   return ` The login that was waiting to be added has ended too: start ${what} again if you still want to add it.`;
 };
-/** the tab lost its nonce (reloaded, reopened, restored from the back/forward cache): say so, and end the
- *  waiting login server side (the DELETE needs only the pending cookie) */
+/** the tab lost its nonce (reloaded, reopened, restored from the back/forward cache, left for another view):
+ *  say so, and end the waiting login server side (the DELETE needs only the pending cookie) */
 async function interruptExt(): Promise<void> {
   const mark = ssGet(EXT_TAB_KEY) || '';
   forgetExtTab(); setExtPending(null);
   if (!extError()) setExtError(EXT_INTERRUPTED);
-  else if (mark) setExtError(extError() + extEndedToo(mark));
+  else if (mark && extError() !== EXT_ERRORS.ext_stale) setExtError(extError() + extEndedToo(mark));
   try { await api.extCancel(); } catch { /* already gone */ }
 }
 // Back to a page kept in the back/forward cache: no new document, so no initAccount; its memory still holds
@@ -89,6 +92,27 @@ async function interruptExt(): Promise<void> {
 window.addEventListener('pageshow', (e) => {
   if (e.persisted && tabNonce) void interruptExt();
 });
+// the views that show a waiting login: the create-or-link screen and the account page's "Add it"
+const holdsExt = (v: PortalView | null | undefined): boolean => v === 'login' || v === 'account';
+/** Leaving those views for any other view of this document (a header tab, a link, Back over a pushed
+ *  hash) is leaving the sign-in: the page is still the same document, so no reload or `pageshow` path
+ *  sees it, and the next person's "sign in" or Back would bring Create back (review r26, R26-01). It
+ *  ends the login as a reload does. It fires on the transition only: a page that loads on another
+ *  view with a nonce (a provider continuation that lands on the board it keeps, `#project=anon-…`)
+ *  keeps it there. Called once from the app's root (a reactive owner). */
+export function endExtOnLeavingPortal(): void {
+  createEffect(on(portalView, (v, prev) => {
+    if (holdsExt(prev) && !holdsExt(v) && tabNonce) void interruptExt();
+  }));
+}
+/** past its few minutes (the server's act window, review r26) a waiting login ends; the server's
+ *  message says to start again. True if `e` was that. */
+function extStale(e: unknown): boolean {
+  if (!(e instanceof ApiError && e.code === 'ext_stale')) return false;
+  setExtPending(null); forgetExtTab();
+  setExtError(e.message);
+  return true;
+}
 // every API call from this tab carries the nonce: a passkey or zafu sign-in here continues the waiting
 // login; a sign-in anywhere else in this browser ends it (review r23, R23-01)
 useTabNonce(extNonce);
@@ -132,16 +156,18 @@ export async function refreshExtPending(): Promise<void> {
     const p = await api.extPending(extNonce());
     setExtPending(p);
     if (EXT_TITLES.includes(p.title)) ssSet(EXT_TAB_KEY, p.title);
-  } catch { setExtPending(null); forgetExtTab(); }
+  } catch (e) { if (!extStale(e)) { setExtPending(null); forgetExtTab(); } }
 }
 /** the explicit choices of the create-or-link screen */
 export async function extCreate(): Promise<void> {
-  const r = await api.extCreate(extNonce());
+  let r: SignedIn;
+  try { r = await api.extCreate(extNonce()); } catch (e) { if (extStale(e)) return; throw e; }
   setExtPending(null); forgetExtTab();
   await signedIn(r, 'login');
 }
 export async function extLink(what: string): Promise<void> {
-  const r = await api.extLink(extNonce());
+  let r: SignedIn;
+  try { r = await api.extLink(extNonce()); } catch (e) { if (extStale(e)) return; throw e; }
   setExtPending(null); forgetExtTab();
   await signedIn(r, what);
 }
@@ -149,7 +175,7 @@ export async function extCancel(): Promise<void> {
   try { await api.extCancel(); } catch { /* already gone */ }
   setExtPending(null); forgetExtTab();
 }
-/** "started 3 minutes ago" for the prompt, from the server's age in seconds */
+/** "3 minutes ago" for the prompt, from the server's age in seconds */
 export const extAge = (p: ExtPending): string => {
   const m = Math.floor((p.age ?? 0) / 60);
   return m < 1 ? 'just now' : m === 1 ? '1 minute ago' : `${m} minutes ago`;

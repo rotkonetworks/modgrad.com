@@ -1,10 +1,10 @@
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { api, ApiError, projectNameProblem, type Cred, type MintedToken } from '@/logic/account';
 import { webauthn } from '@/logic/account';
-import { me, meError, refreshMe, signOut, goLogin, heldAnonTokens, extPending, extLink, extCancel, extAge, extError, dismissExtError, confirmNeeded } from '@/stores/account';
+import { me, meError, refreshMe, signOut, goLogin, heldAnonTokens, extPending, extLink, extCancel, extError, dismissExtError, confirmNeeded } from '@/stores/account';
 import { showToast } from '@/stores/ui';
 import { EmailMethod, ExternalButton, externalMethod, externalMethods, PasskeyMethod, SshMethod, ZafuMethod } from '@/components/SignInMethods';
-import { ConfirmButton, CopyLine, Msg, When, useAction } from '@/components/PortalBits';
+import { ConfirmButton, CopyLine, ExtUsed, Msg, When, useAction } from '@/components/PortalBits';
 
 const KIND: Record<string, string> = { ssh: 'SSH key', email: 'email', zafu: 'zafu', passkey: 'passkey', huggingface: 'Hugging Face', github: 'GitHub' };
 // a credential's kind -> the provider id of its sign-in route (/auth/ext/<id>/start)
@@ -53,7 +53,7 @@ function AddLogin() {
     <Show when={extPending()}>{(p) => (
       <div class="pbox createlink" role="group" aria-label={`Add the ${p().title} login to this account`}>
         <p><b>Add the {p().title} login <bdi class="extname">{p().display}</bdi> to this account?</b></p>
-        <p class="note">This {p().title} login was used in this browser {extAge(p())}. If that was not you (a shared computer), press Cancel.</p>
+        <ExtUsed p={p()} />
         <p class="note">After this, signing in with {p().title} opens this account. It needs a sign-in from the last 10 minutes; if you are asked to confirm, use a method under "Confirm it's you" below (this login keeps waiting), then press Add again.</p>
         <div class="prow">
           <button type="button" class="pri" disabled={a.busy()} title={`add the ${p().title} login to this account`} aria-label={`add the ${p().title} login`} onClick={() => a.run(() => extLink(p().title + ' login'))}>{a.busy() ? 'adding…' : 'Add it'}</button>

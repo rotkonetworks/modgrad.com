@@ -2,7 +2,8 @@ import { createSignal, For, Show } from 'solid-js';
 import { webauthn } from '@/logic/account';
 import { accountId, available, consumeError, consuming, goAccount, linkAsk, answerLink, extError, dismissExtError, extPending, extCreate, extCancel, claimIntent } from '@/stores/account';
 import { EmailMethod, ExternalButton, externalMethods, PasskeyButton, PasskeyMethod, SshMethod, ZafuMethod } from '@/components/SignInMethods';
-import { Msg, useAction } from '@/components/PortalBits';
+import { ExtUsed, Msg, useAction } from '@/components/PortalBits';
+import type { ExtPending } from '@/logic/account';
 
 /** #view=login: one obvious button, a passkey, and everything else under "Other ways"; also the landing for #email= / #ssh= links
  *  and for a Hugging Face / GitHub login no account has yet (docs/design/obs-external-identity.md section 1). */
@@ -33,7 +34,7 @@ export default function LoginView() {
       <Show when={available() === null}><p class="note">loading…</p></Show>
       <Show when={available()}>
         <Show when={keep().startsWith('anon-')}><p class="note">Sign in to keep <span class="mono">{keep()}</span>. It becomes yours and stops expiring.</p></Show>
-        <Show when={extPending()}>{(p) => <CreateOrLink title={p().title} display={p().display} next={next()} />}</Show>
+        <Show when={extPending()}>{(p) => <CreateOrLink p={p()} title={p().title} display={p().display} next={next()} />}</Show>
         <Show when={accountId()}>
           <p class="note">
             Signed in as <span class="mono">{accountId()}</span>. A method used here is added to this account.{' '}
@@ -65,13 +66,14 @@ export default function LoginView() {
 }
 
 /** a login the provider vouched for that no account has: never silent, always a choice (design section 1.4) */
-function CreateOrLink(props: { title: string; display: string; next: string }) {
+function CreateOrLink(props: { p: ExtPending; title: string; display: string; next: string }) {
   const a = useAction();
   const [other, setOther] = createSignal(false);
   return (
     <div class="pbox createlink" role="group" aria-label={`No modgrad account uses this ${props.title} login`}>
       {/* the provider's name in its own bidi run, wrapped anywhere: it cannot reorder or overflow the sentence (review r23, R23-04) */}
       <p><b>No modgrad account uses this {props.title} login:</b> <bdi class="extname">{props.display}</bdi>.</p>
+      <ExtUsed p={props.p} />
       <Show when={!other()} fallback={<p class="note">Sign in below with a way this account already has. You will then be asked to add the {props.title} login to it.</p>}>
         <p class="note">Create an account for it, or sign in another way to add it to the account you already have.</p>
       </Show>

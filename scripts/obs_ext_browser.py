@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Sign in with Hugging Face / GitHub in a real browser: the shared-browser cases of reviews r22, r23
-r24 and r25 (docs/design/review-r22.md R22-01/02, review-r23.md R23-01/04 and the account page's "Confirm
-it's you", review-r24.md R24-01/05/06, review-r25.md R25-01/04), driven over the Chrome DevTools Protocol against the real
+"""Sign in with Hugging Face / GitHub in a real browser: the shared-browser cases of reviews r22 to r26
+(docs/design/review-r22.md R22-01/02, review-r23.md R23-01/04 and the account page's "Confirm
+it's you", review-r24.md R24-01/05/06, review-r25.md R25-01/04, review-r26.md R26-01), driven over the Chrome DevTools Protocol against the real
 server, the real web app and a fake provider. Exits non-zero if any check fails.
 
 Run (ports 19310-19313; everything stays on this machine):
@@ -15,7 +15,7 @@ Run (ports 19310-19313; everything stays on this machine):
     chromium --headless=new --disable-extensions --remote-debugging-port=19310 --user-data-dir=$D/profile about:blank &
     python3 scripts/obs_ext_browser.py all
     # or one scenario: legit, shared, planted, history, planted_own, reload, methods_down, restore,
-    # bfcache, denied
+    # bfcache, denied, leave
 
 Then stop the three processes (by their PIDs) and remove $D. Each run needs a fresh server root
 and browser profile: the fake provider has one Hugging Face identity ("alice", subject "hf-sub-1")
@@ -34,6 +34,10 @@ the page out of the back/forward cache, and Back loads it afresh), and with that
 app's documents by the DevTools protocol, so that Back is a back/forward cache restore and the page's
 `pageshow` handler is what ends the login (review r25, R25-01). The fake provider's origin is
 OBS_IDP (http://127.0.0.1:19312).
+
+`leave` leaves the create-or-link screen for another view of the app in the same document (a header
+tab, then "sign in"; a pushed hash, then Back) and checks that the login ended; and that a provider
+continuation landing on the board it keeps (`next=board:anon-…`) keeps it (review r26, R26-01).
 
 The tab nonce lives in the page's memory only (r24); the checks read it off the `X-Mg-Ext-Nonce`
 header of the app's own `/api/v1/auth/methods` call, which every page load makes.
@@ -64,6 +68,7 @@ RESTORE_PORT = int(os.environ.get("OBS_RESTORE_CDP_PORT", "19313"))
 MARKER = "obs-ext-pending"  # sessionStorage: "a login waited in this tab" (no secret), obs/web/src/stores/account.ts
 NONCE_HEADER = "x-mg-ext-nonce"
 INTERRUPTED = "This sign-in was interrupted"
+USED = "in this browser. If that was not you"  # the age line on every create or add screen (review r26)
 _ids = itertools.count(1)
 failures = []
 
@@ -347,7 +352,9 @@ async def first_github(t):
     await t.js("location.href='/auth/ext/github/start'")
     await t.pause(3)
     nonce = await t.marker()
-    check("No modgrad account uses this GitHub login" in await t.text() and len(nonce or "") == 43, "the GitHub login waits; the tab holds a nonce")
+    txt = await t.text()
+    check("No modgrad account uses this GitHub login" in txt and len(nonce or "") == 43, "the GitHub login waits; the tab holds a nonce")
+    check("This GitHub login was used just now in this browser" in txt, "the signed-out create-or-link screen says when the login was used (r26)")
     return nonce
 
 
@@ -523,6 +530,60 @@ async def denied():
     await t.close()
 
 
+async def leave():
+    """R26-01: leaving the create-or-link screen for another view of the app is the same document, so
+    no reload or `pageshow` sees it; the next person's "sign in" (or Back over a pushed hash) brought
+    Create back. Leaving the sign-in for any other view ends the waiting login. A provider continuation
+    that lands on the board it keeps is not leaving: there the login still waits, and is added."""
+    # (C2) a header view tab, then "sign in"
+    t = await Tab.new()
+    nonce = await first_github(t)
+    tab = await t.js("(()=>{const a=[...document.querySelectorAll('nav.tabs a')][0];if(!a)return null;a.click();return a.textContent})()")
+    await t.pause(1.5)
+    check(bool(tab) and "Create an account" not in await t.text(), f"leave tab: the header tab ({tab}) shows another view")
+    check(await pending_status(t, nonce) == 404, "leave tab: leaving ended the waiting login at once")
+    await t.click("sign in", 1.5)
+    await check_interrupted(t, nonce, "leave tab")
+    st = await t.js("fetch('/api/v1/auth/ext/create',{method:'POST',headers:{'X-Mg-Ext-Nonce':%s}}).then(r=>r.status)" % json.dumps(nonce or ""))
+    check(st == 404 and await creds(t) is None, f"leave tab: no account can be created with it ({st})")
+    await t.close()
+    # (C7) a pushed hash entry, then Back to the sign-in (popstate, same document)
+    t = await Tab.new()
+    nonce = await first_github(t)
+    await t.js("location.hash='#view=runs'")
+    await t.pause(1.5)
+    await t.js("history.back()")
+    await t.pause(2)
+    check("view=login" in (await t.js("location.href") or ""), "leave hash: Back is on the sign-in again")
+    await check_interrupted(t, nonce, "leave hash")
+    await t.close()
+    # the provider continuation landing on the board it keeps (`next=board:anon-…`) keeps the login
+    await legit_signin_hf()
+    t = await Tab.new()
+    await t.nav(APP + "/#view=login", 2)
+    await t.js("sessionStorage.setItem('obs-claim-intent','anon-k3j9x2')")
+    old = await first_github(t)
+    await t.click("Sign in another way", 1)
+    await t.click("Continue with Hugging Face", 4)
+    url = await t.js("location.href") or ""
+    nonce = await t.marker()
+    check("project=anon-k3j9x2" in url and "view=" not in url, f"leave board: the continuation landed on the board ({url})")
+    check(len(nonce or "") == 43 and nonce != old and await pending_status(t, nonce) == 200, "leave board: the login still waits there, with a new nonce")
+    await t.click("alice", 1)  # the account menu (its label is the account's first credential)
+    await t.click("account and credentials", 2)
+    txt = await t.text()
+    check(f"Add the GitHub login {GH} to this account?" in txt, "leave board: the account page asks to add it")
+    check("This GitHub login was used" in txt and USED in txt, "leave board: the add prompt says when the login was used in this browser")
+    await t.click("Add it", 3)
+    check(await creds(t) == [["huggingface", HF], ["github", GH]], "leave board: GitHub login added")
+    # undo, so that later scenarios find the GitHub login unknown again (fresh session: may remove)
+    gid = await t.js("fetch('/api/v1/me').then(r=>r.json()).then(j=>j.creds.find(c=>c.kind==='github').id)")
+    await t.js(f"fetch('/api/v1/me/creds/'+encodeURIComponent({json.dumps(gid)}),{{method:'DELETE'}}).then(r=>r.status)")
+    await t.js("sessionStorage.removeItem('obs-claim-intent')")
+    await t.js("fetch('/api/v1/auth/logout',{method:'POST'})")
+    await t.close()
+
+
 def start_chromium(profile, *extra):
     p = subprocess.Popen([CHROMIUM, "--headless=new", "--disable-extensions", f"--remote-debugging-port={RESTORE_PORT}",
                           f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", *extra],
@@ -594,12 +655,13 @@ async def all_():
     await restore()
     await bfcache()
     await denied()
+    await leave()
 
 
 if __name__ == "__main__":
     name = sys.argv[1] if len(sys.argv) > 1 else "all"
     asyncio.run({"legit": legit, "shared": shared, "planted": planted, "history": history, "planted_own": planted_own,
-                 "reload": reload, "methods_down": methods_down, "restore": restore, "bfcache": bfcache, "denied": denied,
+                 "reload": reload, "methods_down": methods_down, "restore": restore, "bfcache": bfcache, "denied": denied, "leave": leave,
                  "all": all_}[name]())
     print(f"{len(failures)} failed" if failures else "all checks passed")
     sys.exit(1 if failures else 0)

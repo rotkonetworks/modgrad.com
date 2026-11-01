@@ -31,7 +31,7 @@ import ResearchView from '@/views/ResearchView';
 import SamplesView from '@/views/SamplesView';
 import EvalsView from '@/views/EvalsView';
 import { anomaliesOpen, setAnomaliesOpen } from '@/components/Anomalies';
-import { initAccount, portalView } from '@/stores/account';
+import { endExtOnLeavingPortal, initAccount, portalView } from '@/stores/account';
 import KeepBanner from '@/components/KeepBanner';
 import LoginView from '@/views/LoginView';
 import AccountView from '@/views/AccountView';
@@ -103,6 +103,8 @@ export default function App() {
     initTheme();
     keys();
     void initAccount();
+    // leaving the sign-in or account page for another view ends a login waiting in this tab (review r26)
+    endExtOnLeavingPortal();
     // a different data target (run / project / board) is a different page: reload (once data is up;
     // before that, the first non-portal view starts it on the new target)
     onHashChange((prev, next) => { if (started && (targetKey(prev) !== targetKey(next) || next.isNew)) location.reload(); });

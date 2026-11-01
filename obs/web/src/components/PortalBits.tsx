@@ -1,6 +1,8 @@
 // Small pieces shared by the sign-in and account views.
 import { createSignal, Show, type JSX } from 'solid-js';
 import { ago } from '@/lib/fmt';
+import type { ExtPending } from '@/logic/account';
+import { extAge } from '@/stores/account';
 
 const iso = (u: number) => new Date(u * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
 /** "3d ago" / "in 5d" with the exact time on hover; "never" for null */
@@ -67,4 +69,11 @@ export function useAction(): { busy: () => boolean; err: () => string; setErr: (
     try { await f(); return true; } catch (e) { setErr((e as Error).message || String(e)); return false; } finally { setBusy(false); }
   };
   return { busy, err, setErr, run };
+}
+
+/** the age line on every screen that offers to create an account with a waiting provider login or add it
+ *  (create-or-link, signed in or out, and the account page's prompt): a login someone else used in this
+ *  browser does not pass for one's own (reviews r21 R21-02, r26) */
+export function ExtUsed(props: { p: ExtPending }) {
+  return <p class="note extage">This {props.p.title} login was used {extAge(props.p)} in this browser. If that was not you (a shared computer), press Cancel. It can be added or used to create an account for a few minutes only; after that, start again.</p>;
 }

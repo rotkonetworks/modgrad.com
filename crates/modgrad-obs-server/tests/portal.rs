@@ -37,12 +37,17 @@ fn app_with(tag: &str, p: PortalConfig) -> T {
 /// `public_url`: as `modgrad-server --public-url`, e.g. a server mounted
 /// under a path by the reverse proxy in front of it.
 fn app_full(tag: &str, p: PortalConfig, public_url: Option<&str>) -> T {
+    app_static(tag, p, public_url, None)
+}
+
+/// `app_dir`: serve a built app from there (as `--static obs/web/dist`) instead of the store root.
+fn app_static(tag: &str, p: PortalConfig, public_url: Option<&str>, app_dir: Option<PathBuf>) -> T {
     let root = tmp(tag);
     let (ingest, read) = open(&root, IngestConfig::default()).unwrap();
     std::fs::write(root.join("dashboard.html"), "<html>dash</html>").unwrap();
     let auth = Auth::open(&root, AuthConfig::default()).unwrap().with_portal(p);
     let mail = MemoryMailer::default();
-    let mut st = AppState::new(ingest, read, Some(root.clone()), auth.clone()).with_boards(root.join("boards")).with_mailer(Arc::new(mail.clone()));
+    let mut st = AppState::new(ingest, read, Some(app_dir.unwrap_or_else(|| root.clone())), auth.clone()).with_boards(root.join("boards")).with_mailer(Arc::new(mail.clone()));
     if let Some(u) = public_url {
         st = st.with_public_url(u.into());
     }
@@ -442,10 +447,19 @@ async fn claim_an_anonymous_project() {
 /// claim token or the project token, from a session, CSRF-checked. A wrong token learns nothing.
 #[tokio::test]
 async fn claim_a_command_line_project_from_the_browser() {
-    let t = app("claimweb");
-    // the app is what `/` serves here (no dashboard.html)
-    std::fs::remove_file(t.root.join("dashboard.html")).unwrap();
-    std::fs::write(t.root.join("index.html"), "<html>app</html>").unwrap();
+    // a built app (obs/web/dist ships it as index.html and dashboard.html)
+    let dist = tmp("claimweb-dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    for f in ["index.html", "dashboard.html"] {
+        std::fs::write(dist.join(f), "<html>app</html>").unwrap();
+    }
+    let t = app_static("claimweb", PortalConfig::default(), None, Some(dist));
+    // a store root served as files has no claim page: the JSON
+    let s = app("claimweb-root");
+    let q = call(&s, "POST", "/api/v1/projects", Req { no_origin: true, ..Default::default() }, Value::Null).await.2;
+    let qc = q["claim"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+    let (c, _, v) = call(&s, "GET", &format!("/api/v1/claim/{qc}"), Req { accept: Some("text/html"), ..Default::default() }, Value::Null).await;
+    assert_eq!((c, v["project"].as_str()), (StatusCode::OK, q["project"].as_str()), "{v}");
     let new = || async { call(&t, "POST", "/api/v1/projects", Req { no_origin: true, ..Default::default() }, Value::Null).await.2 };
     let p = new().await;
     let (project, claim_url) = (p["project"].as_str().unwrap().to_string(), p["claim"].as_str().unwrap().to_string());

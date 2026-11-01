@@ -545,8 +545,8 @@ async fn new_project(AxState(st): AxState<AppState>, peer: Option<axum::extract:
 /// it out of the URL and its history entry as it loads. The Location is relative (`../../../`), so it
 /// lands on the app under a reverse-proxy mount and never on another host.
 async fn claim(AxState(st): AxState<AppState>, Path(c): Path<String>, h: HeaderMap) -> ApiResult {
-    // only where `/` is the app (not a store root's dashboard.html)
-    let app = st.static_dir.as_ref().is_some_and(|d| d.join("index.html").is_file() && !d.join("dashboard.html").is_file());
+    // only where a built app is served (obs/web/dist: index.html), not a store root's static dashboard
+    let app = st.static_dir.as_ref().is_some_and(|d| d.join("index.html").is_file() && d.canonicalize().ok() != st.read.snapshot().root.canonicalize().ok());
     if app && !crate::onboard::wants_text(&h) && is_claim_token(&c) {
         let mut r = axum::response::Redirect::to(&format!("../../../claim#{c}")).into_response();
         r.headers_mut().insert(axum::http::header::VARY, axum::http::HeaderValue::from_static("Accept"));

@@ -100,9 +100,18 @@ Nothing here is applied by the repo: the files are `modgrad-idp-broker.service`,
    (`1.1.1.1, 9.9.9.9`, what CT 7470's `/etc/resolv.conf` named on 2026-11-01). **They must equal the
    `nameserver` lines of `/etc/resolv.conf` in the CT**; if they differ, edit the two `dport 53` lines
    before pushing the file (an IPv6 resolver needs `ip6 daddr` twins). With the wrong set, the buttons
-   still appear and every external sign-in ends in `ext_failed`.
+   still appear and every external sign-in ends in `ext_failed`. Proxmox rewrites the CT's
+   `/etc/resolv.conf` at every start from the CT's `nameserver:` option (from the host's resolv.conf when
+   it is unset), so **the CT's `nameserver:` option must name the same addresses** as the nftables set;
+   otherwise a change of the host's resolvers breaks sign-in at the next CT restart (review r22, R22-05).
+   CT 7470 has `nameserver: 1.1.1.1 9.9.9.9` (checked 2026-11-01; set it with `pct set 7470 --nameserver
+   "1.1.1.1 9.9.9.9"` if not). `hosts:` in the CT's `/etc/nsswitch.conf` must be `files dns`: an mDNS
+   module (`mdns4_minimal`) would send multicast DNS, which the rules drop and count, so the step-5 counter
+   would read non-zero for no fault (CT 7470: `files dns`, no libnss-mdns).
    ```
+   pct config 7470 | grep '^nameserver'                      # nameserver: 1.1.1.1 9.9.9.9
    pct exec 7470 -- grep '^nameserver' /etc/resolv.conf     # 1.1.1.1 and 9.9.9.9
+   pct exec 7470 -- grep '^hosts:' /etc/nsswitch.conf       # hosts: files dns
    pct exec 7470 -- systemctl is-active systemd-resolved    # inactive (no loopback stub)
    ```
    Then install the units and the firewall, and start the broker before restarting the app:

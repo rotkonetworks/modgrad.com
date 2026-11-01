@@ -77,10 +77,11 @@ pub enum CredKind { ..., External { issuer: Issuer, subject: String } }
      and may be sent again (the tab reloads). Showing, adding or creating the identity needs it. Without it,
      every state answers the same 404.
 
-   Another sign-in hints at it, with a new ticket (the old nonce ends), only when that flow was started from
-   the tab as its continuation (`?pending=1`, same-origin, recorded in the flow; not a `next` value), or, for
-   a method that is not a provider (passkey, zafu), when the request carries the tab nonce. Any other sign-in
-   in this browser ends it. The page says how long ago it was started. Sign-out ends it, and any flow in
+   A provider sign-in hints at it, with a new ticket (the old nonce ends), only when that flow was started
+   from the tab as its continuation (`?pending=1`, same-origin, recorded in the flow; not a `next` value). A
+   sign-in by another method (passkey, zafu) sent with the tab nonce is its continuation too, and the nonce
+   stays as it is. Any other sign-in in this browser ends it, including an email link, which opens in another
+   tab. The page says how long ago it was started. Sign-out ends it, and any flow in
    progress (review r21).
 
    What is left, within the same browser and the identity's 10 minutes:

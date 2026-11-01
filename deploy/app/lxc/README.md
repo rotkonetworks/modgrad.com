@@ -176,6 +176,8 @@ stop, not a note.
      sign-in was interrupted and offers no Create (R24-01 landed).
    * "Sign in another way" → a provider, stop on its page (do not sign in), then Back: the page says the sign-in
      was interrupted and offers no Create (R25-01). The app's page answers with `Cache-Control: no-store`.
+   * On the create-or-link screen, click a header view tab (Board), then "sign in": the page says the sign-in was
+     interrupted and offers no Create (R26-01). The screen shows "This … login was used … in this browser".
    * nginx's access log for the callback holds only the request line, with no `Location` and no fragment.
 7. **Egress**: the broker reaches only `huggingface.co` and `api.github.com` / `github.com` on 443. The app's UID
    still has no egress (nft counters). Socket peer check: the app logs nothing about a wrong peer uid.
@@ -186,6 +188,8 @@ stop, not a note.
    * A second account's sign-in in another tab ends it: then, **without reloading the first tab** (a reload ends
      the login by itself, so it proves nothing), press Create (or Add) there. It must fail ("this sign-in expired",
      or 404) and add nothing (review r25, R25-03).
+   * Leave the create-or-link screen untouched for more than 3 minutes, then press Create: it says the login was
+     used more than 3 minutes ago and to start the sign-in again, and adds nothing (review r26, the act window).
 9. **Refresh**: a day later, `/me` sends `Set-Cookie: mg_session=<same value>` once, and the next `/me` sends none.
 
 ## The app's user (review r20, R20-03)

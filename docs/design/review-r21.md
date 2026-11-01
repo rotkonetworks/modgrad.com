@@ -168,7 +168,9 @@ either ends at sign-out, at use, or after 10 minutes. `link` checks freshness be
 by `takeExt`, checked by `refreshExtPending`, which `signedIn` and `initAccount` call; cleared on create, link,
 cancel, sign-out and a gone answer); `/ext/pending` returns `age` (seconds) and the account page's prompt says
 "This … login was used in this browser N minutes ago. If that was not you (a shared computer), press Cancel."
-Residual: a tab left open on the create-or-link screen is reused by whoever sits down next, within 10 minutes.
+Residual: a tab left open on the create-or-link screen is reused by whoever sits down next, within 10 minutes;
+and "sign in another way" by an email link opens a new tab (from the mail app) without the marker, so the prompt
+shows in the original tab (it re-reads the marker on reload), not in the new one.
 (4) `VerifiedIdentity::cred` (`auth.rs`) drops invisible Cf characters (bidi embeddings, overrides, isolates,
 marks, zero-width, soft hyphen, BOM, tags) as well as `Cc`. Tests (`tests/external_id.rs`):
 `sign_out_ends_the_flow_and_the_pending_identity` (P2b inverted: the logout response clears all three cookies,
@@ -395,6 +397,9 @@ way a re-proof can be triggered. R21-02 needs `logout` to clear the pending iden
 appear after unrelated sign-ins. With those two fixed and tested, the flow is safe to enable per provider;
 R21-03 (broker deadline and waiter cap), R21-04 (check the CT's resolver before enabling) and R21-05/06/07
 can land with them or right after, R21-04 before the first real sign-in.
+
+After the fixes (3df6ffb server, 0614499 web, e5e3c63 deploy): every finding is addressed; see each **Fix**
+line. R21-04 still needs its resolver check on the CT before the first real sign-in (README step 4).
 
 ## Test run
 

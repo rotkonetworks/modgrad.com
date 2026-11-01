@@ -7,7 +7,7 @@ import { repos } from "./copy";
 
 export const hero = {
   h1: "AI that remembers, and that you can see inside.",
-  sub: "We are a small research lab working on memory and interpretability. We build Continuous Thought Machines in Rust, test every claim in the open, and ship the tools we use.",
+  sub: "We are a small research lab working on memory and interpretability. We build Continuous Thought Machines in Rust, test our claims in the open, and built the tracker we use to watch it all.",
   primary: "See the demos",
   primaryHref: "/demos",
   secondary: "Track your own runs",
@@ -20,23 +20,23 @@ export const evidence = {
   h2: "What works today.",
   cards: [
     {
-      tag: "memory",
-      title: "Recalls a game from one position",
-      body: "Shown a chess position 15 to 30 moves away from anything it stored, a learned memory names the right player out of 8 choices 75–87% of the time, keeping 32 bytes per game. Raw boards in the same 32 bytes get 28–38%.",
-      href: "/demos/magnus",
-      link: "Try the Magnus test",
-    },
-    {
       tag: "reasoning",
-      title: "Thinks longer on harder problems",
-      body: "A CTM trained only on 11×11 mazes solves 99.4% of them. Given more internal ticks, it solves 93% of 25×25 mazes and 81% of 33×33 ones it has never seen at that size.",
+      title: "Solves bigger problems by thinking longer",
+      body: "A CTM trained only on 11×11 mazes solves 99.4% of them. Run for more internal ticks, the same model solves 93% of 25×25 mazes and 81% of 33×33 mazes, sizes it never trained on.",
       href: "/demos/maze",
       link: "Watch it solve a maze",
     },
     {
+      tag: "memory",
+      title: "Learns what to remember",
+      body: "Given 32 bytes per chess game, a small trained encoder recalls who played a position 26–27 points more often than random codes of the same size, picking among 8 players. It works on positions far from anything a raw-board memory keeps.",
+      href: "/demos/magnus",
+      link: "Try the recall test",
+    },
+    {
       tag: "interpretability",
-      title: "Every neuron, through training",
-      body: "Our SDK summarises each neuron inside the training run: what drives it up and down, how it fires, and what reads it. You can follow a neuron as the network learns.",
+      title: "Reads the network's own neurons",
+      body: "For every neuron, at every saved checkpoint: its strongest inputs up and down, how it fires and what reads it, so you can watch neurons form as the network learns. In our development SDK; publishing next.",
       href: "/demos/neurons",
       link: "See what a chess neuron sees",
     },
@@ -47,7 +47,7 @@ export const open = {
   id: "open-science",
   h2: "We publish the misses too.",
   body: [
-    "Every test is written down before it runs: the question, the bar, the verdict rule. Then we publish the verdict, NO included. Several of our ideas failed that way, and the results page says so.",
+    "We pre-register our tests: the question, the bar and the verdict rule are written down before the run. Then we publish the verdict, NO included. Several of our ideas failed that way, and the results page says so.",
   ],
   link: ["All results, with verdicts", "/research/results"],
 } as const;
@@ -68,17 +68,31 @@ python train.py`,
   shot: "/board.webp",
   shotAlt: "A modgrad board: loss and accuracy charts for seven runs, with mean and standard deviation over seeds",
   shotCaption: "Seven of our own runs, three model sizes, mean ± sd over seeds.",
+  // Boards people made public, fetched in the browser from the app; not in the static HTML, and
+  // hidden when the fetch fails or lists none (components/PublicBoards.tsx).
+  publicBoards: {
+    id: "public-boards",
+    h3: "Public boards",
+    sub: "Runs other people chose to share. Open one to see the whole board.",
+    api: "https://app.modgrad.com/api/v1/explore?limit=6",
+    limit: 6,
+    boardHref: "https://app.modgrad.com/#project=",
+    open: "Open board",
+    updated: "updated",
+    all: "Explore all",
+    allHref: "https://app.modgrad.com/#explore",
+  },
   // [term, description, docs page the term links to]
   works: [
     ["wandb", "The unmodified Python package. 25 compatibility tests, all passing.", "/docs/quickstart"],
     ["HTTP", "A small JSON API, for curl or any language.", "/docs/http-api"],
     ["SSH", "python train.py 2>&1 | ssh ssh.modgrad.com — your key is your identity.", "/docs/ssh"],
     ["MCP", "Let an agent read and analyse your runs.", "/docs/mcp"],
-    ["Rust", "Our SDK logs over HTTP or SSH.", "/docs/log-from-rust"],
+    ["Rust", "Print step lines and pipe them over SSH, or post JSON rows.", "/docs/log-from-rust"],
   ],
   details: [
-    "Every board has a link you can send to anyone. Sign in and claim a board to keep it, public or private; unclaimed boards are deleted after 30 days without new data.",
-    "Your browser draws the charts: the server sends a run's bytes and Rust compiled to WebAssembly parses them, so a popular run costs the server almost nothing.",
+    "Every board has a link you can send to anyone. Sign in and claim a board to keep it, public or private; an unclaimed board started with Start tracking or a token is deleted after 30 days without new data.",
+    "Your browser draws the charts: the server sends a run's bytes and Rust compiled to WebAssembly parses them, so a popular run costs the server little.",
     "1 GB free per account, 200 MB for an unclaimed board. Paid plans for bigger runs are coming.",
   ],
 } as const;

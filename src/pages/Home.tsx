@@ -1,6 +1,7 @@
 import { A } from "@solidjs/router";
 import { For } from "solid-js";
 import CopyCode from "@/components/CopyCode";
+import PublicBoards from "@/components/PublicBoards";
 import { evidence, hero, open, status, track } from "@/data/landing";
 import { useDocMeta } from "@/lib/meta";
 
@@ -78,6 +79,8 @@ export default function Home() {
             <figcaption class="mt-3 text-[.86rem] text-mute">{track.shotCaption}</figcaption>
           </figure>
         </div>
+
+        <PublicBoards />
 
         <dl class="mt-12 border-t border-line">
           <For each={track.works}>

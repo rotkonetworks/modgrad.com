@@ -6,7 +6,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use futures_util::StreamExt;
 use modgrad_obs_server::auth::{Auth, AuthConfig};
-use modgrad_obs_server::http::{AppState, router};
+use modgrad_obs_server::http::{AppState, router, wandb_link};
 use modgrad_obs_server::{IngestConfig, open};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -439,6 +439,66 @@ async fn a_cold_client_is_led_to_the_quickstart() {
     let (c, e) = send(&app, "GET", "/nope.html", None, "").await;
     assert_eq!(c, StatusCode::NOT_FOUND);
     assert!(e["example"].as_str().unwrap().contains("/llms.txt") && e["help"].as_str().unwrap().starts_with("start with GET /llms.txt"), "{e}");
+}
+
+#[tokio::test]
+async fn wandb_printed_links_lead_a_browser_to_the_board() {
+    let (app, root) = app("wandb-links", false);
+    let to = |path: &'static str| {
+        let app = app.clone();
+        async move {
+            let (c, h, _) = get_with(&app, path, &[("accept", BROWSER)]).await;
+            (c, h.get("location").map(|v| v.to_str().unwrap().to_string()))
+        }
+    };
+    // "View run at" and "View project at", as wandb prints them (the entity is the token's project)
+    let run = "/anon-7c50dc0f77e4c55b/anon-7c50dc0f77e4c55b/runs/mcd4s96r";
+    assert_eq!(to(run).await, (StatusCode::SEE_OTHER, Some("../../../#project=anon-7c50dc0f77e4c55b&run=anon-7c50dc0f77e4c55b/mcd4s96r".into())));
+    assert_eq!(to("/anon-7c50dc0f77e4c55b/anon-7c50dc0f77e4c55b").await, (StatusCode::SEE_OTHER, Some("../#project=anon-7c50dc0f77e4c55b".into())));
+    // an owned project name, another entity (WANDB_ENTITY)
+    assert_eq!(to("/Someone_1/myproj/runs/r-1.a").await.1.as_deref(), Some("../../../#project=myproj&run=myproj/r-1.a"));
+    let (_, h, _) = get_with(&app, run, &[("accept", BROWSER)]).await;
+    assert_eq!(h["vary"], "Accept");
+    // the relative target resolves to the app's root under a mount too
+    let base = url_join("https://modgrad.com/app/anon-x1/anon-x1/runs/r", "../../../#project=anon-x1&run=anon-x1/r");
+    assert_eq!(base, "https://modgrad.com/app/#project=anon-x1&run=anon-x1/r");
+    // not: a client that did not ask for HTML (the 404 teaches the quickstart), a POST, other shapes, names
+    // that are not a project's, reserved first segments, run ids with path syntax
+    let (c, e) = send(&app, "GET", run, None, "").await;
+    assert_eq!(c, StatusCode::NOT_FOUND, "{e}");
+    let resp = app.clone().oneshot(Request::post(run).header("host", "obs.test").header("accept", BROWSER).body(Body::empty()).unwrap()).await.unwrap();
+    assert!(resp.headers().get("location").is_none());
+    for p in [
+        "/anon-x/anon-x/runs", "/anon-x/anon-x/runs/a/b", "/anon-x/anon-x/sweeps/s1", "/anon-x/Not_A_Project", "/anon-x/admin", "/anon-x/x",
+        "/assets/anon-x", "/api/anon-x", "/runs/anon-x", "/boards/anon-x/runs/r", "/pkg-mt/anon-x", "/.obs-meta/anon-x", "/anon-x/anon-x/runs/.hidden",
+        "/nope.html", "/anon-x",
+    ] {
+        assert_eq!(to(p).await.1, None, "{p}");
+    }
+    // routes and files win: /login is the app, the API is the API, a file at such a path is not redirected
+    assert_eq!(get_with(&app, "/login", &[("accept", BROWSER)]).await.2, "<html>dash</html>");
+    assert_eq!(get_with(&app, "/api/index", &[("accept", BROWSER)]).await.0, StatusCode::OK);
+    assert!(wandb_link("team-a/notes").is_some());
+    std::fs::create_dir_all(root.join("team-a")).unwrap();
+    std::fs::write(root.join("team-a/notes"), "x").unwrap();
+    assert_eq!(to("/team-a/notes").await.1, None);
+}
+
+/// RFC 3986 reference resolution, enough for a relative Location with a fragment
+fn url_join(base: &str, rel: &str) -> String {
+    let (path, frag) = rel.split_once('#').unwrap();
+    let mut dir: Vec<&str> = base.split('/').collect();
+    dir.pop();
+    for seg in path.split('/') {
+        match seg {
+            ".." => {
+                dir.pop();
+            }
+            "" | "." => {}
+            s => dir.push(s),
+        }
+    }
+    format!("{}/#{frag}", dir.join("/"))
 }
 
 #[tokio::test]

@@ -671,7 +671,32 @@ fn content_type(p: &std::path::Path) -> &'static str {
 /// they serve the same page as `/`.
 const APP_PATHS: &[&str] = &["login", "account"];
 
-async fn static_file(AxState(st): AxState<AppState>, uri: Uri, h: HeaderMap) -> ApiResult {
+/// First path segments that are never a W&B entity: the server's own routes and the app's and a
+/// store root's static directories.
+const NOT_ENTITIES: &[&str] = &["api", "auth", "files", "graphql", "mcp", "docs", "assets", "pkg", "pkg-mt", "runs", "boards", "login", "account", "static"];
+
+/// The board a link printed by the `wandb` SDK means, as a path relative to that link
+/// (crate::wandb): `<entity>/<project>/runs/<id>` ("View run at") is the run on its project's
+/// board, `<entity>/<project>` ("View project at") the project's board. `None` for anything else:
+/// the project must be a project name (`anon-…` or [`crate::account::check_project_name`]), the
+/// entity a plain name and not one of [`NOT_ENTITIES`], the run id one run-name segment. The
+/// target is relative, so it lands on the app under any reverse-proxy mount and never on another host.
+pub fn wandb_link(rel: &str) -> Option<String> {
+    let segs: Vec<&str> = rel.split('/').collect();
+    let plain = |s: &str| !s.is_empty() && s.len() <= 128 && !s.starts_with('.') && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c));
+    let project = |p: &str| crate::account::check_project_name_anon(p) || crate::account::check_project_name(p).is_ok();
+    let (entity, proj) = (*segs.first()?, *segs.get(1)?);
+    if !plain(entity) || NOT_ENTITIES.contains(&entity) || !project(proj) {
+        return None;
+    }
+    match segs[2..] {
+        [] => Some(format!("../#project={proj}")),
+        ["runs", id] if plain(id) && crate::state::valid_run_name(&format!("{proj}/{id}")) => Some(format!("../../../#project={proj}&run={proj}/{id}")),
+        _ => None,
+    }
+}
+
+async fn static_file(AxState(st): AxState<AppState>, method: axum::http::Method, uri: Uri, h: HeaderMap) -> ApiResult {
     let rel = uri.path().trim_start_matches('/');
     // `/` for a client that did not ask for HTML (curl, agents' fetchers):
     // the plain-text quickstart; browsers get the app, which links to it too
@@ -685,6 +710,15 @@ async fn static_file(AxState(st): AxState<AppState>, uri: Uri, h: HeaderMap) -> 
     // checks below as written and still open the file)
     if !rel.is_empty() && rel.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
         return Err(ApiError::NotFound);
+    }
+    // a browser following a link the wandb SDK printed (`View run at <server>/<entity>/<project>/runs/<id>`):
+    // the board. Only where no route answered and no file is, for GET/HEAD from a browser
+    if (method == axum::http::Method::GET || method == axum::http::Method::HEAD) && !crate::onboard::wants_text(&h) {
+        if let Some(to) = wandb_link(rel).filter(|_| !root.join(rel).is_file()) {
+            let mut r = axum::response::Redirect::to(&to).into_response();
+            r.headers_mut().insert(header::VARY, header::HeaderValue::from_static("Accept"));
+            return Ok(r);
+        }
     }
     // `/`: the obs root's dashboard.html, or the app's own index.html (obs/web/dist)
     let rel = if !rel.is_empty() && !APP_PATHS.contains(&rel) { rel } else if root.join("dashboard.html").is_file() { "dashboard.html" } else { "index.html" };

@@ -1,0 +1,119 @@
+---
+title: Rust SDK
+section: Rust SDK
+order: 100
+description: modgrad's Rust SDK is a Cargo workspace of crates for Continuous Thought Machines, compute backends and training. What is published, how to build it, a first brain in twenty lines, and the known issues in the published code.
+---
+
+# Rust SDK
+
+The modgrad SDK is a Cargo workspace of Rust crates for building and training
+Continuous Thought Machines (CTMs): recurrent networks that think over internal
+ticks instead of stacked layers. It is a library, not a framework. You write the
+training loop; optimizer state, traces and sync buffers are ordinary structs.
+(The name is short for *modular gradient*.)
+
+The source is on [GitHub](https://github.com/rotkonetworks/modgrad). The CTM is a
+port of [Sakana AI's design](https://arxiv.org/abs/2505.05522); see
+[the CTM](/docs/continuous-thought-machine).
+
+Watch these runs in [the app](/docs/quickstart): any training binary that prints
+`step N: loss X` lines can be piped into a run today; see
+[log to modgrad from Rust](/docs/log-from-rust).
+
+## What is published
+
+These pages describe the `main` branch of the public repository, last updated
+**2026-07-01**. Our development branch is about 600 commits ahead of it and is not
+published yet. Where these pages mention something that is only on the development
+branch, they say so. The [research results](/research/results) were produced on the
+development branch.
+
+## Add it
+
+```toml
+[dependencies]
+modgrad-ctm = { git = "https://github.com/rotkonetworks/modgrad" }
+modgrad-compute = { git = "https://github.com/rotkonetworks/modgrad" }
+modgrad-training = { git = "https://github.com/rotkonetworks/modgrad" }
+```
+
+Rust 2024 edition.
+
+## A first brain
+
+The published code composes CTMs into a graph of regions. A preset, a training loop
+you write, and a `NeuralComputer` to run it:
+
+```rust
+use modgrad_ctm::graph::{RegionalConfig, RegionalWeights, RegionalAdamW,
+    RegionalGradients, regional_train_token, NeuralComputer};
+
+// obs_dim, out_dims, ticks
+let cfg = RegionalConfig::eight_region_small(128, 256, 16);
+
+let mut w   = RegionalWeights::new(cfg);
+let mut opt = RegionalAdamW::new(&w).with_lr(3e-4);
+
+let mut grads = RegionalGradients::zeros(&w);
+for (token, target) in your_data {
+    let (loss, _pred) = regional_train_token(&w, &mut grads, token, target);
+    opt.step(&mut w, &mut grads);
+    grads.zero();
+}
+
+let mut nc = NeuralComputer::new(w);
+let reply = nc.chat("hello", 100, 0.8);
+```
+
+`regional_train_token` runs one token forward and backward and adds to the
+gradients; `opt.step` applies them. Other presets on `RegionalConfig`:
+`four_region`, `eight_region`, `eight_region_medium`, `eight_region_large`,
+`eight_region_billion`.
+
+For a whole program in one file, `minictm` is the shortest example:
+
+```bash
+cargo run -p minictm --release -- --data train.txt --steps 5000
+cargo run -p minictm --release -- --data train.txt --steps 5000 --chat
+```
+
+## Build
+
+```bash
+cargo build --release                    # default features: CPU, plus CUDA loaded at runtime
+cargo build --release --features rocm    # adds AMD ROCm (needs HIP and hipBLAS at link time)
+cargo test  --release
+```
+
+CUDA is in the default features because `cudarc` loads `libcuda.so` at run time, so
+the build works without CUDA installed. ROCm is opt-in because it links the system
+HIP libraries at build time. See [compute backends](/docs/compute-gpu).
+
+## Known issues in the published code
+
+Two bugs found after 2026-07-01 are fixed on the development branch, not on `main`:
+
+- **Batched maze training dropped most gradients** (fixed 2026-07-03). The batch
+  accumulator in the maze trainer copied only the major projections, so the synapse
+  U-Net, the second NLM stage, start states, decays and exit gates were never
+  trained; gradients were also summed over the batch without averaging, and the clip
+  norm covered only some tensors.
+- **Synchronization pairs were self-pairs** (fixed 2026-10-10). Pair indices came
+  from the low bits of an LCG, so for power-of-two widths every region's left and
+  right lists were the same permutation: the read-out saw squared activations, never
+  synchronization between two neurons. Brains with the learned router also ignored
+  their observation.
+
+Results from the published code that depend on these paths, including the README's
+21×21 maze table, predate the fixes.
+
+## Where the work has moved
+
+On the development branch, a pre-registered, parameter-matched test found a graph
+of three blocks no better than one block (2026-10-10, see
+[results](/research/results)), so new work uses a single CTM block rather than the
+region graph. That block, the tooling around it and the per-neuron inspection
+behind the app's planned neuron view are not published yet.
+
+Next: [the Continuous Thought Machine →](/docs/continuous-thought-machine)

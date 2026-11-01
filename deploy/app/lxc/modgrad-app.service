@@ -7,7 +7,12 @@ Wants=network-online.target modgrad-idp-broker.service
 
 [Service]
 Type=simple
-DynamicUser=yes
+# A STATIC system user (review r20, R20-03), not DynamicUser: the identity broker serves exactly this
+# uid (--app-uids) and nftables.conf's output rules match it; a DynamicUser's uid is any of 61184-65519,
+# a range other DynamicUser services share. Create it once (README.md, "The app's user"):
+#   useradd --system --uid 989 --user-group --no-create-home --shell /usr/sbin/nologin modgrad-app
+User=modgrad-app
+Group=modgrad-app
 StateDirectory=modgrad
 StateDirectoryMode=0700
 ExecStart=/opt/modgrad/bin/modgrad-server \

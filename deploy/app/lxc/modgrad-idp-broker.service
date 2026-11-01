@@ -22,11 +22,11 @@ LoadCredential=hf-client-id:/etc/modgrad/idp/hf-client-id
 LoadCredential=hf-client-secret:/etc/modgrad/idp/hf-client-secret
 LoadCredential=github-client-id:/etc/modgrad/idp/github-client-id
 LoadCredential=github-client-secret:/etc/modgrad/idp/github-client-secret
-# --app-uids: who may connect. The app runs as a DynamicUser in systemd's 61184-65519 range (the
-# same range nftables.conf drops outbound connections for), so that range is what the broker serves.
+# --app-uids: who may connect: the app's static user modgrad-app, uid 989, and no one else (review r20,
+# R20-03: the DynamicUser range 61184-65519 let any DynamicUser service on the host take the broker's slots).
 ExecStart=/opt/modgrad/bin/modgrad-idp-broker \
   --socket /run/modgrad-idp-broker/sock \
-  --app-uids 61184-65519 \
+  --app-uids 989 \
   --hf-client-id-file %d/hf-client-id --hf-client-secret-file %d/hf-client-secret \
   --github-client-id-file %d/github-client-id --github-client-secret-file %d/github-client-secret
 Restart=on-failure

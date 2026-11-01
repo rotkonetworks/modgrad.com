@@ -17,13 +17,13 @@ Live: `https://app.modgrad.com` (the obs app), SSH door `ssh ssh.modgrad.com`. T
 * `nftables.conf`: default-deny inbound; 80/443 and the SSH door (public 22 redirected to the app's
   unprivileged 2222); ICMP essentials. No global new-connection rate limit (review r17: one flood used
   the shared bucket up and dropped everyone's SYNs; SYN cookies and nginx's per-client `limit_conn` do
-  that job). Output: the app's user (DynamicUser, uid 61184-65519) may talk to loopback and answer
+  that job). Output: the app's user (`modgrad-app`, static uid 989) may talk to loopback and answer
   connections clients opened, and nothing else (a new outbound connection from it is dropped). JMAP
   mail needs one commented line there, with the mail host's address.
 * nginx 1.22 (Debian) on 80/443, `app.modgrad.com.nginx` (= `deploy/app/nginx/app.modgrad.com.conf`, upstream
   127.0.0.1:8790, certbot's TLS lines, HSTS 1 year, no subdomains). Let's Encrypt via certbot (nginx
   plugin), registered without an email; renewal by `certbot.timer`.
-* `modgrad-app.service`: the app as one binary under a hardened unit (DynamicUser, no capabilities,
+* `modgrad-app.service`: the app as one binary under a hardened unit (static user `modgrad-app`, no capabilities,
   ProtectSystem=strict, syscall filter, MemoryDenyWriteExecute, MemoryMax 6G, TasksMax 512).
   `systemd-analyze security`: **1.2 OK**. State in `/var/lib/modgrad` (back this up: accounts, sessions,
   tokens, runs, boards, SSH host key).
@@ -110,7 +110,54 @@ Nothing here is applied by the repo: the files are `modgrad-idp-broker.service`,
    `nft list chain inet filter output` shows the uid-990 lines (the counter on the last one stays 0 in normal
    use); then one real sign-in in a browser. Slice 2 (the review round) comes before telling anyone.
 
-Notes: the broker serves uids 61184-65519, the DynamicUser range the app lives in (the app's uid is not
-fixed); every other process is refused unread. A broker that is down reads as "no external providers" for
+Notes: the broker serves uid 989, the app's static user, and refuses every other process unread; a
+connection has 2 s to send its request before it is closed, and only then takes one of the 16 workers. A broker that is down reads as "no external providers" for
 10 seconds at a time, and the buttons appear when it answers. The flow's state is in the app's memory (like
 passkey challenges), so an app restart drops sign-ins in flight.
+
+## The app's user (review r20, R20-03)
+
+The app ran as a DynamicUser (any uid in 61184-65519), so the broker served, and nftables matched, that
+whole range, which other DynamicUser services share. It now runs as a static system user, `modgrad-app`,
+uid **989** (the broker is 990): the broker's `--app-uids 989` and the three `meta skuid 989` lines in
+`nftables.conf` name exactly it. On a new host, before the first start:
+
+```
+getent passwd 989 || getent group 989     # must print nothing; else pick a free uid and change it in
+                                          # modgrad-app.service (comment), modgrad-idp-broker.service, nftables.conf
+useradd --system --uid 989 --user-group --no-create-home --shell /usr/sbin/nologin modgrad-app
+```
+
+### Moving the live CT off DynamicUser (once)
+
+Under DynamicUser, `StateDirectory=modgrad` lives in `/var/lib/private/modgrad` (on CT 7470 its own ZFS
+mount) with `/var/lib/modgrad` a symlink to it. With a static `User=`, systemd moves a directory left
+behind by DynamicUser back to `/var/lib/modgrad` by renaming it; a rename of a mount point fails, and the
+unit with it. So the data volume is mounted at `/var/lib/modgrad` itself before the new unit starts:
+
+```
+# in the CT (pct enter 7470)
+getent passwd 989 || getent group 989     # nothing
+useradd --system --uid 989 --user-group --no-create-home --shell /usr/sbin/nologin modgrad-app
+findmnt /var/lib/private/modgrad          # note the source (which volume)
+systemctl stop modgrad-app
+chown -R modgrad-app:modgrad-app /var/lib/private/modgrad && chmod 0700 /var/lib/private/modgrad
+test -L /var/lib/modgrad && rm /var/lib/modgrad     # the symlink only
+install -d -m 0700 -o modgrad-app -g modgrad-app /var/lib/modgrad
+systemctl disable modgrad-app             # not started at boot before the mount moves
+# on bkk07: the same volume and options, new mount path
+pct config 7470 | grep '^mp'              # the mpN whose mp= is /var/lib/private/modgrad
+pct set 7470 -mpN <volume>,mp=/var/lib/modgrad[,<the other options it had>]
+# push the new units and firewall (deploy/app/lxc/), then
+pct reboot 7470
+# in the CT again
+findmnt /var/lib/modgrad && stat -c '%U %a' /var/lib/modgrad     # the volume; modgrad-app 700
+nft list chain inet filter output | grep 'skuid 989'             # the three lines
+systemctl daemon-reload && systemctl enable --now modgrad-app && systemctl restart modgrad-idp-broker
+ps -o uid,cmd -C modgrad-server                                  # 989
+```
+
+Then: an existing session still works (the state came along), `/api/v1/auth/methods` lists the providers, one
+external sign-in in a browser. If the volume is not a `pct` mount point, mount it at `/var/lib/modgrad` by
+whatever mounts it now; the rest is the same. To go back: `DynamicUser=yes` without `User=`/`Group=`, the
+mount back at `/var/lib/private/modgrad`, `--app-uids 61184-65519` and the old `nftables.conf`.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sign in with Hugging Face / GitHub in a real browser: the shared-browser cases of reviews r22, r23
-and r24 (docs/design/review-r22.md R22-01/02, review-r23.md R23-01/04 and the account page's "Confirm
-it's you", review-r24.md R24-01/05/06), driven over the Chrome DevTools Protocol against the real
+r24 and r25 (docs/design/review-r22.md R22-01/02, review-r23.md R23-01/04 and the account page's "Confirm
+it's you", review-r24.md R24-01/05/06, review-r25.md R25-01/04), driven over the Chrome DevTools Protocol against the real
 server, the real web app and a fake provider. Exits non-zero if any check fails.
 
 Run (ports 19310-19313; everything stays on this machine):
@@ -14,7 +14,8 @@ Run (ports 19310-19313; everything stays on this machine):
         --public-url http://localhost:19311 --static obs/web/dist --idp-broker-socket $D/broker.sock &
     chromium --headless=new --disable-extensions --remote-debugging-port=19310 --user-data-dir=$D/profile about:blank &
     python3 scripts/obs_ext_browser.py all
-    # or one scenario: legit, shared, planted, history, planted_own, reload, methods_down, restore
+    # or one scenario: legit, shared, planted, history, planted_own, reload, methods_down, restore,
+    # bfcache, denied
 
 Then stop the three processes (by their PIDs) and remove $D. Each run needs a fresh server root
 and browser profile: the fake provider has one Hugging Face identity ("alice", subject "hf-sub-1")
@@ -27,11 +28,18 @@ machines' Chromium loads policy-installed extensions even into a fresh profile. 
 OBS_RESTORE_CDP_PORT), by its PID: a browser restart with "continue where you left off" brings the
 tab back with its sessionStorage and the persistent pending cookie (review r24, R24-01).
 
+`bfcache` leaves the create-or-link page in the same tab (to the provider from "sign in another way", or
+to another site) and comes Back. It runs twice: as served (the shell's `Cache-Control: no-store` may keep
+the page out of the back/forward cache, and Back loads it afresh), and with that header removed from the
+app's documents by the DevTools protocol, so that Back is a back/forward cache restore and the page's
+`pageshow` handler is what ends the login (review r25, R25-01). The fake provider's origin is
+OBS_IDP (http://127.0.0.1:19312).
+
 The tab nonce lives in the page's memory only (r24); the checks read it off the `X-Mg-Ext-Nonce`
 header of the app's own `/api/v1/auth/methods` call, which every page load makes.
 
-Env: OBS_CDP_PORT (19310), OBS_APP (http://localhost:19311), OBS_CHROMIUM (chromium),
-OBS_RESTORE_CDP_PORT (19313).
+Env: OBS_CDP_PORT (19310), OBS_APP (http://localhost:19311), OBS_IDP (http://127.0.0.1:19312),
+OBS_CHROMIUM (chromium), OBS_RESTORE_CDP_PORT (19313).
 """
 import asyncio
 import itertools
@@ -43,12 +51,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 
 import websockets
 
 PORT = int(os.environ.get("OBS_CDP_PORT", "19310"))
 APP = os.environ.get("OBS_APP", "http://localhost:19311")
+IDP = os.environ.get("OBS_IDP", "http://127.0.0.1:19312")
 CHROMIUM = os.environ.get("OBS_CHROMIUM", "chromium")
 RESTORE_PORT = int(os.environ.get("OBS_RESTORE_CDP_PORT", "19313"))
 MARKER = "obs-ext-pending"  # sessionStorage: "a login waited in this tab" (no secret), obs/web/src/stores/account.ts
@@ -79,6 +89,7 @@ class Tab:
         tab.ws = await websockets.connect(t["webSocketDebuggerUrl"], max_size=1 << 24)
         tab.id = t["id"]
         tab.events = []
+        tab.strip_cache = False
         await tab.cmd("Page.enable")
         await tab.cmd("Runtime.enable")
         await tab.cmd("Network.enable")
@@ -94,7 +105,7 @@ class Tab:
                     raise RuntimeError(m["error"])
                 return m.get("result", {})
             if "method" in m:
-                self.events.append(m)
+                await self.event(m)
 
     async def drain(self, wait=0.3):
         """Collect the events that arrived while nothing was asked."""
@@ -102,9 +113,32 @@ class Tab:
             while True:
                 m = json.loads(await asyncio.wait_for(self.ws.recv(), wait))
                 if "method" in m:
-                    self.events.append(m)
+                    await self.event(m)
         except asyncio.TimeoutError:
             pass
+
+    async def event(self, m):
+        """Keep an event. With `strip_cache` (see `strip_document_cache`), an app document paused at its
+        response goes on at once without its Cache-Control header (a navigation waits for it, so it
+        cannot wait for the next command)."""
+        if self.strip_cache and m["method"] == "Fetch.requestPaused" and m["params"]["request"]["url"].startswith(APP):
+            p = m["params"]
+            hs = [h for h in p.get("responseHeaders", []) if h["name"].lower() != "cache-control"]
+            await self.ws.send(json.dumps({"id": next(_ids), "method": "Fetch.continueResponse", "params": {"requestId": p["requestId"], "responseCode": p["responseStatusCode"], "responseHeaders": hs}}))
+            return
+        self.events.append(m)
+
+    async def pause(self, secs):
+        """Wait `secs`, taking in the events meanwhile (so that paused app documents go on)."""
+        end = time.monotonic() + secs
+        while time.monotonic() < end:
+            await self.drain(min(0.1, max(0.01, end - time.monotonic())))
+
+    async def strip_document_cache(self):
+        """Serve the app's documents to this tab without `Cache-Control` (no `no-store`): a browser that
+        puts no-store pages in the back/forward cache, or a proxy that drops the header."""
+        self.strip_cache = True
+        await self.cmd("Fetch.enable", patterns=[{"urlPattern": APP + "/*", "resourceType": "Document", "requestStage": "Response"}])
 
     async def callback_location(self):
         """The Location the provider callback's 303 sent this tab to: the URL the browser's history
@@ -120,7 +154,7 @@ class Tab:
 
     async def nav(self, url, wait=2.5):
         await self.cmd("Page.navigate", url=url)
-        await asyncio.sleep(wait)
+        await self.pause(wait)
 
     async def js(self, expr):
         r = await self.cmd("Runtime.evaluate", expression=expr, awaitPromise=True, returnByValue=True)
@@ -135,7 +169,7 @@ class Tab:
             "(()=>{const b=[...document.querySelectorAll('button,a')].find(b=>b.textContent.trim().startsWith(%s));"
             "if(!b)return false;b.click();return true})()" % json.dumps(label)
         )
-        await asyncio.sleep(wait)
+        await self.pause(wait)
         return r
 
     async def marker(self):
@@ -311,7 +345,7 @@ async def first_github(t):
     await t.nav(APP + "/#view=login", 2)
     await t.js("fetch('/api/v1/auth/logout',{method:'POST'})")
     await t.js("location.href='/auth/ext/github/start'")
-    await asyncio.sleep(3)
+    await t.pause(3)
     nonce = await t.marker()
     check("No modgrad account uses this GitHub login" in await t.text() and len(nonce or "") == 43, "the GitHub login waits; the tab holds a nonce")
     return nonce
@@ -353,6 +387,139 @@ async def methods_down():
     st = await t.js("fetch('/api/v1/auth/ext/pending/claim',{method:'POST',headers:{'X-Mg-Ext-Nonce':%s}}).then(r=>r.status)" % json.dumps(ticket))
     check(st == 404, f"methods_down: the page spent the ticket though /auth/methods failed ({st})")
     await t.js("fetch('/api/v1/auth/ext/pending',{method:'DELETE'})")
+    await t.close()
+
+
+async def pending_status(t, nonce):
+    return await t.js("fetch('/api/v1/auth/ext/pending',{headers:{'X-Mg-Ext-Nonce':%s}}).then(r=>r.status)" % json.dumps(nonce or ""))
+
+
+async def hold_provider(t):
+    """Requests to the provider wait (the person stops at its login page); `release_provider` fails them."""
+    await t.cmd("Fetch.enable", patterns=[{"urlPattern": IDP + "/*", "requestStage": "Request"}]
+                + ([{"urlPattern": APP + "/*", "resourceType": "Document", "requestStage": "Response"}] if t.strip_cache else []))
+
+
+async def release_provider(t):
+    """Fail the held provider requests (as if its page never finished); keep stripping app documents."""
+    await t.drain()
+    for m in [m for m in t.events if m["method"] == "Fetch.requestPaused" and m["params"]["request"]["url"].startswith(IDP)]:
+        t.events.remove(m)
+        await t.cmd("Fetch.failRequest", requestId=m["params"]["requestId"], errorReason="ConnectionRefused")
+    if t.strip_cache:
+        await t.strip_document_cache()
+    else:
+        await t.cmd("Fetch.disable")
+
+
+async def back_to(t):
+    """Back in tab `t` to the create-or-link page; True if it came from the back/forward cache."""
+    t.events.clear()
+    await t.js("history.back()")
+    await t.pause(3)
+    await t.drain()
+    return not any(m["method"] == "Network.requestWillBeSent" and m["params"].get("type") == "Document" for m in t.events)
+
+
+async def check_interrupted(t, nonce, what):
+    txt = await t.text()
+    check(INTERRUPTED in txt, f"{what}: the page says the sign-in was interrupted")
+    check("Create an account" not in txt and "No modgrad account uses" not in txt, f"{what}: Create is not offered")
+    st = await pending_status(t, nonce)
+    check(st == 404, f"{what}: the waiting login ended server side; the old nonce finds nothing ({st})")
+
+
+async def bfcache():
+    """R25-01: the nonce is in the page's memory, and the back/forward cache keeps that memory. Leaving the
+    create-or-link page in the same tab and coming Back must not bring the waiting login back: the page
+    says the sign-in was interrupted, offers no Create, and the login has ended. Two ways to leave it:
+    "sign in another way" to a provider whose page the person does not finish (B1), and another site (B4).
+    Run as served, then with the shell's no-store removed so that Back is a back/forward cache restore."""
+    for strip in (False, True):
+        how = "bfcache stripped" if strip else "bfcache"
+        for leave in ("provider", "site"):
+            what = f"{how} {leave}"
+            t = await Tab.new()
+            if strip:
+                await t.strip_document_cache()
+            nonce = await first_github(t)
+            if leave == "provider":
+                await hold_provider(t)
+                await t.click("Sign in another way", 1)
+                await t.click("Continue with Hugging Face", 2)
+                await release_provider(t)
+                await t.pause(1)
+                url = await t.js("location.href")
+                check(not (url or "").startswith(APP), f"{what}: the tab left the app for the provider ({url})")
+            else:
+                await t.nav(IDP + "/nothing-here", 2)
+            restored = await back_to(t)
+            print(f"     {what}: Back was a {'back/forward cache restore' if restored else 'new document load'}")
+            if strip:
+                check(restored, f"{what}: without no-store, Back restores the page from the back/forward cache")
+            await check_interrupted(t, nonce, what)
+            if t.strip_cache:
+                await t.cmd("Fetch.disable")
+            await t.close()
+    # the accepted side effect: Back onto the old create-or-link page after a provider continuation
+    # brought a new one also ends the newer waiting login (the DELETE needs only the pending cookie)
+    await legit_signin_hf()
+    t = await Tab.new()
+    await t.strip_document_cache()
+    await first_github(t)
+    await t.click("Sign in another way", 1)
+    await t.click("Continue with Hugging Face", 4)
+    await t.nav(APP + "/#view=account", 3)
+    check("Add the GitHub login" in await t.text(), "bfcache continuation: back signed in, asked to add the GitHub login")
+    restored = False
+    for _ in range(4):  # back past the account page and the provider's redirects to the old page
+        restored = await back_to(t)
+        if "No modgrad account uses" in await t.text() or INTERRUPTED in await t.text():
+            break
+    print(f"     bfcache continuation: Back was a {'back/forward cache restore' if restored else 'new document load'}")
+    check(INTERRUPTED in await t.text() and "Create an account" not in await t.text(), "bfcache continuation: the old page says interrupted")
+    await t.nav(APP + "/#view=account", 3)
+    check("Add the GitHub login" not in await t.text(), "bfcache continuation: the newer waiting login ended too (accepted)")
+    await t.cmd("Fetch.disable")
+    await t.js("fetch('/api/v1/auth/logout',{method:'POST'})")
+    await t.close()
+
+
+async def legit_signin_hf():
+    """Make sure the Hugging Face login has an account (legit made one; standalone runs make it here)."""
+    t = await Tab.new()
+    await t.nav(APP + "/#view=login", 2)
+    await t.js("fetch('/api/v1/auth/logout',{method:'POST'})")
+    await t.js("location.href='/auth/ext/hf/start'")
+    await t.pause(3)
+    if "No modgrad account uses this Hugging Face login" in await t.text():
+        await t.click("Create an account", 3)
+    await t.js("fetch('/api/v1/auth/logout',{method:'POST'})")
+    await t.close()
+
+
+async def denied():
+    """R25-04: a provider denial (or cancel) during "sign in another way" ends the waiting login, and the
+    message says so: the GitHub sign-in has to be started again."""
+    t = await Tab.new()
+    nonce = await first_github(t)
+    t.events.clear()
+    await hold_provider(t)
+    await t.click("Sign in another way", 1)
+    await t.click("Continue with Hugging Face", 2)
+    await t.drain()
+    auth = next((m["params"]["request"]["url"] for m in t.events if m["method"] == "Network.requestWillBeSent" and m["params"]["request"]["url"].startswith(IDP)), "")
+    await release_provider(t)
+    state = urllib.parse.parse_qs(urllib.parse.urlsplit(auth).query).get("state", [""])[0]
+    check(bool(state), "denied: the continuation reached the provider with its flow's state")
+    # the provider answers "denied" for this flow, as Hugging Face and GitHub do when the person cancels
+    await t.nav(APP + "/auth/ext/hf/callback?error=access_denied&state=" + urllib.parse.quote(state), 3)
+    txt = await t.text()
+    check("You chose not to continue" in txt, "denied: the page says the person chose not to continue")
+    check("start the GitHub sign-in again" in txt, "denied: and that the GitHub login has to be started again")
+    check("Create an account" not in txt, "denied: Create is not offered")
+    st = await pending_status(t, nonce)
+    check(st == 404, f"denied: the waiting login ended server side ({st})")
     await t.close()
 
 
@@ -425,11 +592,14 @@ async def all_():
     await reload()
     await methods_down()
     await restore()
+    await bfcache()
+    await denied()
 
 
 if __name__ == "__main__":
     name = sys.argv[1] if len(sys.argv) > 1 else "all"
     asyncio.run({"legit": legit, "shared": shared, "planted": planted, "history": history, "planted_own": planted_own,
-                 "reload": reload, "methods_down": methods_down, "restore": restore, "all": all_}[name]())
+                 "reload": reload, "methods_down": methods_down, "restore": restore, "bfcache": bfcache, "denied": denied,
+                 "all": all_}[name]())
     print(f"{len(failures)} failed" if failures else "all checks passed")
     sys.exit(1 if failures else 0)

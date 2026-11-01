@@ -48,7 +48,12 @@ export const EXT_ERRORS: Record<string, string> = {
 };
 const [extError, setExtError] = createSignal('');
 const [extPending, setExtPending] = createSignal<ExtPending | null>(null);
-let extHint = false;
+// "a login is waiting to be added" is asked only in the tab that came back from the provider with
+// &ext=pending (kept across its reloads), never after an unrelated sign-in: on a shared browser the
+// waiting login may be someone else's (review r21, R21-02)
+const EXT_TAB_KEY = 'obs-ext-pending';
+const extInThisTab = (): boolean => ssGet(EXT_TAB_KEY) === '1';
+const forgetExtTab = (): void => ssSet(EXT_TAB_KEY, '');
 const CLAIM_KEY = 'obs-claim-intent';
 /** the anonymous project the person is signing in to keep (survives the round trip to the provider in this tab) */
 export const claimIntent = (): string | null => ssGet(CLAIM_KEY);
@@ -59,7 +64,7 @@ function takeExt(): void {
   const project = p.get('project');
   if (!err && p.get('ext') !== 'pending' && !(p.get('claim') === '1' && project)) return;
   if (err && /^ext_[a-z_]+$/.test(err)) setExtError(EXT_ERRORS[err] ?? EXT_ERRORS.ext_failed);
-  if (p.get('ext') === 'pending') extHint = true;
+  if (p.get('ext') === 'pending') ssSet(EXT_TAB_KEY, '1');
   if (p.get('claim') === '1' && project && /^anon-[a-z0-9-]+$/.test(project)) setClaimIntent(project);
   p.delete('ext_error'); p.delete('ext'); p.delete('claim');
   const rest = p.toString();
@@ -68,23 +73,29 @@ function takeExt(): void {
 export { extError, extPending };
 export const dismissExtError = (): void => { setExtError(''); };
 export async function refreshExtPending(): Promise<void> {
-  try { setExtPending(await api.extPending()); } catch { setExtPending(null); }
+  if (!extInThisTab()) { setExtPending(null); return; }
+  try { setExtPending(await api.extPending()); } catch { setExtPending(null); forgetExtTab(); }
 }
 /** the explicit choices of the create-or-link screen */
 export async function extCreate(): Promise<void> {
   const r = await api.extCreate();
-  setExtPending(null);
+  setExtPending(null); forgetExtTab();
   await signedIn(r, 'login');
 }
 export async function extLink(what: string): Promise<void> {
   const r = await api.extLink();
-  setExtPending(null);
+  setExtPending(null); forgetExtTab();
   await signedIn(r, what);
 }
 export async function extCancel(): Promise<void> {
   try { await api.extCancel(); } catch { /* already gone */ }
-  setExtPending(null);
+  setExtPending(null); forgetExtTab();
 }
+/** "started 3 minutes ago" for the prompt, from the server's age in seconds */
+export const extAge = (p: ExtPending): string => {
+  const m = Math.floor((p.age ?? 0) / 60);
+  return m < 1 ? 'just now' : m === 1 ? '1 minute ago' : `${m} minutes ago`;
+};
 /** the start link for a provider; `next` is one of the server's fixed names (account, login, board:<anon project>) */
 export const extStartURL = (provider: string, next: string): string => serverURL() + '/auth/ext/' + provider + '/start?next=' + encodeURIComponent(next);
 /** claim the anonymous project the person signed in to keep, if this tab holds its token */
@@ -134,6 +145,7 @@ export async function signedIn(r: SignedIn, what: string): Promise<void> {
   showToast(r.linked ? `${what} added to this account` : r.created ? 'new account created' : 'signed in');
   await refreshMethods();
   await refreshMe();
+  // only in the tab that came back from the provider (refreshExtPending checks)
   await refreshExtPending();
   await runClaimIntent();
   goAccount();
@@ -141,7 +153,8 @@ export async function signedIn(r: SignedIn, what: string): Promise<void> {
 
 export async function signOut(): Promise<void> {
   try { await api.logout(); } catch { /* the cookie may already be gone */ }
-  setMe(null); setMethods((m) => (m ? { ...m, account: null } : m));
+  // the server ends a waiting login with the session (review r21, R21-02)
+  setMe(null); setMethods((m) => (m ? { ...m, account: null } : m)); setExtPending(null); forgetExtTab();
   showToast('signed out');
   goLogin();
 }
@@ -217,7 +230,7 @@ export async function initAccount(): Promise<void> {
   if (!available()) return;
   if (pendingToken) await consumePending();
   else if (methods()?.account) await refreshMe();
-  if (extHint) await refreshExtPending();
+  await refreshExtPending();
   await runClaimIntent();
   if (!me() && portalView() === 'account' && !consuming()) goLogin();
 }

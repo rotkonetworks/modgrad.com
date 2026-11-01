@@ -13,7 +13,7 @@ export interface Profile { handle: string; since: number; projects: { name: stri
 export interface ExternalMethod { id: string; title: string }
 export interface Methods { email: boolean; zafu: boolean; passkey: boolean; ssh: { command: string } | null; external?: ExternalMethod[]; account: AccountSummary | null }
 /** a login the provider vouched for that no account has yet: waiting for "create" or "add" */
-export interface ExtPending { issuer: string; title: string; display: string; signed_in: boolean }
+export interface ExtPending { issuer: string; title: string; display: string; signed_in: boolean; /** seconds since the provider answered */ age?: number }
 export interface Notice { at: number; text: string }
 export interface Cred { kind: CredKind; id: string; label: string; added: number; last_used: number | null }
 export interface Project { name: string; visibility: 'private' | 'public'; runs: number; last_unix: number | null; anon: boolean; expires?: number | null }

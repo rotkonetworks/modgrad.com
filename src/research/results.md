@@ -7,10 +7,9 @@ description: A dated log of modgrad's pre-registered results, newest first, with
 
 # Results
 
-Newest first. Each entry is a test that was pre-registered (question, metric, the
-bar for YES and our prediction written down before it ran), with the verdict as
-recorded. The code and the full write-ups are on our development branch, not yet
-published; the names (M3d, T-offramp, ...) are the ones used there.
+Newest first. Each test was pre-registered (question, metric, the bar for YES and
+our prediction, written down before it ran) and has its verdict as recorded. The code
+is not published yet.
 
 ## Summary
 
@@ -34,14 +33,14 @@ published; the names (M3d, T-offramp, ...) are the ones used there.
 
 ## Mazes
 
-**S2, spatial CTM (2026-10-10): DECENT.** A CTM on the pixel lattice (one CTM
-block with shared weights per pixel, 27.5k parameters), trained only on 10,000 11×11
-mazes, predicts the path mask; the route is then walked from the start on the
-model's mask alone and checked by the maze rules. Bar: walk-solve ≥ 90% at 11×11
+**S2, spatial CTM (2026-10-10): DECENT.** A CTM on the pixel lattice (one block,
+weights shared per pixel, 27.5k parameters), trained only on 10,000 11×11 mazes,
+predicts the path mask; the route is walked from the start on the mask alone and
+checked by the maze rules. Bar: walk-solve ≥ 90% at 11×11
 and ≥ 70% at 17×17. Result over 3 seeds: **99.4 ± 0.8% (11×11), 96.6 ± 1.5%
 (17×17)**; at 160 ticks, 25×25 93.4% and 33×33 81.4% on mazes of any distance.
 On mazes larger than the training size, solve rate rises with ticks past the 40 it
-trained with. Up to 17×17 it then levels off at about 4 to 5 ticks per side length
+trained with. Up to 17×17 it levels off at about 4 to 5 ticks per side length
 (13×13: 98.7% from 52 to 160 ticks; 15×15: 98.4% at 80, 98.3% at 160); from 21×21 up
 it is still rising at 160 ticks, the most tested (21×21: 72.9% at 40, 96.3% at 160).
 At 11×11 it is flat (99.5% at 40, 99.4% from 44 to 160).
@@ -50,7 +49,7 @@ At 11×11 it is flat (99.5% at 40, 99.4% from 44 to 160).
 (28,120 vs 27,522), but the CTM reads a flat token sequence with a learned position
 table and predicts one move at a time. Walk-solve: **2.7% (11×11), 0.3% (17×17)**,
 against a bar of S2 minus 5 points. 62% of its parameters were the position table,
-and it was far from converged at S2's step count; the NO is for this recipe at this
+and it was far from converged at S2's step count. The NO is for this recipe at this
 budget.
 
 **M-cmp2, shared local encoder (2026-11-01): NO.** The flat core again, but with a
@@ -66,10 +65,9 @@ compounds over a walk.
 fixed bits and recall of a delayed symbol), a graph of 3 CTM blocks against one
 block with at least its parameters, 3 seeds. Version 1: graph 96.5 ± 4.5, block
 99.8 ± 0.3. Version 2 (harder): graph 23.4 ± 2.9, block 20.5 ± 7.0. Decision: the
-single block is the model; a graph is used only if it wins a new pre-registered
-comparison. (An earlier 21×21 maze result in the SDK README that favoured an
-8-region graph predates two training bugs found later; see
-[known issues](/docs/sdk#known-issues-in-the-published-code).)
+single block is the model; a graph returns only if it wins a new pre-registered
+comparison. The SDK README's 21×21 maze result favouring an 8-region graph predates
+two training bugs; see [known issues](/docs/sdk#known-issues-in-the-published-code).
 
 ## Ticks
 
@@ -80,10 +78,9 @@ one tick, 8 ticks match only slightly more often (+0.018) and do not play better
 against a random player (−0.018; the bar was +0.03). Ticks 1 to 7 of the 8-tick
 model were never trained, which makes the first comparison unfair.
 
-**C-series, two-hop recall (2026-10-21 to 2026-10-30): mostly NO.** A long series of
-pre-registered tests of whether a reader that ticks can chase a two-hop question
-through stored lines: find the first line, follow its name to the second. The extra
-ticks rarely paid. Examples: C25b, the ticking chain 19.6 vs a one-tick reader 19.2;
+**C-series, two-hop recall (2026-10-21 to 2026-10-30): mostly NO.** Can a reader
+that ticks chase a two-hop question through stored lines: find the first line,
+follow its name to the second? The extra ticks rarely paid. Examples: C25b, the ticking chain 19.6 vs a one-tick reader 19.2;
 C26, ticks did not improve a language model's answers (22.3 vs 21.9, BM25 21.1);
 C31, the last of the series, found neither a two-layer transformer reader (66.8)
 nor the ticking chain (67.3) beat one CTM tick on the trained store (71.1). Where
@@ -97,8 +94,8 @@ result. Data: Lichess games from 2013-01. Cues are the exact stored position, a
 `near` position 1 to 4 plies away, a `far` position 15 to 30 plies away (from M3c),
 a `novel` position from an unstored game, or a `shuffled` one.
 
-**M3a, baselines (2026-10-31): VALID.** The baseline deciders behave as the checks
-require. A nearest-board search over the stored anchor positions (about 12 per game)
+**M3a, baselines (2026-10-31): VALID.** The baselines pass their checks. A
+nearest-board search over the stored anchor positions (about 12 per game)
 identifies white from a `near` cue 0.987 of the time at 1,000 games and 0.945 at
 100,000: raw square-by-square similarity is a strong baseline.
 
@@ -148,8 +145,7 @@ prior knowledge.
 ## How networks grow
 
 Two tests of an outside hypothesis (N. Cammarata, *Neural Networks Are Already
-Clean*, Goodfire 2026), which we hold as a prior our tests can overturn: a neuron
-grows outward from what it already responds to.
+Clean*, Goodfire 2026): a neuron grows outward from what it already responds to.
 
 **T-growth (2026-11-01): NO.** During chess behaviour cloning, for each of 128
 neurons, are the new members of its top-64 inputs closer to its old ones than a

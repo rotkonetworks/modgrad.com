@@ -85,6 +85,40 @@ At K=16, bins=32, R=4: about 400 B per unit. GPT-2 124M (37k MLP units) ~15
 MB per checkpoint; 7B (460k) ~180 MB, so large models sample. JSONL schema 1
 stays the debugging format; `modgrad-obs-format` gets a reader for both.
 
+## 4a. Budget: sketches, not activations
+
+Sized for paying customers who want the insight, not for the free tier. The
+free tier gets health and a sampled view; it is not a design constraint.
+
+Raw activations are out at any price: GPT-2 124M on a 1M-token probe is ~74
+GB per checkpoint. Everything below is computed in the training process (~2%
+of a probe forward) and only sketches leave it.
+
+| tier | question | contents | cadence | 124M | 7B |
+|---|---|---|---|---|---|
+| 0 health | is the run healthy | per-layer sink share, dead/saturated fraction, effective rank, unit-stat quantiles; ordinary metrics | every log step | KB | KB |
+| 1 keyframes | how units change | all units: 4 stats, top/bottom 64 as probe indices + f16 values | log-spaced (dense early) + every N steps + alarm-triggered | ~37 MB each | ~460 MB each |
+| 2 full | what a unit is | tier 1 + histogram, readers, regimes | final, alarm keyframes, user-pinned steps | ~45 MB | ~560 MB |
+
+A 124M run with 50 keyframes is ~2 GB; a 7B run with 50 is ~25 GB. Defaults
+are all units; sampling (a fixed random subset, the same at every keyframe,
+recorded in the manifest) is a user choice, and the default on the free tier.
+
+Levers, in order of use:
+
+1. **Pointers, not content**: exemplars index the probe blob, uploaded once.
+2. **Keyframe placement**: log-spaced plus alarm-triggered captures the
+   moments that matter; even spacing wastes the quiet late phase.
+3. **Retention**: dense recent, thinned old (first, final, alarms and pinned
+   keyframes kept), per the plan's retention setting.
+4. **Recompute instead of store**: a sketch is a deterministic function of
+   (weights, probe); `modgrad inspect` on the user's own checkpoints fills in a
+   step or a deeper tier later, so nothing is stored "just in case".
+
+Billing is by stored bytes like other run data; the tier sizes above are shown
+before a run starts (the SDK prints the projected size from the model and
+cadence).
+
 ## 5. Server
 
 * `POST /api/v1/runs/<run>/probe` once (≤ 256 MiB, kind + renderer hints),
@@ -121,7 +155,7 @@ stays the debugging format; `modgrad-obs-format` gets a reader for both.
 
 ## 8. Slices
 
-1. Schema 2 writer/reader in `modgrad-obs-format` and `modgrad_ctm::inspect`;
+1. Tier 0 health metrics, then schema 2 writer/reader in `modgrad-obs-format` and `modgrad_ctm::inspect`;
    round-trip and size tests; probe blob format.
 2. Server routes (probe, neurons, raw, manifest), caps, quota; tests including
    the review replay scripts.

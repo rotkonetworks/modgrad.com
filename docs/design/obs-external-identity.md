@@ -51,12 +51,13 @@ pub enum CredKind { ..., External { issuer: Issuer, subject: String } }
    HttpOnly, SameSite=Lax, 10-minute life, single use); the ID token's `nonce` must match; the redirect URI is
    exact and per provider (`/auth/ext/<provider>/callback`); the authorisation response's `iss` is checked when
    the provider sends it (mix-up defence, RFC 9207); a callback for provider A never completes a flow started
-   for provider B.
+   for provider B. `start` passes the CSRF rule of the state-changing routes (another site cannot begin a flow
+   that would make a stale session fresh), and a callback without the flow's state spends nothing (review r20).
 3. **Linking:** an external identity is added to an account only from a signed-in session that proved a
    credential in the last 10 minutes (the r7 rule), on an explicit confirm, with a notice.
 4. **Creation:** only on the explicit "Create an account" choice; counts against the existing per-address and
-   per-/48 account limits; the pending identity is held server-side (by the single-use flow id), never in a
-   URL.
+   per-/48 account limits; the pending identity is held server-side (by a single-use id in its own `__Host-`
+   cookie, so a sign-in to confirm it's you does not replace it; review r20), never in a URL.
 5. **No retained authority:** the provider's access/refresh tokens are dropped as soon as the identity is read;
    the requested scopes are the minimum (`openid profile` on Hugging Face; no scopes on GitHub, which still
    allows `GET /user`).

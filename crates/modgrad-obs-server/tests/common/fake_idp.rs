@@ -34,6 +34,17 @@ pub struct Knobs {
     /// The ID token carries this nonce instead of the flow's.
     pub token_nonce: Option<String>,
     pub token_aud: Option<String>,
+    /// `aud` as a list (wins over `token_aud`), and an `azp` claim.
+    pub token_aud_list: Option<Vec<String>>,
+    pub token_azp: Option<String>,
+    /// Sign with the other key under this `kid`, and publish that key in the JWKS (a rotation).
+    pub rotated_kid: Option<String>,
+    /// Name this `kid` in the token header (signed with the usual key), whatever the JWKS has.
+    pub header_kid: Option<String>,
+    /// Discovery answers 500.
+    pub discovery_down: bool,
+    /// Discovery answers after this long.
+    pub discovery_delay_ms: u64,
     pub token_iss: Option<String>,
     pub token_exp_offset: i64,
     /// Sign with a different key but the advertised `kid`.
@@ -46,7 +57,7 @@ pub struct Knobs {
 
 impl Default for Knobs {
     fn default() -> Self {
-        Knobs { hf_sub: "hf-sub-1".into(), hf_name: "alice".into(), hf_email: "alice@example.org".into(), gh_id: 4242, gh_login: "alice-gh".into(), token_nonce: None, token_aud: None, token_iss: None, token_exp_offset: 3600, wrong_key: false, send_iss: None, deny: false }
+        Knobs { hf_sub: "hf-sub-1".into(), hf_name: "alice".into(), hf_email: "alice@example.org".into(), gh_id: 4242, gh_login: "alice-gh".into(), token_nonce: None, token_aud: None, token_aud_list: None, token_azp: None, rotated_kid: None, header_kid: None, discovery_down: false, discovery_delay_ms: 0, token_iss: None, token_exp_offset: 3600, wrong_key: false, send_iss: None, deny: false }
     }
 }
 
@@ -58,6 +69,7 @@ pub struct Seen {
     pub secrets: Vec<String>,
     pub token_calls: usize,
     pub discovery_calls: usize,
+    pub jwks_calls: usize,
     pub authorize_requests: Vec<HashMap<String, String>>,
     n: u64,
 }
@@ -123,14 +135,14 @@ fn mint(s: &S, tag: &str) -> String {
     v
 }
 
-fn jwk(key: &RsaKeyPair) -> Value {
+fn jwk(key: &RsaKeyPair, kid: &str) -> Value {
     let p = ring::rsa::PublicKeyComponents::<Vec<u8>>::from(key.public());
     let strip = |v: &[u8]| B64.encode(&v[v.iter().position(|b| *b != 0).unwrap_or(0)..]);
-    json!({ "kty": "RSA", "alg": "RS256", "use": "sig", "kid": KID, "n": strip(&p.n), "e": strip(&p.e) })
+    json!({ "kty": "RSA", "alg": "RS256", "use": "sig", "kid": kid, "n": strip(&p.n), "e": strip(&p.e) })
 }
 
-fn sign(key: &RsaKeyPair, claims: &Value) -> String {
-    let head = B64.encode(json!({ "alg": "RS256", "typ": "JWT", "kid": KID }).to_string());
+fn sign(key: &RsaKeyPair, kid: &str, claims: &Value) -> String {
+    let head = B64.encode(json!({ "alg": "RS256", "typ": "JWT", "kid": kid }).to_string());
     let body = B64.encode(claims.to_string());
     let msg = format!("{head}.{body}");
     let mut sig = vec![0u8; key.public().modulus_len()];
@@ -140,6 +152,13 @@ fn sign(key: &RsaKeyPair, claims: &Value) -> String {
 
 async fn discovery(State(s): State<S>) -> Response {
     s.seen.lock().unwrap().discovery_calls += 1;
+    let k = s.knobs.lock().unwrap().clone();
+    if k.discovery_delay_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(k.discovery_delay_ms)).await;
+    }
+    if k.discovery_down {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     let b = &s.base;
     axum::Json(json!({
         "issuer": b, "authorization_endpoint": format!("{b}/oauth/authorize"), "token_endpoint": format!("{b}/oauth/token"),
@@ -150,7 +169,12 @@ async fn discovery(State(s): State<S>) -> Response {
 }
 
 async fn jwks(State(s): State<S>) -> Response {
-    axum::Json(json!({ "keys": [jwk(&s.key)] })).into_response()
+    s.seen.lock().unwrap().jwks_calls += 1;
+    let mut keys = vec![jwk(&s.key, KID)];
+    if let Some(kid) = s.knobs.lock().unwrap().rotated_kid.clone() {
+        keys.push(jwk(&s.other, &kid));
+    }
+    axum::Json(json!({ "keys": keys })).into_response()
 }
 
 /// The user approves (or denies) at once and the browser is sent back with a code.
@@ -212,12 +236,23 @@ async fn hf_token(State(s): State<S>, h: HeaderMap, body: String) -> Response {
     };
     let k = s.knobs.lock().unwrap().clone();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-    let claims = json!({
-        "iss": k.token_iss.unwrap_or_else(|| s.base.clone()), "aud": k.token_aud.unwrap_or_else(|| HF_ID.into()), "sub": k.hf_sub,
+    let aud = match k.token_aud_list {
+        Some(l) => json!(l),
+        None => json!(k.token_aud.unwrap_or_else(|| HF_ID.into())),
+    };
+    let mut claims = json!({
+        "iss": k.token_iss.unwrap_or_else(|| s.base.clone()), "aud": aud, "sub": k.hf_sub,
         "exp": now + k.token_exp_offset, "iat": now, "nonce": k.token_nonce.unwrap_or(nonce),
         "preferred_username": k.hf_name, "email": k.hf_email,
     });
-    let id_token = sign(if k.wrong_key { &s.other } else { &s.key }, &claims);
+    if let Some(z) = k.token_azp {
+        claims["azp"] = json!(z);
+    }
+    let id_token = match (&k.rotated_kid, &k.header_kid) {
+        (_, Some(kid)) => sign(&s.key, kid, &claims),
+        (Some(kid), None) => sign(&s.other, kid, &claims),
+        (None, None) => sign(if k.wrong_key { &s.other } else { &s.key }, KID, &claims),
+    };
     s.seen.lock().unwrap().secrets.push(id_token.clone());
     axum::Json(json!({ "access_token": access, "token_type": "Bearer", "expires_in": 28800, "id_token": id_token, "refresh_token": mint(&s, "refresh") })).into_response()
 }

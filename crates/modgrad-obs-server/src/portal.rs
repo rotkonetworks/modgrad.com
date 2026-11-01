@@ -111,6 +111,10 @@ impl Drop for StreamSlot {
 /// Sign-in challenges (passkey, zafu) per address per 10 minutes: they are
 /// held in a bounded table, so one client must not be able to fill it.
 pub const CHALLENGES_PER_IP: (usize, f64) = (30, 600.0);
+/// The same per IPv6 /48 or IPv4 /24 (review r20, R20-02): per /64 alone, one /48 (65,536 /64s)
+/// filled the 100,000-entry table in seconds and every sign-in got 503. At 300 a net per 10 minutes
+/// (a challenge lives 5 or 10), filling it takes 334 networks; one holds 0.3% of it.
+pub const CHALLENGES_PER_NET: (usize, f64) = (300, 600.0);
 /// New accounts per client address, and overall, per hour.
 pub const ACCOUNTS_PER_IP: (usize, f64) = (5, 3600.0);
 /// New accounts per IPv6 /48 or IPv4 /24, per hour.
@@ -780,8 +784,11 @@ pub fn zafu_challenge(origin: &str, nonce: &str, expires: u64) -> String {
     format!("modgrad-login-v1\n{origin}\n{nonce}\n{expires}")
 }
 
-fn challenge_limit(st: &AppState, peer: Option<ConnectInfo<SocketAddr>>, h: &HeaderMap) -> Result<(), PortalError> {
-    if st.portal.allow("challenge", &client_ip(peer.map(|c| c.0), h), CHALLENGES_PER_IP, modgrad_obs::now_unix()) {
+/// Every route that puts a challenge in the table (passkey and zafu options, an external sign-in's
+/// start) passes this: per address, then per network.
+pub(crate) fn challenge_limit(st: &AppState, peer: Option<ConnectInfo<SocketAddr>>, h: &HeaderMap) -> Result<(), PortalError> {
+    let now = modgrad_obs::now_unix();
+    if st.portal.allow("challenge", &client_ip(peer.map(|c| c.0), h), CHALLENGES_PER_IP, now) && st.portal.allow("challenge-net", &client_net(peer.map(|c| c.0), h), CHALLENGES_PER_NET, now) {
         Ok(())
     } else {
         Err(perr(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "too many sign-in attempts from this address; wait a few minutes"))

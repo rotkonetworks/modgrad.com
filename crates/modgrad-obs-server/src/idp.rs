@@ -21,6 +21,11 @@ const MAX_REPLY: u64 = 64 << 10;
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Discovery and the JWKS are re-read this often.
 const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
+/// An ID token signed by a key the cached JWKS does not have (the provider rotated) re-reads the
+/// JWKS, at most this often (review r20, R20-06: a made-up `kid` must not make every call fetch).
+const JWKS_REFETCH_EVERY: Duration = Duration::from_secs(60);
+/// A failed discovery is the answer for this long: callers do not each wait out a provider that is down.
+const FAILURE_TTL: Duration = Duration::from_secs(5);
 /// Clock skew allowed on `exp`.
 const LEEWAY: u64 = 60;
 
@@ -65,13 +70,27 @@ struct Disco {
     at: Instant,
     authorize: String,
     token: String,
+    jwks_uri: String,
     jwks: Value,
+}
+
+#[derive(Default)]
+struct DiscoCache {
+    disco: Option<Disco>,
+    /// The last failed fetch and why (see [`FAILURE_TTL`]).
+    failed: Option<(Instant, String)>,
+    /// The last JWKS re-read for an unknown key (see [`JWKS_REFETCH_EVERY`]).
+    refetched: Option<Instant>,
 }
 
 pub struct Idp {
     cfg: Config,
     agent: ureq::Agent,
-    disco: Mutex<Option<Disco>>,
+    /// Held only to read or store, never across a network call.
+    disco: Mutex<DiscoCache>,
+    /// Held by the one caller fetching discovery or the JWKS; the others wait for its answer
+    /// instead of fetching too (review r20, R20-06: a 20 s fetch used to hold `disco`).
+    fetching: Mutex<()>,
 }
 
 fn rand_b64(n: usize) -> Result<String, String> {
@@ -104,7 +123,7 @@ fn now_secs() -> u64 {
 impl Idp {
     pub fn new(cfg: Config) -> Idp {
         let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(CALL_TIMEOUT)).max_redirects(0).http_status_as_error(false).build().into();
-        Idp { cfg, agent, disco: Mutex::new(None) }
+        Idp { cfg, agent, disco: Mutex::default(), fetching: Mutex::new(()) }
     }
 
     fn get_json(&self, url: &str, headers: &[(&str, &str)]) -> Result<Value, String> {
@@ -135,21 +154,87 @@ impl Idp {
         serde_json::from_str(&text).map_err(|_| format!("{url}: not JSON"))
     }
 
-    fn discovery(&self) -> Result<(String, String, Value), String> {
-        let mut g = self.disco.lock().unwrap();
-        if g.as_ref().is_none_or(|d| d.at.elapsed() > DISCOVERY_TTL) {
-            let issuer = self.cfg.hf_issuer.trim_end_matches('/');
-            let doc = self.get_json(&format!("{issuer}/.well-known/openid-configuration"), &[])?;
-            // OIDC Discovery §4.3: the document must name the issuer it was fetched for
-            if doc["issuer"].as_str() != Some(issuer) {
-                return Err("discovery document names another issuer".into());
-            }
-            let field = |k: &str| doc[k].as_str().map(String::from).ok_or_else(|| format!("discovery has no {k}"));
-            let jwks = self.get_json(&field("jwks_uri")?, &[])?;
-            *g = Some(Disco { at: Instant::now(), authorize: field("authorization_endpoint")?, token: field("token_endpoint")?, jwks });
+    /// The cached answer, if there is one to give: a fresh discovery, or a recent failure.
+    fn cached(&self) -> Option<Result<(String, String, Value), String>> {
+        let g = self.disco.lock().unwrap();
+        if let Some(d) = g.disco.as_ref().filter(|d| d.at.elapsed() <= DISCOVERY_TTL) {
+            return Some(Ok((d.authorize.clone(), d.token.clone(), d.jwks.clone())));
         }
-        let d = g.as_ref().unwrap();
-        Ok((d.authorize.clone(), d.token.clone(), d.jwks.clone()))
+        g.failed.as_ref().filter(|(at, _)| at.elapsed() < FAILURE_TTL).map(|(_, e)| Err(e.clone()))
+    }
+
+    fn discovery(&self) -> Result<(String, String, Value), String> {
+        if let Some(r) = self.cached() {
+            return r;
+        }
+        let _one = self.fetching.lock().unwrap();
+        // fetched (or failed) while this caller waited
+        if let Some(r) = self.cached() {
+            return r;
+        }
+        let got = self.fetch_discovery();
+        let mut g = self.disco.lock().unwrap();
+        match got {
+            Ok(d) => {
+                let r = (d.authorize.clone(), d.token.clone(), d.jwks.clone());
+                (g.disco, g.failed) = (Some(d), None);
+                Ok(r)
+            }
+            Err(e) => {
+                g.failed = Some((Instant::now(), e.clone()));
+                Err(e)
+            }
+        }
+    }
+
+    fn fetch_discovery(&self) -> Result<Disco, String> {
+        let issuer = self.cfg.hf_issuer.trim_end_matches('/');
+        let doc = self.get_json(&format!("{issuer}/.well-known/openid-configuration"), &[])?;
+        // OIDC Discovery §4.3: the document must name the issuer it was fetched for
+        if doc["issuer"].as_str() != Some(issuer) {
+            return Err("discovery document names another issuer".into());
+        }
+        let field = |k: &str| doc[k].as_str().map(String::from).ok_or_else(|| format!("discovery has no {k}"));
+        let jwks_uri = field("jwks_uri")?;
+        let jwks = self.get_json(&jwks_uri, &[])?;
+        Ok(Disco { at: Instant::now(), authorize: field("authorization_endpoint")?, token: field("token_endpoint")?, jwks_uri, jwks })
+    }
+
+    /// The JWKS to check a token signed with `kid` against: the cached one, or, when it lacks
+    /// that key, one re-read (at most once per [`JWKS_REFETCH_EVERY`], whoever asks).
+    fn jwks_for(&self, kid: &str, cached: Value) -> Value {
+        if jwks_has(&cached, kid) {
+            return cached;
+        }
+        let _one = self.fetching.lock().unwrap();
+        let uri = {
+            let mut g = self.disco.lock().unwrap();
+            // another caller re-read it while this one waited
+            if let Some(d) = g.disco.as_ref().filter(|d| jwks_has(&d.jwks, kid)) {
+                return d.jwks.clone();
+            }
+            if g.refetched.is_some_and(|t| t.elapsed() < JWKS_REFETCH_EVERY) {
+                return cached;
+            }
+            g.refetched = Some(Instant::now());
+            match g.disco.as_ref() {
+                Some(d) => d.jwks_uri.clone(),
+                None => return cached,
+            }
+        };
+        match self.get_json(&uri, &[]) {
+            Ok(jwks) => {
+                tracing::info!("idp: re-read the JWKS for a key it did not have");
+                if let Some(d) = self.disco.lock().unwrap().disco.as_mut() {
+                    d.jwks = jwks.clone();
+                }
+                jwks
+            }
+            Err(e) => {
+                tracing::warn!("idp: JWKS re-read failed: {e}");
+                cached
+            }
+        }
     }
 
     fn client(&self, p: Issuer) -> Result<&Client, String> {
@@ -196,11 +281,19 @@ impl Providers for Idp {
                 let body = form(&[("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirect_uri), ("code_verifier", verifier)]);
                 let tok = self.post_form(&token_endpoint, &body, &[("Authorization", &format!("Basic {basic}"))])?;
                 let id_token = tok["id_token"].as_str().ok_or("the token reply has no id_token")?;
+                // a key the provider rotated in since the JWKS was read: read it again (bounded)
+                let jwks = match token_kid(id_token) {
+                    Some(kid) => self.jwks_for(&kid, jwks),
+                    None => jwks,
+                };
                 // the access token in `tok` is never read: it goes out of scope with this reply
                 let claims = verify_id_token(id_token, &jwks, self.cfg.hf_issuer.trim_end_matches('/'), &c.id, nonce, now_secs())?;
                 Ok(VerifiedIdentity { issuer: Issuer::HuggingFace, subject: claims.sub, display: claims.display })
             }
             Issuer::GitHub => {
+                // TODO(R20-05): GitHub does not document RFC 9207's `iss`. Once real callbacks show
+                // it always comes, require it here. Logged as present/absent only.
+                tracing::info!("github callback: iss {}", if iss.is_some() { "present" } else { "absent" });
                 if let Some(i) = iss && i != GITHUB_ISS {
                     return Err(format!("authorisation response from another issuer ({i:?})"));
                 }
@@ -216,6 +309,16 @@ impl Providers for Idp {
     }
 }
 
+fn jwks_has(jwks: &Value, kid: &str) -> bool {
+    jwks["keys"].as_array().is_some_and(|k| k.iter().any(|k| k["kid"].as_str() == Some(kid)))
+}
+
+/// The `kid` a JWT's header names, if it parses (the signature is checked later, against it).
+fn token_kid(token: &str) -> Option<String> {
+    let h = B64.decode(token.split('.').next()?).ok()?;
+    serde_json::from_slice::<Value>(&h).ok()?["kid"].as_str().map(String::from)
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Claims {
     pub sub: String,
@@ -223,7 +326,7 @@ pub struct Claims {
 }
 
 /// Verify an RS256 ID token (OIDC Core §3.1.3.7): the signature against the JWKS key named by
-/// `kid`, then `iss`, `aud`, `exp` and `nonce`. Pure, so it is tested without a network.
+/// `kid`, then `iss`, `aud` (and `azp`), `exp` and `nonce`. Pure, so it is tested without a network.
 pub fn verify_id_token(token: &str, jwks: &Value, issuer: &str, client_id: &str, nonce: &str, now: u64) -> Result<Claims, String> {
     let mut parts = token.split('.');
     let (Some(h), Some(p), Some(s), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Err("the ID token is not a JWT".into()) };
@@ -246,10 +349,12 @@ pub fn verify_id_token(token: &str, jwks: &Value, issuer: &str, client_id: &str,
     }
     let aud_ok = match &c["aud"] {
         Value::String(a) => a == client_id,
-        Value::Array(a) => a.iter().any(|a| a.as_str() == Some(client_id)),
+        // more than one audience: the party it was issued to must be us (OIDC Core §3.1.3.7 item 4-5)
+        Value::Array(a) => a.iter().any(|a| a.as_str() == Some(client_id)) && c["azp"].as_str() == Some(client_id),
         _ => false,
     };
-    if !aud_ok {
+    // an `azp` there is must be us, whatever `aud` is
+    if !aud_ok || c.get("azp").is_some_and(|z| z.as_str() != Some(client_id)) {
         return Err("the ID token is for another client".into());
     }
     if c["exp"].as_u64().is_none_or(|e| e + LEEWAY <= now) {

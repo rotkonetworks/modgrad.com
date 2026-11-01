@@ -227,3 +227,114 @@ async fn the_binary_reads_secrets_from_files_and_refuses_plain_http() {
     let st = std::process::Command::new(bin).args(["--socket", &a("s3")]).stderr(std::process::Stdio::null()).status().unwrap();
     assert!(!st.success(), "no provider, nothing to serve");
 }
+
+// ---------------------------------------------------------------- review r20
+
+#[tokio::test]
+async fn idle_connections_do_not_block_a_real_request() {
+    // R20-03: a connection takes a worker only once it has sent its line; before, 20 that sent
+    // nothing held all 16 for the 25 s call deadline and sign-in stopped
+    use tokio::io::AsyncReadExt;
+    let f = fake_idp::start().await;
+    let (c, _h) = go(&f, "idle").await;
+    let mut idle = Vec::new();
+    for _ in 0..(broker::WORKERS + 4) {
+        idle.push(tokio::net::UnixStream::connect(sock_of(&c)).await.unwrap());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let t0 = std::time::Instant::now();
+    let got = tokio::time::timeout(std::time::Duration::from_secs(1), c.providers()).await;
+    assert_eq!(got.expect("answered while the idle connections wait").unwrap(), vec![Issuer::HuggingFace, Issuer::GitHub]);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+    // and a connection that sends nothing is closed after the read deadline, unanswered
+    let mut out = Vec::new();
+    let n = tokio::time::timeout(broker::READ_DEADLINE + std::time::Duration::from_secs(2), idle[0].read_to_end(&mut out)).await;
+    assert!(matches!(n, Ok(Ok(0))), "{n:?} {out:?}");
+}
+
+/// begin + approve + finish for Hugging Face.
+async fn hf_round(c: &Client) -> Result<modgrad_obs_server::auth::VerifiedIdentity, String> {
+    let (cb, b) = start(c, Issuer::HuggingFace, REDIRECT).await;
+    c.finish(Issuer::HuggingFace, REDIRECT, &cb["code"], &b.verifier, &b.nonce, None).await
+}
+
+#[tokio::test]
+async fn a_rotated_key_is_fetched_once_and_unknown_keys_are_rate_limited() {
+    // R20-06: the JWKS was cached for an hour with no re-read, so a key rotation broke sign-in for up to an hour
+    let f = fake_idp::start().await;
+    let (c, _h) = go(&f, "rotate").await;
+    assert!(hf_round(&c).await.is_ok());
+    let jwks = || f.seen.lock().unwrap().jwks_calls;
+    assert_eq!(jwks(), 1);
+    // the provider rotates: the first token signed with the new key re-reads the JWKS, once
+    f.set(|k| k.rotated_kid = Some("fake-key-2".into()));
+    assert!(hf_round(&c).await.is_ok());
+    assert_eq!(jwks(), 2);
+    assert!(hf_round(&c).await.is_ok());
+    assert_eq!(jwks(), 2, "the new key is cached now");
+    // a kid nobody published: refused, and no second re-read within the minute
+    f.set(|k| k.header_kid = Some("never-published".into()));
+    for _ in 0..3 {
+        assert!(hf_round(&c).await.unwrap_err().contains("not in the JWKS"));
+    }
+    assert_eq!(jwks(), 2);
+}
+
+#[tokio::test]
+async fn discovery_is_fetched_once_for_concurrent_callers_and_failures_are_cached_briefly() {
+    // R20-06: discovery held its lock across two 10 s calls and did not remember a failure
+    let f = fake_idp::start().await;
+    let (c, _h) = go(&f, "disco").await;
+    f.set(|k| k.discovery_delay_ms = 300);
+    let calls: Vec<_> = (0..6).map(|_| {
+        let c = c.clone();
+        tokio::spawn(async move { c.begin(Issuer::HuggingFace, REDIRECT).await })
+    }).collect();
+    for h in calls {
+        assert!(h.await.unwrap().is_ok());
+    }
+    assert_eq!(f.seen.lock().unwrap().discovery_calls, 1, "one fetch, the others waited for it");
+    // a provider that is down: the failure is the answer for a few seconds, not one fetch per caller
+    let f = fake_idp::start().await;
+    let (c, _h) = go(&f, "disco-down").await;
+    f.set(|k| k.discovery_down = true);
+    for _ in 0..4 {
+        assert!(c.begin(Issuer::HuggingFace, REDIRECT).await.is_err());
+    }
+    assert_eq!(f.seen.lock().unwrap().discovery_calls, 1);
+    // GitHub has no discovery: unaffected
+    assert!(c.begin(Issuer::GitHub, REDIRECT).await.is_ok());
+    // and it is retried once the failure is old
+    f.set(|k| k.discovery_down = false);
+    tokio::time::sleep(std::time::Duration::from_millis(5200)).await;
+    assert!(c.begin(Issuer::HuggingFace, REDIRECT).await.is_ok());
+    assert_eq!(f.seen.lock().unwrap().discovery_calls, 2);
+}
+
+#[tokio::test]
+async fn several_audiences_need_azp_to_be_us() {
+    // OIDC Core §3.1.3.7: with more than one audience, `azp` must be this client; an `azp` there is, always
+    let f = fake_idp::start().await;
+    let (c, _h) = go(&f, "azp").await;
+    let us = fake_idp::HF_ID.to_string();
+    type Case<'a> = (Option<Vec<String>>, Option<&'a str>, bool);
+    let cases: [Case; 6] = [
+        (Some(vec![us.clone(), "other-client".into()]), None, false),
+        (Some(vec![us.clone(), "other-client".into()]), Some("other-client"), false),
+        (Some(vec![us.clone(), "other-client".into()]), Some(fake_idp::HF_ID), true),
+        (Some(vec![us.clone()]), Some(fake_idp::HF_ID), true),
+        (None, Some("other-client"), false),
+        (None, Some(fake_idp::HF_ID), true),
+    ];
+    for (list, azp, ok) in cases {
+        f.set(|k| {
+            k.token_aud_list = list.clone();
+            k.token_azp = azp.map(String::from);
+        });
+        let r = hf_round(&c).await;
+        assert_eq!(r.is_ok(), ok, "aud {list:?} azp {azp:?}: {r:?}");
+        if !ok {
+            assert!(r.unwrap_err().contains("another client"));
+        }
+    }
+}

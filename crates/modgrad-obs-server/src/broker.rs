@@ -26,6 +26,13 @@ use tokio::net::{UnixListener, UnixStream};
 pub const MAX_LINE: usize = 16 << 10;
 /// How long one call may take end to end (the broker's provider calls have their own, shorter).
 pub const CALL_DEADLINE: Duration = Duration::from_secs(25);
+/// How long a connection may take to send its request line. Only then does it take one of the
+/// [`WORKERS`] (review r20, R20-03: 20 idle connections held all 16 and sign-in stopped).
+pub const READ_DEADLINE: Duration = Duration::from_secs(2);
+/// Requests served at once.
+pub const WORKERS: usize = 16;
+/// Connections still sending their request line, at most; past it a new one is closed unread.
+pub const READERS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -114,8 +121,11 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
 
 /// Serve until the task is dropped. A connection from a UID outside `allow` is closed unread.
 pub async fn serve(listener: UnixListener, allow: UidSet, idp: Arc<dyn Providers>) {
-    // bounded concurrency: a connection storm from the app's UID costs a queue, not threads
-    let slots = Arc::new(tokio::sync::Semaphore::new(16));
+    // bounded concurrency: a connection storm from the app's UID costs a queue, not threads. A
+    // connection reads its request line first (at most READ_DEADLINE, among READERS), then waits for
+    // one of the WORKERS: one that never sends a line never holds a worker, and the accept loop never waits
+    let slots = Arc::new(tokio::sync::Semaphore::new(WORKERS));
+    let readers = Arc::new(tokio::sync::Semaphore::new(READERS));
     loop {
         let Ok((s, _)) = listener.accept().await else { continue };
         match s.peer_cred() {
@@ -129,11 +139,20 @@ pub async fn serve(listener: UnixListener, allow: UidSet, idp: Arc<dyn Providers
                 continue;
             }
         }
-        let Ok(permit) = slots.clone().acquire_owned().await else { continue };
-        let idp = idp.clone();
+        let Ok(reading) = readers.clone().try_acquire_owned() else {
+            tracing::warn!("idp broker: {READERS} connections are still sending; refused one");
+            continue;
+        };
+        let (idp, slots) = (idp.clone(), slots.clone());
         tokio::spawn(async move {
-            let _p = permit;
-            let r = tokio::time::timeout(CALL_DEADLINE, handle(s, idp)).await;
+            let mut s = s;
+            let line = match tokio::time::timeout(READ_DEADLINE, read_line(&mut s)).await {
+                Ok(l) => l,
+                Err(_) => return, // sent nothing in time: closed, no reply
+            };
+            drop(reading);
+            let Ok(_p) = slots.acquire_owned().await else { return };
+            let r = tokio::time::timeout(CALL_DEADLINE, handle(s, line, idp)).await;
             if r.is_err() {
                 tracing::warn!("idp broker: a call timed out");
             }
@@ -151,8 +170,8 @@ async fn read_line(s: &mut UnixStream) -> Result<String, String> {
     String::from_utf8(line).map_err(|_| "not utf-8".into())
 }
 
-async fn handle(mut s: UnixStream, idp: Arc<dyn Providers>) {
-    let reply = match read_line(&mut s).await.and_then(|l| serde_json::from_str::<Request>(&l).map_err(|e| format!("bad request: {e}"))) {
+async fn handle(mut s: UnixStream, line: Result<String, String>, idp: Arc<dyn Providers>) {
+    let reply = match line.and_then(|l| serde_json::from_str::<Request>(&l).map_err(|e| format!("bad request: {e}"))) {
         Err(e) => Reply::err(e),
         Ok(Request::Providers) => Reply { providers: Some(idp.configured()), ..Reply::empty() },
         Ok(req) => {

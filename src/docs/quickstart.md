@@ -67,7 +67,8 @@ among them the basic loop, context manager, resume by id, config access, `define
 tables, images, histograms, plots, artifacts, `wandb.watch`, the Hugging Face
 Trainer, Lightning's `WandbLogger`, environment variables, offline and disabled
 modes, several runs in one process and summary semantics. All 25 pass against the
-server code that runs app.modgrad.com (run 2026-10-31).
+server code behind app.modgrad.com (last run 2026-11-01, on the build before the live
+one, which changed only error messages).
 
 ## Not using wandb?
 
@@ -77,5 +78,8 @@ server code that runs app.modgrad.com (run 2026-10-31).
 - [MCP](/docs/mcp): let a coding agent read and summarize your runs.
 - Training in Rust with the modgrad SDK? See
   [log to modgrad from Rust](/docs/log-from-rust).
+
+Looking for the Rust SDK quickstart that used to be on this page? The SDK docs
+start at [the Rust SDK](/docs/sdk).
 
 Limits and what is free: [limits and pricing](/docs/limits).

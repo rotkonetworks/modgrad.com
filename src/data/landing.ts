@@ -1,18 +1,19 @@
 // Landing-page copy, as plain data. Home.tsx renders it and prerender.ts writes the
 // same text into the static HTML, so crawlers and no-JS readers get the real page.
-// Claims here must match docs/design/obs-*.md and deploy/app/lxc/README.md.
+// Claims here must match docs/design/obs-*.md and deploy/app/lxc/README.md, and the
+// quickstart must work against the live app as written (checked 2026-11-02 with the
+// unmodified wandb package).
 
 export const hero = {
   h1: "Track your training runs. No signup to start.",
-  sub: "A drop-in for the W&B SDK. Install it, run your script, open the board link it prints. Open source, on our own servers.",
-  install: "pip install modgrad",
-  snippet: `import modgrad as wandb   # was: import wandb
-
-wandb.init(project="my-project")
-wandb.log({"loss": 0.52})
-wandb.finish()`,
-  keepWandbIntro: "Rather keep the wandb package? Point it here:",
-  keepWandb: "WANDB_BASE_URL=https://app.modgrad.com WANDB_API_KEY=<project token> python train.py",
+  sub: "Keep the wandb package you already use and point it here. Run your script, open the board, watch it live. Open source, on our own servers.",
+  stepGet: "1. Get a project. No account: this prints its board link and a token.",
+  get: "curl -s -X POST https://app.modgrad.com/api/v1/projects",
+  stepRun: "2. Run your wandb script unchanged, with the token.",
+  run: `export WANDB_BASE_URL=https://app.modgrad.com
+export WANDB_API_KEY=<token>
+python train.py`,
+  note: "Leave the project name out of wandb.init(), or set it to the one the token is for.",
   primary: "Start tracking",
   secondary: "Open the app",
 } as const;
@@ -22,7 +23,7 @@ export const sections = {
     id: "no-account",
     h2: "No account to start.",
     body: [
-      "The first time you log, the SDK makes an anonymous project and prints a link to its board. Open it. Send it to a friend.",
+      "A project needs no account. You get a token that can write to it and a board link anyone you send it to can watch.",
       "The project is kept for 30 days. Sign in any time before then and claim it, and it is yours to keep, private or public.",
     ],
   },
@@ -38,10 +39,26 @@ export const sections = {
     id: "works-with",
     h2: "Works with what you have.",
     items: [
-      ["The W&B SDK", "Unmodified wandb, or import modgrad as wandb. Conformance-tested against the wandb client."],
+      ["The W&B SDK", "The unmodified wandb package, conformance-tested against its client. A modgrad package with the same API is coming to PyPI."],
       ["Plain HTTP", "A small JSON API. Log from curl, from Rust, from anything."],
       ["An SSH pipe", "python train.py 2>&1 | ssh ssh.modgrad.com. Your SSH key is your account."],
       ["MCP for agents", "An endpoint where an agent can read your runs and analyse them."],
+    ],
+  },
+  neurons: {
+    id: "neurons",
+    h2: "Next: watch the neurons, not just the loss.",
+    body: [
+      "Trackers show you scalars. Interpretability tools study a finished model. We are building the view in between: at each checkpoint, every unit's strongest inputs up and down, how its activations are spread, and who reads it, so you can follow one neuron through training.",
+      "The same summaries give early warnings any run can use: one unit swallowing the signal, units going dead, a layer collapsing to a few directions. The summaries are computed in your training process, at about 3% of a forward pass. Raw activations never leave it.",
+      "This is in progress, not in the app yet. The format and the health metrics are built; the view comes next.",
+    ],
+  },
+  pricing: {
+    id: "pricing",
+    h2: "Free to start.",
+    body: [
+      "Every account gets 1 GB of storage free. Anonymous projects get 200 MB for their 30 days. Paid plans for bigger runs and longer history are coming.",
     ],
   },
   research: {
@@ -60,8 +77,8 @@ export const sections = {
     id: "status",
     h2: "Status: early beta.",
     body: [
-      "Email sign-in is off right now. Passkeys and SSH keys work. Hugging Face and GitHub sign-in are coming soon.",
-      "It runs on Rotko Networks' own servers, hardened, and it has been through 19 rounds of adversarial security review. It is still early: expect rough edges, and tell us about them on GitHub.",
+      "Passkeys, SSH keys and zafu sign-in work. Email sign-in is off for now, and Hugging Face and GitHub sign-in are coming soon.",
+      "It runs on Rotko Networks' own servers, hardened, and has been through repeated rounds of adversarial security review. It is still early: expect rough edges, and tell us about them on GitHub.",
     ],
   },
 } as const;

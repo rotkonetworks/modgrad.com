@@ -110,6 +110,9 @@ impl Default for AuthConfig {
 pub struct PortalConfig {
     /// A session expires this many days after it was last seen.
     pub session_days: f64,
+    /// ... and this many days after its family began (its first sign-in; rotations keep the start),
+    /// however active: then a sign-in is needed (review r23, R23-03).
+    pub session_max_days: f64,
     /// `last_seen` is written to disk at most this often.
     pub seen_every: f64,
     pub email_ttl: f64,
@@ -122,13 +125,19 @@ pub struct PortalConfig {
     /// An external-identity flow, and an identity waiting for "create" or "link", live this long
     /// (design obs-external-identity §4.2; 10 minutes).
     pub ext_ttl: f64,
+    /// The claim ticket a pending identity's tab is sent back with lives this long: the page spends
+    /// it as it loads (review r23, R23-01; 2 minutes).
+    pub ext_ticket_ttl: f64,
     /// Outstanding challenges kept in memory; beyond this new ones are refused.
     pub max_challenges: usize,
+    /// `GET /api/v1/me` sends the browser its current session cookie again (a new `Max-Age`) at
+    /// most this often (review r23, R23-03).
+    pub cookie_refresh: f64,
 }
 
 impl Default for PortalConfig {
     fn default() -> Self {
-        PortalConfig { session_days: 30.0, seen_every: 600.0, email_ttl: 900.0, ssh_ttl: 600.0, challenge_ttl: 300.0, email_per_address: (3, 900.0), email_per_ip: (10, 3600.0), ext_ttl: crate::extid::FLOW_TTL, max_challenges: 100_000 }
+        PortalConfig { session_days: 30.0, session_max_days: 90.0, seen_every: 600.0, email_ttl: 900.0, ssh_ttl: 600.0, challenge_ttl: 300.0, email_per_address: (3, 900.0), email_per_ip: (10, 3600.0), ext_ttl: crate::extid::FLOW_TTL, ext_ticket_ttl: crate::extid::TICKET_TTL, max_challenges: 100_000, cookie_refresh: 86400.0 }
     }
 }
 
@@ -249,13 +258,22 @@ pub struct VerifiedIdentity {
 }
 
 impl VerifiedIdentity {
-    /// The credential this identity is. The display name is cleaned ([`clean_display`]); one that
-    /// is empty or renders blank is replaced by the provider's subject, so the "add this login?"
-    /// prompt never shows an empty name (review r22, R22-04).
+    /// The credential this identity is. The display name is kept only if it is shaped like the
+    /// providers' usernames ([`username_like`]; a free-text name could read as part of the prompt's
+    /// sentence, or overflow it: review r23, R23-04); otherwise, and when it is empty or renders
+    /// blank, the provider's subject is shown, so the "add this login?" prompt never shows an empty
+    /// name (review r22, R22-04).
     pub fn cred(&self) -> CredKind {
-        let display = self.display.as_deref().map(clean_display).filter(|d| !d.is_empty()).or_else(|| Some(clean_display(&self.subject)).filter(|d| !d.is_empty()));
+        let display = self.display.as_deref().map(clean_display).filter(|d| username_like(d)).or_else(|| Some(clean_display(&self.subject)).filter(|d| !d.is_empty()));
         CredKind::External { issuer: self.issuer, subject: self.subject.clone(), display }
     }
+}
+
+/// A username as GitHub and Hugging Face spell them (`^[A-Za-z0-9][A-Za-z0-9._-]{0,38}$`): what a
+/// provider's display name must look like to be shown (review r23, R23-04).
+pub fn username_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=39).contains(&b.len()) && b[0].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 /// A provider's display name as shown to people (it is free text: review r21, R21-02; r22, R22-04).
@@ -347,7 +365,8 @@ impl CredKind {
             CredKind::Email { address } => address.clone(),
             CredKind::Zafu { public_key } => format!("zafu {}…", &public_key[..public_key.len().min(12)]),
             CredKind::Passkey { label, .. } => label.clone().unwrap_or_else(|| "passkey".into()),
-            CredKind::External { issuer, display, .. } => display.clone().unwrap_or_else(|| issuer.title().into()),
+            // a name stored before review r23 that is not username-shaped shows as the subject
+            CredKind::External { issuer, subject, display } => display.clone().filter(|d| username_like(d)).or_else(|| Some(clean_display(subject)).filter(|d| !d.is_empty())).unwrap_or_else(|| issuer.title().into()),
         }
     }
 }
@@ -435,6 +454,9 @@ pub struct Session {
     /// for sessions stored before r22: such a session is a family of its own.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub family: String,
+    /// When the browser was last sent this cookie (sign-in, rotation or refresh; review r23, R23-03).
+    #[serde(default)]
+    pub issued: f64,
     /// `last_seen` as last written to disk.
     #[serde(skip)]
     pub(crate) written: f64,

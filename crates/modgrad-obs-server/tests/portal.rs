@@ -895,8 +895,11 @@ async fn raw_routes_follow_the_read_guard_and_signed_urls_follow_the_epoch() {
     assert_eq!(raw(&t, other_stream, Req::default()).await.0, StatusCode::FORBIDDEN);
     let other_run = url.replace("/r1/raw", "/r2/raw");
     assert_eq!(raw(&t, other_run, Req::default()).await.0, StatusCode::FORBIDDEN);
-    let tampered = format!("{}0", &url[..url.len() - 1]);
-    assert_eq!(raw(&t, tampered, Req::default()).await.0, StatusCode::FORBIDDEN);
+    // the last character replaced by one that differs (a fixed '0' left a URL ending in '0'
+    // untampered, 1 run in 64: review r23, R23-05)
+    let tampered = format!("{}{}", &url[..url.len() - 1], if url.ends_with('0') { '1' } else { '0' });
+    assert_ne!(tampered, url);
+    assert_eq!(raw(&t, tampered.clone(), Req::default()).await.0, StatusCode::FORBIDDEN, "{url} -> {tampered}");
     // a signed URL does not mint more of them
     let (c, _, _) = call(&t, "GET", &url.replace("/raw/metrics?", "/raw/metrics/url?"), Req::default(), Value::Null).await;
     assert_eq!(c, StatusCode::UNAUTHORIZED);

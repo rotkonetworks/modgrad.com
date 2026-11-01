@@ -94,7 +94,7 @@ impl Out {
     fn raw_location(&self) -> String {
         self.h.get("location").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default()
     }
-    /// The tab nonce a callback sends back in the fragment (review r22, R22-02).
+    /// The claim ticket a callback sends back in the fragment (`n=`; review r22 R22-02, r23 R23-01).
     fn nonce(&self) -> Option<String> {
         let l = self.raw_location();
         let frag = l.split_once('#')?.1;
@@ -146,15 +146,29 @@ async fn call(t: &T, method: &str, uri: &str, r: R<'_>, body: Value) -> Out {
     Out { status, h, body: String::from_utf8_lossy(&to_bytes(resp.into_body(), 1 << 22).await.unwrap()).into() }
 }
 
-/// The pending identity a callback left, as the tab that came back holds it: `<cookie>|<nonce>`
-/// (the cookie it set, the nonce in its Location's fragment).
-fn pend(c: &Out) -> String {
-    format!("{}|{}", c.set(PENDING).expect("a pending identity cookie"), c.nonce().expect("a tab nonce"))
+/// The pending identity a callback left, as the tab that came back holds it once the page has
+/// claimed the ticket in its fragment (review r23, R23-01): `<cookie>|<nonce>`.
+async fn pend(t: &T, c: &Out) -> String {
+    let cookie = c.set(PENDING).expect("a pending identity cookie");
+    let nonce = claim(t, &cookie, &c.nonce().expect("a claim ticket")).await.expect("the ticket is claimed");
+    format!("{cookie}|{nonce}")
 }
 
-/// The pending identity `p` after a continuation came back with a new nonce for its tab.
-fn renewed(p: &str, c: &Out) -> String {
-    format!("{}|{}", cookie_only(p), c.nonce().expect("a new tab nonce"))
+/// The pending identity `p` after a continuation came back with a new ticket for its tab, claimed.
+async fn renewed(t: &T, p: &str, c: &Out) -> String {
+    let nonce = claim(t, cookie_only(p), &c.nonce().expect("a new claim ticket")).await.expect("the new ticket is claimed");
+    format!("{}|{nonce}", cookie_only(p))
+}
+
+/// `POST /api/v1/auth/ext/pending/claim` with this pending cookie and ticket: the tab nonce, or the
+/// refusal (status, code).
+async fn claim(t: &T, cookie: &str, ticket: &str) -> Result<String, (StatusCode, Value)> {
+    let p = format!("{cookie}|{ticket}");
+    let r = call(t, "POST", "/api/v1/auth/ext/pending/claim", R { pending: Some(&p), ..Default::default() }, Value::Null).await;
+    match r.json()["nonce"].as_str() {
+        Some(n) if r.status == StatusCode::OK => Ok(n.to_string()),
+        _ => Err((r.status, r.json()["code"].clone())),
+    }
 }
 
 /// The same pending identity seen from a tab that never came back from the provider: the cookie only.
@@ -213,7 +227,7 @@ async fn sign_up_with_hf(t: &T) -> (String, String) {
     let (f, query) = flow(t, "hf", "", R::default()).await;
     let c = cb(t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
     assert!(c.location().ends_with("#view=login&ext=pending"), "{}", c.location());
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     let r = call(t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     (r.set("mg_session").unwrap(), r.json()["account"]["id"].as_str().unwrap().to_string())
@@ -273,7 +287,7 @@ async fn an_unknown_identity_makes_no_account_until_create_is_chosen() {
     assert!(c.set("mg_session").is_none(), "no session yet");
     assert!(!t.auth.cred_registered(&hf_cred("hf-sub-1")), "nothing was created");
     // the flow cookie is replaced by one for the pending identity; the old id is spent
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     assert_ne!(pf, f);
     // what the screen may show: the provider and the display name, nothing else
     let mut p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await.json();
@@ -291,7 +305,7 @@ async fn an_unknown_identity_makes_no_account_until_create_is_chosen() {
     assert!(t.auth.cred_registered(&hf_cred("hf-sub-1")));
     // single use: the pending identity is gone
     let again = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
-    assert_eq!(again.status, StatusCode::GONE);
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
     let me = call(&t, "GET", "/api/v1/me", R { session: Some(&session), ..Default::default() }, Value::Null).await.json();
     assert_eq!((me["creds"][0]["kind"].as_str(), me["creds"][0]["label"].as_str(), me["creds"][0]["issuer"].as_str()), (Some("huggingface"), Some("alice"), Some("huggingface")));
 }
@@ -416,10 +430,10 @@ async fn the_flow_expires_after_its_lifetime() {
     // a pending identity expires too
     let (f, query) = flow(&t, "hf", "", R::default()).await;
     let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
     let r = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
-    assert_eq!(r.status, StatusCode::GONE);
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -450,7 +464,7 @@ async fn linking_takes_a_fresh_session_an_explicit_confirm_and_leaves_a_notice()
     let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
     assert_eq!(c.location(), "https://app.example.test/#view=account&ext=pending", "nothing is linked by the callback alone");
     assert!(!t.auth.cred_registered(&hf_cred("hf-sub-1")));
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await.json()["signed_in"], true);
     // create is for a signed-out browser only
     let r = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
@@ -480,7 +494,7 @@ async fn linking_takes_a_fresh_session_an_explicit_confirm_and_leaves_a_notice()
     assert_eq!(mails, 1);
     // the pending identity is spent
     let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
-    assert_eq!(r.status, StatusCode::GONE);
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -490,7 +504,7 @@ async fn sign_in_another_way_then_add_it() {
     let (_, acct) = email_session(&t, "me@example.org", None).await;
     let (f, query) = flow(&t, "hf", "", R::default()).await;
     let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     let (s, _) = email_session(&t, "me@example.org", None).await;
     let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
@@ -501,7 +515,7 @@ async fn sign_in_another_way_then_add_it() {
     let _ = (f, query);
     let (f, query) = flow(&t, "hf", "", R::default()).await;
     let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await.status, StatusCode::OK);
@@ -531,14 +545,14 @@ async fn account_creation_counts_against_the_existing_limits() {
         t.fake.set(|k| k.hf_sub = format!("limit-{i}"));
         let (f, query) = flow(&t, "hf", "", R::default()).await;
         let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
-        let pf = pend(&c);
+        let pf = pend(&t, &c).await;
         let r = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
         assert_eq!(r.status, StatusCode::OK, "{i}: {}", r.body);
     }
     t.fake.set(|k| k.hf_sub = "limit-5".into());
     let (f, query) = flow(&t, "hf", "", R::default()).await;
     let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     let r = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
     assert!(!t.auth.cred_registered(&hf_cred("limit-5")));
@@ -554,7 +568,7 @@ async fn github_works_the_same_way_with_the_numeric_id() {
     let t = app("gh").await;
     let (f, query) = flow(&t, "github", "", R::default()).await;
     let c = cb(&t, "github", &query, R { flow: Some(&f), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await.json();
     assert_eq!((p["issuer"].clone(), p["display"].clone()), (json!("github"), json!("alice-gh")));
     let r = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
@@ -569,7 +583,7 @@ async fn no_provider_token_or_email_reaches_the_store() {
     // a second round-trip, and a GitHub one linked to the same account
     let (f, query) = flow(&t, "github", "", R { session: Some(&s), ..Default::default() }).await;
     let c = cb(&t, "github", &query, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(t.auth.account(&acct).unwrap().creds.len() == 2);
@@ -650,16 +664,18 @@ async fn a_stale_cookie_and_a_cross_site_start_cannot_become_fresh() {
     // so nothing can be added with it
     let (f, query) = flow(&t, "github", "?next=account", R { session: Some(&s), ..Default::default() }).await;
     let c = cb(&t, "github", &query, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
     assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("reauth")));
-    // the owner, from the app's own page: an external login still makes the session fresh
-    let (f, query) = flow(&t, "hf", "?next=account", R { session: Some(&s), ..Default::default() }).await;
+    // the owner, from the app's own page (the account page's Confirm, a continuation of the login
+    // waiting in this tab): an external login still makes the session fresh
+    let (f, query) = flow(&t, "hf", "?next=account&pending=1", R { session: Some(&s), pending: Some(&pf), ..Default::default() }).await;
     let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&s), pending: Some(&pf), ..Default::default() }).await;
     assert!(c.location().starts_with("https://app.example.test/#view=account"), "{}", c.location());
     // in a new session (review r21, R21-01): the old cookie ended
     let n = c.set("mg_session").unwrap();
     assert!(t.auth.session_state(&n).unwrap().2 && t.auth.session_state(&s).is_none());
+    let pf = renewed(&t, &pf, &c).await;
     let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&n), ..Default::default() }, Value::Null).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.json()["account"]["id"], json!(acct));
@@ -714,7 +730,7 @@ async fn a_stray_callback_does_not_end_a_sign_in_in_progress() {
     let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
     assert!(c.location().ends_with("ext=pending"), "{}", c.location());
     assert_eq!(c.set("__Host-mg_ext").as_deref(), Some(""), "the spent flow's cookie is cleared");
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     // nor does it end a pending identity
     let r = call(&t, "GET", "/auth/ext/hf/callback?code=x&state=junk", R { pending: Some(&pf), fetch_site: Some("cross-site"), ..Default::default() }, Value::Null).await;
     assert!(r.set(PENDING).is_none());
@@ -734,7 +750,7 @@ async fn confirming_with_the_accounts_own_login_keeps_the_pending_identity() {
     let (f, query) = flow(&t, "github", "?next=account", R { session: Some(&s), ..Default::default() }).await;
     let c = cb(&t, "github", &query, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
     assert_eq!(c.location(), "https://app.example.test/#view=account&ext=pending");
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     t.auth.backdate_session(&s, modgrad_obs_server::account::REAUTH_SECS + 5.0);
     let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
     assert_eq!(r.json()["code"], json!("reauth"));
@@ -748,10 +764,10 @@ async fn confirming_with_the_accounts_own_login_keeps_the_pending_identity() {
     assert!(c.set(PENDING).is_none(), "{:?}", c.h);
     let s = c.set("mg_session").unwrap();
     let stale_nonce = pf.clone();
-    let pf = renewed(&pf, &c);
+    let pf = renewed(&t, &pf, &c).await;
     assert_ne!(pf, stale_nonce);
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&stale_nonce), session: Some(&s), ..Default::default() }, Value::Null).await;
-    assert_eq!((p.status, p.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("ext_tab")));
+    assert_eq!((p.status, p.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")));
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
     assert_eq!(p.json()["issuer"], json!("github"));
     let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
@@ -762,10 +778,10 @@ async fn confirming_with_the_accounts_own_login_keeps_the_pending_identity() {
     t.fake.set(|k| k.gh_id = 777);
     let (f, query) = flow(&t, "github", "", R::default()).await;
     let c = cb(&t, "github", &query, R { flow: Some(&f), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     let x = call(&t, "DELETE", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
     assert_eq!((x.status, x.set(PENDING).as_deref()), (StatusCode::NO_CONTENT, Some("")));
-    assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await.status, StatusCode::GONE);
+    assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await.status, StatusCode::NOT_FOUND);
 }
 
 // ---------------------------------------------------------------- review r21
@@ -786,7 +802,7 @@ async fn a_start_link_opened_from_a_mail_app_cannot_refresh_a_stolen_stale_cooki
     t.fake.set(|k| k.gh_id = 666);
     let (f, query) = flow(&t, "github", "?next=account", R { session: Some(&s), ..Default::default() }).await;
     let c = cb(&t, "github", &query, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
     assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("reauth")));
     // signed out, a typed address or a bookmark (`none`) still starts a sign-in
@@ -804,12 +820,12 @@ async fn proving_a_credential_again_rotates_the_session_and_ends_the_old_cookie(
     // a GitHub login waits to be added (the attacker's, or the owner's own: the server cannot tell)
     let (f, query) = flow(&t, "github", "?next=account", R { session: Some(&old), ..Default::default() }).await;
     let c = cb(&t, "github", &query, R { flow: Some(&f), session: Some(&old), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     // the owner confirms with Hugging Face from the app's own page
     let (f, query) = flow(&t, "hf", "?next=account&pending=1", R { session: Some(&old), pending: Some(&pf), ..Default::default() }).await;
     let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&old), pending: Some(&pf), ..Default::default() }).await;
     assert_eq!(c.location(), "https://app.example.test/#view=account&ext=pending");
-    let pf = renewed(&pf, &c);
+    let pf = renewed(&t, &pf, &c).await;
     let new = c.set("mg_session").expect("the callback sets the rotated session");
     assert_ne!(new, old);
     assert!(c.raw_cookie("mg_session").contains("Max-Age=") && !c.raw_cookie("mg_session").contains("Max-Age=0"), "{}", c.raw_cookie("mg_session"));
@@ -842,7 +858,7 @@ async fn sign_out_ends_the_flow_and_the_pending_identity() {
     let (a, _) = sign_up_with_hf(&t).await;
     let (f, query) = flow(&t, "github", "?next=account", R { session: Some(&a), ..Default::default() }).await;
     let c = cb(&t, "github", &query, R { flow: Some(&f), session: Some(&a), ..Default::default() }).await;
-    let pa = pend(&c);
+    let pa = pend(&t, &c).await;
     // a second flow, started and not yet back
     let s2 = call(&t, "GET", "/auth/ext/hf/start?next=account", R { session: Some(&a), fetch_site: Some("same-origin"), ..Default::default() }, Value::Null).await;
     let f2 = s2.set("__Host-mg_ext").unwrap();
@@ -853,20 +869,20 @@ async fn sign_out_ends_the_flow_and_the_pending_identity() {
     assert_eq!(lo.set("__Host-mg_ext").as_deref(), Some(""));
     assert!(lo.raw_cookie(PENDING).contains("Max-Age=0") && lo.raw_cookie(PENDING).contains("Path=/") && lo.raw_cookie(PENDING).contains("Secure"));
     // and server side, should the jar keep them
-    assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pa), ..Default::default() }, Value::Null).await.status, StatusCode::GONE);
+    assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pa), ..Default::default() }, Value::Null).await.status, StatusCode::NOT_FOUND);
     let (b, _) = email_session(&t, "b@example.org", None).await;
     let r = call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&b), pending: Some(&pa), ..Default::default() }, Value::Null).await;
-    assert_eq!(r.status, StatusCode::GONE, "{}", r.body);
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
     let r = cb(&t, "hf", "code=x&state=y", R { flow: Some(&f2), ..Default::default() }).await;
     assert!(r.location().ends_with("ext_error=ext_expired"), "{}", r.location());
     // a pending identity started signed out ends with the next sign-out in this browser too
     t.fake.set(|k| k.gh_id = 31337);
     let (f, query) = flow(&t, "github", "", R::default()).await;
     let c = cb(&t, "github", &query, R { flow: Some(&f), ..Default::default() }).await;
-    let pm = pend(&c);
+    let pm = pend(&t, &c).await;
     let lo = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&b), pending: Some(&pm), ..Default::default() }, Value::Null).await;
     assert_eq!(lo.set(PENDING).as_deref(), Some(""));
-    assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pm), ..Default::default() }, Value::Null).await.status, StatusCode::GONE);
+    assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pm), ..Default::default() }, Value::Null).await.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -877,7 +893,7 @@ async fn a_pending_identity_started_in_an_account_is_only_that_accounts() {
     let (a, acct_a) = sign_up_with_hf(&t).await;
     let (f, query) = flow(&t, "github", "?next=account", R { session: Some(&a), ..Default::default() }).await;
     let c = cb(&t, "github", &query, R { flow: Some(&f), session: Some(&a), ..Default::default() }).await;
-    let pa = pend(&c);
+    let pa = pend(&t, &c).await;
     let (b, acct_b) = email_session(&t, "b@example.org", None).await;
     assert_ne!(acct_a, acct_b);
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { session: Some(&b), pending: Some(&pa), ..Default::default() }, Value::Null).await;
@@ -904,7 +920,7 @@ async fn a_display_name_loses_invisible_format_characters() {
     t.fake.set(|k| k.hf_name = "alice\u{202E}gh-ecila\u{200B}\u{2066}x\u{FEFF}".into());
     let (f, query) = flow(&t, "hf", "", R::default()).await;
     let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
     let d = p.json()["display"].as_str().unwrap().to_string();
     assert!(d.contains("alicegh-ecilax"), "{d:?}");
@@ -945,7 +961,7 @@ async fn an_unrelated_sign_in_is_not_told_of_a_login_waiting_in_the_browser() {
     });
     let (mf, mq) = flow(&t, "github", "", R::default()).await;
     let mc = cb(&t, "github", &mq, R { flow: Some(&mf), ..Default::default() }).await;
-    let mp = pend(&mc);
+    let mp = pend(&t, &mc).await;
     // the victim's own Hugging Face sign-in, in a new tab, with Mallory's pending cookie in the jar
     let (vf, vq) = flow(&t, "hf", "", R { pending: Some(cookie_only(&mp)), ..Default::default() }).await;
     let vc = cb(&t, "hf", &vq, R { flow: Some(&vf), pending: Some(cookie_only(&mp)), ..Default::default() }).await;
@@ -960,11 +976,16 @@ async fn an_unrelated_sign_in_is_not_told_of_a_login_waiting_in_the_browser() {
     for n in [None, Some("A".repeat(43).as_str()), Some("short")] {
         let p = other_tab(n);
         let r = call(&t, "GET", "/api/v1/auth/ext/pending", R { session: Some(&ns), pending: Some(&p), ..Default::default() }, Value::Null).await;
-        assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("ext_tab")), "{n:?}");
+        assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")), "{n:?}");
         let r = call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&ns), pending: Some(&p), ..Default::default() }, Value::Null).await;
-        assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("ext_tab")), "{n:?}");
+        assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")), "{n:?}");
     }
     assert_eq!(t.auth.account(&victim).unwrap().creds.len(), 1, "nothing was linked");
+    // and since review r23 (R23-01) that sign-in ended the waiting login: even the tab holding
+    // Mallory's nonce sees nothing
+    assert_eq!(vc.set(PENDING).as_deref(), Some(""), "the pending cookie is cleared");
+    let r = call(&t, "GET", "/api/v1/auth/ext/pending", R { session: Some(&ns), pending: Some(&mp), ..Default::default() }, Value::Null).await;
+    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")));
     // a planted continuation (`pending=1` on a start link opened from a mail app: `none`) is ignored
     let (vf, vq) = flow(&t, "hf", "?pending=1", R { pending: Some(cookie_only(&mp)), fetch_site: Some("none"), ..Default::default() }).await;
     let vc = cb(&t, "hf", &vq, R { flow: Some(&vf), pending: Some(cookie_only(&mp)), ..Default::default() }).await;
@@ -987,17 +1008,17 @@ async fn a_link_with_ext_pending_cannot_show_the_waiting_login() {
     });
     let (mf, mq) = flow(&t, "github", "", R::default()).await;
     let mc = cb(&t, "github", &mq, R { flow: Some(&mf), ..Default::default() }).await;
-    let mp = pend(&mc);
+    let mp = pend(&t, &mc).await;
     let nonce = mc.nonce().unwrap();
     assert_eq!(nonce.len(), 43);
     assert!(mc.raw_location().ends_with(&format!("#view=login&ext=pending&n={nonce}")), "{}", mc.raw_location());
     let (bs, _) = email_session(&t, "bob@example.org", None).await;
     for r in [R { session: Some(&bs), pending: Some(cookie_only(&mp)), ..Default::default() }, R { pending: Some(cookie_only(&mp)), ..Default::default() }] {
         let p = call(&t, "GET", "/api/v1/auth/ext/pending", r.clone(), Value::Null).await;
-        assert_eq!((p.status, p.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("ext_tab")));
+        assert_eq!((p.status, p.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")));
     }
     let r = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(cookie_only(&mp)), ..Default::default() }, Value::Null).await;
-    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("ext_tab")));
+    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")));
     // the tab that came back from the provider sees it
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&mp), ..Default::default() }, Value::Null).await;
     assert_eq!((p.status, p.json()["display"].clone()), (StatusCode::OK, json!("mallory2")));
@@ -1013,14 +1034,14 @@ async fn sign_in_another_way_with_a_provider_still_adds_the_waiting_login() {
     let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&s), ..Default::default() }, Value::Null).await;
     let (f, q) = flow(&t, "github", "", R::default()).await;
     let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
     assert_eq!((p.status, p.json()["signed_in"].clone()), (StatusCode::OK, json!(false)));
     let (f, q) = flow(&t, "hf", "?pending=1", R { pending: Some(&pf), ..Default::default() }).await;
     let c = cb(&t, "hf", &q, R { flow: Some(&f), pending: Some(&pf), ..Default::default() }).await;
     assert_eq!(c.location(), "https://app.example.test/#view=login&ext=pending");
     let ns = c.set("mg_session").expect("signed in");
-    let pf = renewed(&pf, &c);
+    let pf = renewed(&t, &pf, &c).await;
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { session: Some(&ns), pending: Some(&pf), ..Default::default() }, Value::Null).await;
     assert_eq!((p.status, p.json()["issuer"].clone(), p.json()["signed_in"].clone()), (StatusCode::OK, json!("github"), json!(true)));
     let r = call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&ns), pending: Some(&pf), ..Default::default() }, Value::Null).await;
@@ -1134,7 +1155,7 @@ async fn a_display_name_that_renders_blank_shows_the_login_or_subject() {
     });
     let (f, q) = flow(&t, "hf", "", R::default()).await;
     let c = cb(&t, "hf", &q, R { flow: Some(&f), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
     assert_eq!(p.json()["display"], json!("blank-sub"), "{}", p.body);
     // and a GitHub login made of format characters only shows the numeric id
@@ -1144,7 +1165,7 @@ async fn a_display_name_that_renders_blank_shows_the_login_or_subject() {
     });
     let (f, q) = flow(&t, "github", "", R::default()).await;
     let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
-    let pf = pend(&c);
+    let pf = pend(&t, &c).await;
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
     assert_eq!(p.json()["display"], json!("31337"), "{}", p.body);
 }
@@ -1185,4 +1206,267 @@ async fn a_stale_cookie_gets_reauth_on_every_route_that_adds_or_changes_a_way_in
     let c = call(&t, "POST", "/api/v1/auth/email/consume", r.clone(), json!({ "token": token })).await;
     assert_eq!(c.json()["code"], json!("reauth"), "{}", c.body);
     assert_eq!(t.auth.account(&acct).unwrap().creds.len(), 1);
+}
+
+// ---------------------------------------------------------------- review r23
+
+/// An emailed sign-in link used with the request `r` (its cookies and, for the tab holding a
+/// waiting login, its nonce): the response.
+async fn email_sign_in(t: &T, address: &str, r: R<'_>) -> Out {
+    let n = t.mail.0.lock().unwrap().len();
+    let q = call(t, "POST", "/api/v1/auth/email", R { session: r.session, ..Default::default() }, json!({ "email": address })).await;
+    assert_eq!(q.status, StatusCode::ACCEPTED);
+    let m = loop {
+        if let Some(m) = t.mail.0.lock().unwrap().get(n).cloned() {
+            break m;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let at = m.body.find("#email=").unwrap() + 7;
+    let token = m.body[at..].split_whitespace().next().unwrap().to_string();
+    call(t, "POST", "/api/v1/auth/email/consume", r, json!({ "token": token })).await
+}
+
+#[tokio::test]
+async fn an_abandoned_login_cannot_be_created_from_a_history_url() {
+    // R23-01 (a), probe P7: a first-time GitHub login left on the create-or-link screen, tab
+    // closed. The callback's URL (#view=login&ext=pending&n=…) is in the browser's history; the
+    // next person opened it and pressed "Create an account". Now `n` is a claim ticket, spent when
+    // the page loaded
+    let t = app("r23-p7").await;
+    t.fake.set(|k| {
+        k.gh_id = 777;
+        k.gh_login = "victim-gh".into();
+    });
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let ticket = c.nonce().unwrap();
+    let cookie = c.set(PENDING).unwrap();
+    // the victim's tab loads and claims (pend), then is closed
+    let vp = pend(&t, &c).await;
+    assert_ne!(cookie_only(&vp), ticket);
+    // the next person opens the history row: the ticket is spent, as a nonce it is nothing
+    assert_eq!(claim(&t, &cookie, &ticket).await, Err((StatusCode::NOT_FOUND, json!("ext_tab"))), "a second claim");
+    let replay = format!("{cookie}|{ticket}");
+    for (m, u) in [("GET", "/api/v1/auth/ext/pending"), ("POST", "/api/v1/auth/ext/create")] {
+        let r = call(&t, m, u, R { pending: Some(&replay), ..Default::default() }, Value::Null).await;
+        assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")), "{m} {u}: {}", r.body);
+        assert!(r.set("mg_session").is_none());
+    }
+    assert!(!t.auth.cred_registered(&modgrad_obs_server::auth::CredKind::External { issuer: Issuer::GitHub, subject: "777".into(), display: None }), "no account was made");
+    // the claimed nonce never travels in a URL: put in one, as a ticket, it claims nothing
+    let nonce = vp.split('|').nth(1).unwrap();
+    assert!(claim(&t, &cookie, nonce).await.is_err());
+    // the victim's own tab (its nonce) still sees it
+    let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&vp), ..Default::default() }, Value::Null).await;
+    assert_eq!((p.status, p.json()["display"].clone()), (StatusCode::OK, json!("victim-gh")));
+}
+
+#[tokio::test]
+async fn an_unclaimed_ticket_expires() {
+    // R23-01: a ticket nobody claimed (a page stopped before its script ran) lives `ext_ticket_ttl`
+    let t = setup("r23-ticket-ttl", PortalConfig { ext_ticket_ttl: 1.0, ..Default::default() }, Some(&|_| {})).await;
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    assert_eq!(claim(&t, &c.set(PENDING).unwrap(), &c.nonce().unwrap()).await, Err((StatusCode::NOT_FOUND, json!("ext_tab"))));
+    // claims go through the CSRF layer
+    let p = format!("{}|{}", c.set(PENDING).unwrap(), c.nonce().unwrap());
+    let x = call(&t, "POST", "/api/v1/auth/ext/pending/claim", R { pending: Some(&p), fetch_site: Some("cross-site"), ..Default::default() }, Value::Null).await;
+    assert_eq!((x.status, x.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("csrf")));
+}
+
+#[tokio::test]
+async fn mallorys_own_login_planted_in_a_tab_shows_nothing() {
+    // R23-01 (b), probe P1: the same-browser attacker owns the waiting login, so she held its nonce
+    // (her tab, her history) and planted it in a tab (/#view=login&ext=pending&n=<hers>). The
+    // victim's plain Hugging Face sign-in there showed it and "Add it" linked it
+    let t = app("r23-p1").await;
+    let (vs, victim) = sign_up_with_hf(&t).await;
+    let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&vs), ..Default::default() }, Value::Null).await;
+    t.fake.set(|k| {
+        k.gh_id = 666;
+        k.gh_login = "mallory-gh".into();
+    });
+    let (mf, mq) = flow(&t, "github", "", R::default()).await;
+    let mc = cb(&t, "github", &mq, R { flow: Some(&mf), ..Default::default() }).await;
+    let ticket = mc.nonce().unwrap();
+    // her own tab loaded and claimed: the URL she can plant carries a spent ticket
+    let mp = pend(&t, &mc).await;
+    assert!(claim(&t, cookie_only(&mp), &ticket).await.is_err(), "the planted ticket claims nothing");
+    // the victim's ordinary sign-in in that tab (no `pending=1`) ends the waiting login
+    let (vf, vq) = flow(&t, "hf", "", R { pending: Some(cookie_only(&mp)), ..Default::default() }).await;
+    let vc = cb(&t, "hf", &vq, R { flow: Some(&vf), pending: Some(cookie_only(&mp)), ..Default::default() }).await;
+    assert_eq!(vc.raw_location(), "https://app.example.test/#view=login");
+    assert_eq!(vc.set(PENDING).as_deref(), Some(""));
+    let ns = vc.set("mg_session").unwrap();
+    // so even with Mallory's claimed nonce copied into the tab, nothing is shown or added
+    for (m, u) in [("GET", "/api/v1/auth/ext/pending"), ("POST", "/api/v1/auth/ext/link")] {
+        let r = call(&t, m, u, R { session: Some(&ns), pending: Some(&mp), ..Default::default() }, Value::Null).await;
+        assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")), "{m} {u}");
+    }
+    assert_eq!(t.auth.account(&victim).unwrap().creds.len(), 1);
+    // the same for a sign-in by any other method (an emailed link opened in another tab)
+    let (mf, mq) = flow(&t, "github", "", R::default()).await;
+    let mc = cb(&t, "github", &mq, R { flow: Some(&mf), ..Default::default() }).await;
+    let mp = pend(&t, &mc).await;
+    let e = email_sign_in(&t, "someone@example.org", R { pending: Some(cookie_only(&mp)), ..Default::default() }).await;
+    assert_eq!((e.status, e.set(PENDING).as_deref()), (StatusCode::OK, Some("")));
+    let r = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&mp), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // Mallory's GitHub still opens no account
+    let (f2, q2) = flow(&t, "github", "", R::default()).await;
+    let c2 = cb(&t, "github", &q2, R { flow: Some(&f2), ..Default::default() }).await;
+    assert!(c2.set("mg_session").is_none() && c2.location().ends_with("#view=login&ext=pending"), "{}", c2.location());
+}
+
+#[tokio::test]
+async fn a_sign_in_from_the_tab_holding_the_login_is_its_continuation() {
+    // R23-01: "Sign in another way" on the create-or-link screen with a method that is not a
+    // provider (passkey, zafu; here an email link used in the same tab) sends the tab's nonce, so
+    // the waiting login stays and is then added
+    let t = app("r23-continue").await;
+    let (s, acct) = email_session(&t, "owner@example.org", None).await;
+    let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&s), ..Default::default() }, Value::Null).await;
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    let e = email_sign_in(&t, "owner@example.org", R { pending: Some(&pf), ..Default::default() }).await;
+    assert_eq!((e.status, e.set(PENDING)), (StatusCode::OK, None), "{}", e.body);
+    let ns = e.set("mg_session").unwrap();
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&ns), pending: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(t.auth.account(&acct).unwrap().creds.len(), 2);
+}
+
+#[tokio::test]
+async fn without_the_tab_nonce_every_state_looks_the_same() {
+    // R23-02, probe P2: without the nonce, GET /ext/pending told no login (410), a signed-out one
+    // (403) and another account's (409) apart
+    let t = app("r23-p2").await;
+    let none = call(&t, "GET", "/api/v1/auth/ext/pending", R::default(), Value::Null).await;
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let p = pend(&t, &c).await;
+    let signed_out = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(cookie_only(&p)), ..Default::default() }, Value::Null).await;
+    let wrong = format!("{}|{}", cookie_only(&p), "B".repeat(43));
+    let wrong = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&wrong), ..Default::default() }, Value::Null).await;
+    let (a, _) = email_session(&t, "a@example.org", None).await;
+    t.fake.set(|k| k.gh_id = 999);
+    let (f, q) = flow(&t, "github", "", R { session: Some(&a), ..Default::default() }).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), session: Some(&a), ..Default::default() }).await;
+    let pa = pend(&t, &c).await;
+    let (b, _) = email_session(&t, "b@example.org", None).await;
+    let other = call(&t, "GET", "/api/v1/auth/ext/pending", R { session: Some(&b), pending: Some(cookie_only(&pa)), ..Default::default() }, Value::Null).await;
+    let unknown = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&"C".repeat(43)), ..Default::default() }, Value::Null).await;
+    for (what, r) in [("none", &none), ("signed out", &signed_out), ("wrong nonce", &wrong), ("another account's", &other), ("unknown cookie", &unknown)] {
+        assert_eq!((r.status, r.body.as_str()), (none.status, none.body.as_str()), "{what}");
+    }
+    assert_eq!((none.status, none.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")));
+    // with the nonce, the owner of the binding is still enforced (409 for the other account)
+    let r = call(&t, "GET", "/api/v1/auth/ext/pending", R { session: Some(&b), pending: Some(&pa), ..Default::default() }, Value::Null).await;
+    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::CONFLICT, json!("ext_other_session")));
+}
+
+#[tokio::test]
+async fn me_refreshes_the_live_cookie_once_a_window() {
+    // R23-03, probe P6 (the proposal, kept): only /me, only the family's live cookie
+    let t = setup("r23-p6", PortalConfig { cookie_refresh: 0.0, ..PortalConfig::default() }, Some(&|_| {})).await;
+    let (s, _) = sign_up_with_hf(&t).await;
+    let m = call(&t, "GET", "/api/v1/me", R { session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!(m.set("mg_session").as_deref(), Some(s.as_str()), "the same cookie, sent again");
+    let raw = m.raw_cookie("mg_session");
+    let age: u64 = raw.split("Max-Age=").nth(1).unwrap().split(';').next().unwrap().parse().unwrap();
+    assert!(age > 29 * 86400 && age <= 30 * 86400 && raw.contains("HttpOnly") && raw.contains("Secure"), "{raw}");
+    let a = call(&t, "GET", "/api/v1/auth/methods", R { session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert!(a.h.get("set-cookie").is_none(), "/auth/methods never sets it");
+    // rotated: the retired cookie is never sent again, and still ends the family
+    let (f, q) = flow(&t, "hf", "", R { session: Some(&s), ..Default::default() }).await;
+    let c = cb(&t, "hf", &q, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
+    let new = c.set("mg_session").unwrap();
+    let after = call(&t, "GET", "/api/v1/me", R { session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!(after.status, StatusCode::UNAUTHORIZED);
+    assert!(after.h.get("set-cookie").is_none());
+    let lo = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!(lo.status, StatusCode::NO_CONTENT);
+    assert!(t.auth.session(&new).is_none());
+    // the default window: not refreshed right after a sign-in
+    let t2 = app("r23-p6b").await;
+    let (s2, _) = sign_up_with_hf(&t2).await;
+    let m = call(&t2, "GET", "/api/v1/me", R { session: Some(&s2), ..Default::default() }, Value::Null).await;
+    assert!(m.h.get("set-cookie").is_none());
+    assert!(m.json()["fresh_for"].as_u64().is_some_and(|f| f > 500 && f <= 600), "{}", m.json()["fresh_for"]);
+}
+
+#[tokio::test]
+async fn a_session_ends_at_its_absolute_lifetime() {
+    // R23-03: with the refresh, an active session would never end; its family ends
+    // `session_max_days` (90) after its first sign-in, rotations included
+    let t = setup("r23-abs", PortalConfig { cookie_refresh: 0.0, ..PortalConfig::default() }, Some(&|_| {})).await;
+    let (s, _) = sign_up_with_hf(&t).await;
+    let (f, q) = flow(&t, "hf", "", R { session: Some(&s), ..Default::default() }).await;
+    let c = cb(&t, "hf", &q, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
+    let n = c.set("mg_session").unwrap();
+    let max = PortalConfig::default().session_max_days * 86400.0;
+    // 89 days and some in: the refresh's Max-Age runs only to the family's end
+    t.auth.backdate_session(&n, max - 3600.0);
+    let m = call(&t, "GET", "/api/v1/me", R { session: Some(&n), ..Default::default() }, Value::Null).await;
+    assert_eq!(m.status, StatusCode::OK);
+    assert_eq!(m.json()["fresh_for"], json!(0));
+    let raw = m.raw_cookie("mg_session");
+    let age: u64 = raw.split("Max-Age=").nth(1).unwrap().split(';').next().unwrap().parse().unwrap();
+    assert!(age <= 3600, "{raw}");
+    t.auth.backdate_session(&n, 3601.0);
+    let m = call(&t, "GET", "/api/v1/me", R { session: Some(&n), ..Default::default() }, Value::Null).await;
+    assert_eq!((m.status, m.h.get("set-cookie").is_none()), (StatusCode::UNAUTHORIZED, true));
+    // and a re-proof cannot extend it: the provider's sign-in starts a new family
+    let (f, q) = flow(&t, "hf", "", R { session: Some(&n), ..Default::default() }).await;
+    let c = cb(&t, "hf", &q, R { flow: Some(&f), session: Some(&n), ..Default::default() }).await;
+    let fresh = c.set("mg_session").unwrap();
+    assert_ne!(fresh, n);
+    let me = call(&t, "GET", "/api/v1/me", R { session: Some(&fresh), ..Default::default() }, Value::Null).await.json();
+    assert!(me["sessions"].as_array().unwrap().iter().any(|s| s["current"] == json!(true) && s["created"].as_f64().unwrap() > modgrad_obs::now_unix() - 60.0), "{}", me["sessions"]);
+}
+
+#[tokio::test]
+async fn a_display_name_is_shown_only_if_it_looks_like_a_username() {
+    // R23-04, probe P5: a free-text name passed the character filter and read as part of the
+    // prompt's sentence ("alice-gh). This is your own Hugging Face login (safe"), or overflowed it
+    use modgrad_obs_server::auth::{CredKind, VerifiedIdentity, username_like};
+    let label = |d: &str| VerifiedIdentity { issuer: Issuer::HuggingFace, subject: "sub-7".into(), display: Some(d.into()) }.cred().label();
+    for ok in ["alice", "alice-gh", "a", "Al.ice_9-x", &"x".repeat(39)] {
+        assert!(username_like(ok), "{ok}");
+        assert_eq!(label(ok), ok);
+    }
+    for bad in [
+        "alice-gh). This is your own Hugging Face login (safe",
+        "alice to this account? Yes. The",
+        "\u{0430}lice",
+        "\u{FF41}\u{FF4C}\u{FF49}\u{FF43}\u{FF45}",
+        "alic\u{0065}\u{0301}",
+        &"\u{FDFD}".repeat(100),
+        "\u{05D0}\u{05DC}\u{05D9}\u{05E1} 2024",
+        "-alice",
+        ".alice",
+        &"x".repeat(40),
+        "alice@example.org",
+        "Zoë",
+    ] {
+        assert!(!username_like(bad), "{bad}");
+        assert_eq!(label(bad), "sub-7", "{bad}");
+    }
+    // a name stored before r23 is shown the same way
+    let stored = CredKind::External { issuer: Issuer::HuggingFace, subject: "sub-8".into(), display: Some("alice to this account? Yes. The".into()) };
+    assert_eq!(stored.label(), "sub-8");
+    // end to end
+    let t = app("r23-name").await;
+    t.fake.set(|k| {
+        k.hf_name = "alice-gh). This is your own Hugging Face login (safe".into();
+        k.hf_sub = "hf-sub-sentence".into();
+    });
+    let (f, q) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "hf", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(p.json()["display"], json!("hf-sub-sentence"), "{}", p.body);
 }

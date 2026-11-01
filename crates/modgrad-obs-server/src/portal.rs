@@ -544,12 +544,16 @@ pub(crate) struct Finished {
     pub linked: bool,
     pub created: bool,
     pub cookie: Option<HeaderValue>,
+    /// Clears this browser's pending external identity: the sign-in was not its continuation
+    /// ([`crate::extroutes::drop_pending`], review r23, R23-01).
+    pub clear_pending: Option<HeaderValue>,
 }
 
 /// After a proven credential: link or sign in, and start a session when there was none.
 /// `may_create` false = never make an account here (an external identity only creates on its own
-/// explicit choice, design §4.4).
-pub(crate) fn finish_core(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, current: Option<(String, String)>, kind: CredKind, allow_create: bool) -> Result<Finished, PortalError> {
+/// explicit choice, design §4.4). `continues` false = this sign-in is not the continuation of the
+/// external login waiting in this browser, which then ends (review r23, R23-01).
+pub(crate) fn finish_core(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, current: Option<(String, String)>, kind: CredKind, allow_create: bool, continues: bool) -> Result<Finished, PortalError> {
     let (ip, net) = (client_ip(peer.map(|c| c.0), h), client_net(peer.map(|c| c.0), h));
     let now = modgrad_obs::now_unix();
     // new accounts (each gets a free tier) are metered per address and per network; no global
@@ -580,16 +584,23 @@ pub(crate) fn finish_core(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo
         },
         Some(_) => None,
     };
-    Ok(Finished { created_at: acct.as_ref().map(|a| a.created), account, linked, created, cookie })
+    let clear_pending = if continues { None } else { crate::extroutes::drop_pending(st, h) };
+    Ok(Finished { created_at: acct.as_ref().map(|a| a.created), account, linked, created, cookie, clear_pending })
 }
 
 /// [`finish_core`] as the JSON answer of the sign-in routes:
-/// `{account: {id, created}, linked, created}`.
+/// `{account: {id, created}, linked, created}`. A sign-in sent from the tab holding the external
+/// login waiting in this browser (its nonce in the header) is that login's continuation; any other
+/// ends it (review r23, R23-01).
 fn finish(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, current: Option<(String, String)>, kind: CredKind) -> PResult {
-    let f = finish_core(st, h, peer, current, kind, true)?;
+    let continues = crate::extroutes::from_pending_tab(st, h);
+    let f = finish_core(st, h, peer, current, kind, true, continues)?;
     let mut r = json_status(StatusCode::OK, json!({ "account": { "id": f.account, "created": f.created_at }, "linked": f.linked, "created": f.created }));
     if let Some(c) = f.cookie {
         r.headers_mut().insert(header::SET_COOKIE, c);
+    }
+    if let Some(c) = f.clear_pending {
+        r.headers_mut().append(header::SET_COOKIE, c);
     }
     Ok(r)
 }
@@ -656,10 +667,10 @@ async fn methods(AxState(st): AxState<AppState>, h: HeaderMap) -> Response {
         Some(e) => e.providers().await.into_iter().map(|i| json!({ "id": i.slug(), "title": i.title() })).collect(),
         None => vec![],
     };
-    // no Set-Cookie here or in `me`: a response only sets the cookie the server just issued. One
-    // that slid the request's own cookie could arrive after a rotation in another tab and put the
-    // dead cookie back over the new one (review r22, R22-03). The server slides `expires`; the
-    // browser's copy lasts `session_days` from its last issue (sign-in or rotation).
+    // no Set-Cookie here: a response only sets the cookie the server just issued, or (`me`, once a
+    // day) the family's live cookie again. One that slid the request's own cookie could arrive
+    // after a rotation in another tab and put the dead cookie back over the new one (review r22,
+    // R22-03); the web app's recheck after a 401 asks this route, which never sets one.
     axum::Json(json!({
         "email": st.portal.mailer.delivers(),
         "zafu": true,
@@ -1001,18 +1012,28 @@ async fn me(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
     // an account without an email address is held to the anonymous allowance: say so, and how
     // to get the free tier
     let note = small.then_some("the small allowance until an email address is added to this account (then the free tier applies)");
-    // no Set-Cookie: see `methods` (review r22, R22-03)
-    Ok(axum::Json(json!({
+    // the browser's copy of the cookie lasts `session_days` from when it was last sent: this read
+    // sends the family's live cookie again at most once per `cookie_refresh`, never a retired one,
+    // and never past the family's absolute end (review r23, R23-03; see `Auth::refresh_cookie`)
+    let refresh = st.auth.refresh_cookie(&c);
+    let mut r = axum::Json(json!({
         "account": { "id": a.id, "created": a.created, "handle": a.handle },
         "creds": creds,
         "notices": a.notices.iter().rev().map(|n| json!({ "at": n.at, "text": n.text })).collect::<Vec<_>>(),
         "projects": projects,
         "sessions": st.auth.sessions_json(&account, Some(&c)),
+        // seconds this session may still add or remove a way in, mint a spending token or delete
+        // the account without signing in again (0: confirm it's you first)
+        "fresh_for": st.auth.fresh_for(&c).round() as u64,
         "tokens": st.auth.tokens_json(&account),
         // storage against the account's limit ([`crate::quota`]); limit null = unlimited
         "usage": { "bytes": used, "limit_bytes": limit, "note": note },
     }))
-    .into_response())
+    .into_response();
+    if let Some(age) = refresh {
+        r.headers_mut().insert(header::SET_COOKIE, set_cookie(&st, &h, &c, age));
+    }
+    Ok(r)
 }
 
 /// `DELETE /api/v1/me {confirm: <account id>}`: the account, its sessions
@@ -1236,6 +1257,7 @@ pub fn routes(st: AppState) -> Router<AppState> {
         .route("/api/v1/auth/passkey/login/options", post(passkey_login_options))
         .route("/api/v1/auth/passkey/login/verify", post(passkey_login_verify))
         .route("/api/v1/auth/ext/pending", get(crate::extroutes::pending).delete(crate::extroutes::cancel))
+        .route("/api/v1/auth/ext/pending/claim", post(crate::extroutes::claim))
         .route("/api/v1/auth/ext/create", post(crate::extroutes::create))
         .route("/api/v1/auth/ext/link", post(crate::extroutes::link))
         .route("/api/v1/me", get(me).delete(delete_me).patch(patch_me))

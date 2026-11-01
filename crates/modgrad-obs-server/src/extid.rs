@@ -69,11 +69,19 @@ pub struct ExtPending {
     pub account: Option<String>,
     /// When the provider's answer came back (unix seconds), for "started N minutes ago".
     pub started: f64,
-    /// The hash of the one-time nonce given only to the tab that came back from the provider
-    /// (in the fragment it was sent back to): showing, adding and creating need it, so neither a
-    /// planted link nor another tab's unrelated sign-in can bring the prompt up (review r22, R22-02).
+    /// The hash of the tab nonce: showing, adding and creating need it (review r22, R22-02). It is
+    /// never in a URL: the tab that came back from the provider gets it in exchange for [`Self::ticket`]
+    /// (review r23, R23-01). Empty until then.
     pub tab: String,
+    /// The one-time claim ticket the callback (or a continuation) put in the fragment it sent the tab
+    /// back to: (its hash, until when). The first claim spends it and sets [`Self::tab`]; a URL in the
+    /// browser's history, copied or planted, carries a spent or expired ticket (review r23, R23-01).
+    pub ticket: Option<(String, f64)>,
 }
+
+/// A claim ticket lives this long by default (seconds; [`crate::auth::PortalConfig::ext_ticket_ttl`]):
+/// the page claims it as it loads.
+pub const TICKET_TTL: f64 = 120.0;
 
 /// Why a callback failed, as a closed set of codes for the fragment (never free text).
 pub const ERR_CODES: &[&str] = &["ext_denied", "ext_failed", "ext_expired", "ext_taken", "ext_reauth", "ext_limit", "ext_other_session"];

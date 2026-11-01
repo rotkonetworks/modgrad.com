@@ -18,8 +18,9 @@
 //!   account that added it, or, from anyone else, drops that claim.
 //!
 //! Every secret is stored as its SHA-256 ([`hash`]); lookups compare
-//! digests. Sessions slide: each use pushes `expires` out, and `last_seen`
-//! reaches the disk at most every [`PortalConfig::seen_every`] seconds.
+//! digests. Sessions slide: each use pushes `expires` out, up to
+//! [`PortalConfig::session_max_days`] after the family's first sign-in, and
+//! `last_seen` reaches the disk at most every [`PortalConfig::seen_every`] seconds.
 
 use crate::auth::{ANON_PREFIX, Account, Auth, Challenge, Cred, CredKind, Credential, EmailTok, Owned, ProjectTok, Session, SshTok, Visibility, hash, hash_bytes, new_account_id, random_b64url, random_bytes};
 use serde_json::{Value, json};
@@ -402,19 +403,32 @@ impl Auth {
         acct.auto = false;
         let ua: String = ua.chars().filter(|c| !c.is_control()).take(200).collect();
         let family = random_b64url(16).map_err(store)?;
-        db.sessions.insert(hash(&cookie), Session { account: account.into(), created: now, last_seen: now, expires: now + self.portal.session_days * 86400.0, ua, cred: cred.map(CredKind::key), proven: None, proven_cred: None, family, written: now });
+        db.sessions.insert(hash(&cookie), Session { account: account.into(), created: now, last_seen: now, expires: self.expiry(now, now), ua, cred: cred.map(CredKind::key), proven: None, proven_cred: None, family, issued: now, written: now });
         self.persist(&mut db).map_err(store)?;
         Ok(cookie)
     }
 
-    /// The account of a live session cookie; slides its expiry.
+    /// When a session seen at `now` expires: [`PortalConfig::session_days`] after `now`, but never
+    /// later than [`PortalConfig::session_max_days`] after its family began at `created` (review r23,
+    /// R23-03).
+    fn expiry(&self, created: f64, now: f64) -> f64 {
+        (now + self.portal.session_days * 86400.0).min(created + self.portal.session_max_days * 86400.0)
+    }
+
+    /// Is the session live at `now`: not expired, and its family within its absolute lifetime (a
+    /// session stored before review r23 may carry a later `expires`).
+    fn live(&self, s: &Session, now: f64) -> bool {
+        s.expires > now && now < s.created + self.portal.session_max_days * 86400.0
+    }
+
+    /// The account of a live session cookie; slides its expiry (up to the family's absolute end).
     pub fn session(&self, cookie: &str) -> Option<String> {
         let h = hash(cookie);
         let now = Self::now();
         {
             let db = self.db.read().unwrap();
             let s = db.sessions.get(&h)?;
-            if s.expires <= now || !db.accounts.contains_key(&s.account) {
+            if !self.live(s, now) || !db.accounts.contains_key(&s.account) {
                 return None;
             }
             if now - s.written < self.portal.seen_every {
@@ -422,10 +436,10 @@ impl Auth {
             }
         }
         let mut db = self.db.write().unwrap();
-        let days = self.portal.session_days;
         let s = db.sessions.get_mut(&h)?;
+        let expires = self.expiry(s.created, now);
         s.last_seen = now;
-        s.expires = now + days * 86400.0;
+        s.expires = expires;
         s.written = now;
         let account = s.account.clone();
         if let Err(e) = self.persist(&mut db) {
@@ -439,9 +453,17 @@ impl Auth {
     pub fn session_state(&self, cookie: &str) -> Option<(String, Option<String>, bool)> {
         let now = Self::now();
         let db = self.db.read().unwrap();
-        let s = db.sessions.get(&hash(cookie)).filter(|s| s.expires > now)?;
+        let s = db.sessions.get(&hash(cookie)).filter(|s| self.live(s, now))?;
         // the credential last proven in it (else the one that opened it)
         Some((s.account.clone(), s.proven_cred.clone().or_else(|| s.cred.clone()), now - s.proven.unwrap_or(s.created) < REAUTH_SECS))
+    }
+
+    /// Seconds the session behind a cookie stays fresh (a credential proven in it within
+    /// [`REAUTH_SECS`]); 0 when stale or unknown. The account page shows "Confirm it's you" only then.
+    pub fn fresh_for(&self, cookie: &str) -> f64 {
+        let now = Self::now();
+        let db = self.db.read().unwrap();
+        db.sessions.get(&hash(cookie)).filter(|s| self.live(s, now)).map_or(0.0, |s| (REAUTH_SECS - (now - s.proven.unwrap_or(s.created))).max(0.0))
     }
 
     /// A credential of the session's own account was just proven in it: the session gets a new
@@ -459,17 +481,46 @@ impl Auth {
         let now = Self::now();
         let mut db = self.db.write().unwrap();
         let old_hash = hash(cookie);
-        let Some(mut old) = db.sessions.remove(&old_hash).filter(|s| s.expires > now) else { return Ok(None) };
+        let Some(mut old) = db.sessions.get(&old_hash).filter(|s| self.live(s, now)).cloned() else { return Ok(None) };
+        db.sessions.remove(&old_hash);
         if old.family.is_empty() {
             old.family = fresh_family;
         }
         let ua: String = ua.chars().filter(|c| !c.is_control()).take(200).collect();
+        // bounded: past [`MAX_RETIRED`], the oldest is forgotten (it could only have signed its
+        // family out; review r23, R23-06)
+        if db.retired.len() >= MAX_RETIRED {
+            db.retired.retain(|_, r| r.expires > now);
+        }
+        while db.retired.len() >= MAX_RETIRED {
+            let Some(oldest) = db.retired.iter().min_by(|a, b| a.1.expires.total_cmp(&b.1.expires)).map(|(k, _)| k.clone()) else { break };
+            db.retired.remove(&oldest);
+        }
         db.retired.insert(old_hash, crate::auth::Retired { account: old.account.clone(), family: old.family.clone(), expires: now + RETIRED_SECS });
-        db.sessions.insert(hash(&new), Session { last_seen: now, expires: now + self.portal.session_days * 86400.0, ua, proven: Some(now), proven_cred: Some(cred.key()), written: now, ..old });
+        let expires = self.expiry(old.created, now);
+        db.sessions.insert(hash(&new), Session { last_seen: now, expires, ua, proven: Some(now), proven_cred: Some(cred.key()), issued: now, written: now, ..old });
         if let Err(e) = self.persist(&mut db) {
             tracing::warn!("auth store (session rotation kept in memory): {e}");
         }
         Ok(Some(new))
+    }
+
+    /// Should the response send this cookie to the browser again, and with which `Max-Age`
+    /// (seconds)? Only the family's live cookie (a retired or unknown one never: it would put a dead
+    /// cookie back over a newer one, review r22, R22-03), at most once per
+    /// [`PortalConfig::cookie_refresh`]; the age runs to the session's expiry, so never past the
+    /// family's absolute end (review r23, R23-03). The check and the mark are one write: of two
+    /// concurrent reads, one refreshes.
+    pub fn refresh_cookie(&self, cookie: &str) -> Option<u64> {
+        let now = Self::now();
+        let mut db = self.db.write().unwrap();
+        let max = self.portal.session_max_days * 86400.0;
+        let s = db.sessions.get_mut(&hash(cookie))?;
+        if s.expires <= now || now >= s.created + max || now - s.issued < self.portal.cookie_refresh {
+            return None;
+        }
+        s.issued = now;
+        Some((s.expires.min(s.created + max) - now).max(0.0) as u64)
     }
 
     /// End every session of a family (one cookie at a time is live in it; a session stored before
@@ -494,20 +545,24 @@ impl Auth {
 
     /// Sign out the session behind a cookie, with its family: the cookie may have been rotated
     /// a moment ago (a sign-out in flight; the cookie is then retired, [`RETIRED_SECS`]), and the
-    /// session it became ends too (review r22, R22-03). The account's projects' epoch moves (every
-    /// signed URL for them dies, review r14-07).
+    /// session it became ends too (review r22, R22-03). With the live cookie, the account's
+    /// projects' epoch moves (every signed URL for them dies, review r14-07); with a retired one it
+    /// does not: a stolen copy of a cookie rotated a moment ago signs that family out, and does not
+    /// void the URLs the owner minted on other devices (review r23, R23-06).
     pub fn end_session(&self, cookie: &str) -> Result<(), AccountError> {
         let now = Self::now();
         let mut db = self.db.write().unwrap();
         let h = hash(cookie);
         let found = match db.sessions.get(&h) {
-            Some(s) => Some((s.account.clone(), s.family.clone())),
-            None => db.retired.get(&h).filter(|r| r.expires > now).map(|r| (r.account.clone(), r.family.clone())),
+            Some(s) => Some((s.account.clone(), s.family.clone(), true)),
+            None => db.retired.get(&h).filter(|r| r.expires > now).map(|r| (r.account.clone(), r.family.clone(), false)),
         };
         db.retired.remove(&h);
-        if let Some((account, family)) = found {
+        if let Some((account, family, live)) = found {
             Self::end_family(&mut db, &account, &family, &h);
-            Self::bump_account_epochs(&db, &account);
+            if live {
+                Self::bump_account_epochs(&db, &account);
+            }
             self.persist(&mut db).map_err(store)?;
         }
         Ok(())
@@ -878,8 +933,13 @@ pub const REAUTH_SECS: f64 = 600.0;
 
 /// How long a cookie retired by a session rotation still ends its family when a sign-out is sent
 /// with it (a request that was in flight when the session rotated; review r22, R22-03). Short, as a
-/// stolen copy of the old cookie can do this much too: sign the owner out, nothing more.
+/// stolen copy of the old cookie can do this much too: sign that family out, nothing more (it does
+/// not move the account's signed-URL epoch; review r23, R23-06).
 pub const RETIRED_SECS: f64 = 300.0;
+
+/// Retired cookies kept at most (memory only, about 200 B each); past this the oldest is forgotten
+/// (review r23, R23-06).
+pub const MAX_RETIRED: usize = 10_000;
 
 /// Seconds a released handle (changed or its account deleted) is kept from others.
 pub const HANDLE_COOLDOWN: f64 = 30.0 * 86400.0;
@@ -1319,6 +1379,98 @@ mod tests {
         assert_eq!(crate::files::epoch("ep-lab"), before + 1);
     }
 
+
+    #[test]
+    fn review_r23_retired_cookies_sign_out_and_are_bounded() {
+        // R23-06: a sign-out with a cookie retired a moment ago ends that family only; the
+        // account's signed URLs (its projects' epoch) stay. The live cookie's sign-out voids them
+        let a = Auth::memory(AuthConfig::default());
+        let e = email("r23@x.org");
+        let me = a.sign_in(None, e.clone()).unwrap().account;
+        a.create_project(&me, "r23-ep-lab", Visibility::Private, false).unwrap();
+        let c1 = a.new_session_with(&me, "", Some(&e)).unwrap();
+        let c2 = a.rotate_session(&c1, "", &e).unwrap().unwrap();
+        let before = crate::files::epoch("r23-ep-lab");
+        a.end_session(&c1).unwrap();
+        assert!(a.session(&c2).is_none(), "the retired cookie still ends its family");
+        assert_eq!(crate::files::epoch("r23-ep-lab"), before, "but no signed URL dies");
+        let d = a.new_session_with(&me, "", Some(&e)).unwrap();
+        a.end_session(&d).unwrap();
+        assert_eq!(crate::files::epoch("r23-ep-lab"), before + 1, "the live cookie's sign-out voids them");
+        // the map is capped: the oldest entry goes
+        let now = Auth::now();
+        {
+            let mut db = a.db.write().unwrap();
+            db.retired.clear();
+            for i in 0..MAX_RETIRED {
+                db.retired.insert(format!("h{i}"), crate::auth::Retired { account: me.clone(), family: format!("f{i}"), expires: now + 100.0 + i as f64 });
+            }
+        }
+        let s1 = a.new_session_with(&me, "", Some(&e)).unwrap();
+        let s2 = a.rotate_session(&s1, "", &e).unwrap().unwrap();
+        let db = a.db.read().unwrap();
+        assert_eq!(db.retired.len(), MAX_RETIRED);
+        assert!(!db.retired.contains_key("h0") && db.retired.contains_key("h1"), "the oldest was evicted");
+        assert!(db.retired.contains_key(&hash(&s1)) && db.sessions.contains_key(&hash(&s2)));
+    }
+
+    #[test]
+    fn review_r23_sessions_end_at_the_absolute_lifetime() {
+        // R23-03: a session slides while used, but its family ends `session_max_days` after its
+        // first sign-in (rotations keep the start), however active
+        let a = Auth::memory(AuthConfig::default());
+        let e = email("r23-abs@x.org");
+        let me = a.sign_in(None, e.clone()).unwrap().account;
+        let max = a.portal.session_max_days * 86400.0;
+        let c = a.new_session_with(&me, "", Some(&e)).unwrap();
+        // 89 days in, last seen a moment ago: the slide stops at the family's end
+        {
+            let mut db = a.db.write().unwrap();
+            let s = db.sessions.get_mut(&hash(&c)).unwrap();
+            s.created -= max - 86400.0;
+            s.written = 0.0;
+        }
+        assert!(a.session(&c).is_some());
+        let s = a.db.read().unwrap().sessions[&hash(&c)].clone();
+        assert!((s.expires - (s.created + max)).abs() < 1.0, "expires {} capped at created + max {}", s.expires, s.created + max);
+        // a rotation keeps the start, so the new cookie ends with the family
+        let r = a.rotate_session(&c, "", &e).unwrap().unwrap();
+        let s = a.db.read().unwrap().sessions[&hash(&r)].clone();
+        assert!(s.expires <= s.created + max + 1e-6);
+        assert_eq!(a.refresh_cookie(&r), None, "just issued: no refresh");
+        // past the end: nothing opens it, nothing rotates or refreshes it (also a session stored
+        // before r23 whose `expires` is later)
+        {
+            let mut db = a.db.write().unwrap();
+            let s = db.sessions.get_mut(&hash(&r)).unwrap();
+            s.created -= 2.0 * 86400.0;
+            s.expires = Auth::now() + 20.0 * 86400.0;
+            s.issued = 0.0;
+        }
+        assert!(a.session(&r).is_none() && a.session_state(&r).is_none());
+        assert_eq!(a.rotate_session(&r, "", &e).unwrap(), None);
+        assert_eq!(a.refresh_cookie(&r), None);
+    }
+
+    #[test]
+    fn review_r23_cookie_refresh_is_once_per_window_and_live_cookies_only() {
+        // R23-03: the refresh re-sends only the family's live cookie, at most once per window, with
+        // an age that ends at the session's expiry
+        let a = Auth::memory(AuthConfig::default()).with_portal(PortalConfig { cookie_refresh: 60.0, ..PortalConfig::default() });
+        let e = email("r23-ref@x.org");
+        let me = a.sign_in(None, e.clone()).unwrap().account;
+        let c = a.new_session_with(&me, "", Some(&e)).unwrap();
+        assert_eq!(a.refresh_cookie(&c), None, "issued just now");
+        a.db.write().unwrap().sessions.get_mut(&hash(&c)).unwrap().issued -= 61.0;
+        let age = a.refresh_cookie(&c).expect("a day later: refreshed");
+        assert!(age > 29 * 86400 && age <= 30 * 86400, "{age}");
+        assert_eq!(a.refresh_cookie(&c), None, "of two reads, one refreshes");
+        a.db.write().unwrap().sessions.get_mut(&hash(&c)).unwrap().issued -= 61.0;
+        let n = a.rotate_session(&c, "", &e).unwrap().unwrap();
+        assert_eq!(a.refresh_cookie(&c), None, "a retired cookie is never sent again");
+        assert_eq!(a.refresh_cookie(&n), None, "the new cookie was just issued");
+        assert_eq!(a.refresh_cookie("never-issued-cookie-value-000000000000000000"), None);
+    }
 
     // docs/design/obs-external-identity.md §3, §4.1: the key is (issuer, subject); the display
     // name and any email play no part; old stores (no notices, no external kinds) load.

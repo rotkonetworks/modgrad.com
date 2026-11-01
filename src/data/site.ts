@@ -1,13 +1,17 @@
-import { siteCopy } from "@/data/copy";
+import { repos, siteCopy } from "@/data/copy";
 
 export const site = {
   name: "modgrad",
   tagline: siteCopy.tagline,
   description: siteCopy.description,
   url: "https://modgrad.com",
-  repo: "https://github.com/rotkonetworks/modgrad",
+  /** the Rust SDK */
+  repo: repos.sdk,
   discussions: "https://github.com/rotkonetworks/modgrad/discussions",
-  issues: "https://github.com/rotkonetworks/modgrad/issues",
+  issues: repos.sdkIssues,
+  /** the tracker (app.modgrad.com) and this site */
+  trackerRepo: repos.tracker,
+  trackerIssues: repos.trackerIssues,
   org: "Rotko Networks",
 } as const;
 

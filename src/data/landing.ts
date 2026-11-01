@@ -4,9 +4,18 @@
 // quickstart must work against the live app as written (checked 2026-11-02 with the
 // unmodified wandb package).
 
+import { repos } from "./copy";
+
 export const hero = {
   h1: "Track your training runs. No signup to start.",
-  sub: "Keep the wandb package you already use and point it here. Run your script, open the board, watch it live. Source on GitHub, running on our own servers.",
+  sub: "Keep the wandb package you already use and point it here. Run your script, open the board, watch it live.",
+  // rendered after `sub`, with `link` linked to the tracker's repository
+  source: {
+    pre: "Running on our own servers; ",
+    link: "the source is on GitHub",
+    href: repos.tracker,
+    post: " (the published branch trails the live build).",
+  },
   stepGet: "1. Press Start tracking. You get a board and a token, no account.",
   stepRun: "2. Copy the token, and the project name from the board's address (#project=anon-…), into the lines below. Then run your wandb script. It needs no code changes, unless it passes project= to wandb.init(); then drop that argument.",
   run: `export WANDB_BASE_URL=https://app.modgrad.com
@@ -28,7 +37,7 @@ export const sections = {
     h2: "No account to start.",
     body: [
       "A project needs no account. You get a token that can write to it and a board link anyone you send it to can watch.",
-      "Its token works for 30 days from when it was made. To keep logging after that, sign in, claim the project and make a new token; a claimed project is yours to keep, private or public. An unclaimed project is deleted after 30 days without new data.",
+      "The token works for 30 days from when it was made. To keep logging after that, sign in, claim the project and make a new token; a claimed project is yours to keep, private or public. An unclaimed project is deleted after 30 days without new data.",
     ],
   },
   browser: {
@@ -42,12 +51,13 @@ export const sections = {
   works: {
     id: "works-with",
     h2: "Works with what you have.",
+    // [term, description, docs page the term links to]
     items: [
-      ["The W&B SDK", "The unmodified wandb package, conformance-tested against its client. A modgrad package with the same API is coming to PyPI."],
-      ["Plain HTTP", "A small JSON API. Log from curl, from Rust, from anything."],
-      ["An SSH pipe", "python train.py 2>&1 | ssh ssh.modgrad.com. No signup: your SSH key is your identity, and the same key always lands in the same project, which is kept."],
-      ["MCP for agents", "An endpoint where an agent can read your runs and analyse them."],
-      ["The modgrad Rust SDK", "Our own Rust training runs feed into it through an internal log feeder; a native logger for SDK users is next. The neuron summaries described below will come from the SDK."],
+      ["The W&B SDK", "The unmodified wandb package, conformance-tested against its client. A modgrad package with the same API is coming to PyPI.", "/docs/quickstart"],
+      ["Plain HTTP", "A small JSON API. Log from curl, from Rust, from anything.", "/docs/http-api"],
+      ["An SSH pipe", "python train.py 2>&1 | ssh ssh.modgrad.com. No signup: your SSH key is your identity, and the same key always lands in the same project, which is kept.", "/docs/ssh"],
+      ["MCP for agents", "An endpoint where an agent can read your runs and analyse them.", "/docs/mcp"],
+      ["The modgrad Rust SDK", "Print \"step N: loss X\" lines and pipe them over SSH, or post JSON rows (see Log to modgrad from Rust). A native logger is next, and the neuron summaries described below will come from it.", "/docs/log-from-rust"],
     ],
   },
   neurons: {
@@ -55,7 +65,7 @@ export const sections = {
     h2: "Next: watch the neurons, not just the loss.",
     body: [
       "Trackers show you scalars. Interpretability tools study a finished model. We are building the view in between: at each checkpoint, every unit's strongest inputs up and down, how its activations are spread, and who reads it, so you can follow one neuron through training.",
-      "The same summaries give early warnings any run can use: one unit swallowing the signal, units going dead, a layer collapsing to a few directions. They are computed in your training process (about 3% of a forward pass on our CTM runs), and raw activations never leave it.",
+      "The same summaries give early warnings any run can use: one unit swallowing the signal, units going dead, a layer collapsing to a few directions. They are computed in your training process (the first version of the collector cost about 2% of a forward pass on our CTM runs; the full set of summaries has not been timed yet), and raw activations never leave it.",
       "This is in progress, not in the app yet. The summary format and the health metrics are built in the SDK, not yet released; the view comes next.",
     ],
   },
@@ -76,14 +86,18 @@ export const sections = {
       ["The Continuous Thought Machine", "/docs/continuous-thought-machine"],
       ["The Rust crates", "/docs/crates"],
       ["Watch a small brain think, in your browser", "/play"],
+      ["Results, verdicts included", "/research/results"],
     ],
+    // the SDK's repository (the tracker's is linked from the hero and the status card)
+    source: ["SDK source on GitHub", repos.sdk],
   },
   status: {
     id: "status",
     h2: "Status: early beta.",
     body: [
       "Passkeys, SSH keys and zafu sign-in work. Email sign-in is off for now, and Hugging Face and GitHub sign-in are coming soon.",
-      "It runs on Rotko Networks' own servers, hardened, and has been through repeated rounds of adversarial security review. It is still early: expect rough edges, and tell us about them on GitHub.",
+      "It runs on Rotko Networks' own servers, hardened, and has been through repeated rounds of adversarial security review. It is still early: expect rough edges, and tell us about them.",
     ],
+    issues: ["Report an issue on GitHub", repos.trackerIssues],
   },
 } as const;

@@ -28,7 +28,8 @@ const cols: { title: string; links: Link[] }[] = [
   {
     title: "Project",
     links: [
-      { label: "GitHub", href: site.repo, ext: true },
+      { label: "Tracker source", href: site.trackerRepo, ext: true },
+      { label: "SDK source", href: site.repo, ext: true },
       { label: "Discussions", href: site.discussions, ext: true },
       { label: "Contact", href: "/contact" },
     ],
@@ -46,7 +47,7 @@ export default function Footer() {
               <span class="text-[1.02rem] font-600">modgrad</span>
             </A>
             <p class="text-dim text-sm max-w-[30ch] leading-relaxed">
-              See inside your training runs. Experiment tracking, a Rust SDK, and the research we
+              Track your training runs. Experiment tracking, a Rust SDK, and the research we
               watch with them.
             </p>
           </div>
@@ -81,8 +82,13 @@ export default function Footer() {
         <div class="flex flex-col sm:flex-row justify-between gap-3 text-xs text-mute font-mono">
           <span>
             © {site.org} ·{" "}
+            source on GitHub:{" "}
+            <a href={site.trackerRepo} target="_blank" rel="noopener" class="hover:text-base transition-colors">
+              tracker
+            </a>{" "}
+            ·{" "}
             <a href={site.repo} target="_blank" rel="noopener" class="hover:text-base transition-colors">
-              source on GitHub
+              SDK
             </a>
           </span>
         </div>

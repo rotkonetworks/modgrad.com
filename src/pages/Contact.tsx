@@ -132,12 +132,12 @@ export default function Contact() {
             <div class="eyebrow mb-3">Found a bug?</div>
             <h2 class="text-lg mb-2">File an issue</h2>
             <p class="text-sm text-dim leading-relaxed mb-4">
-              Bug reports and feature requests live on the issue tracker, next to the
-              source.
+              Bug reports and feature requests live on the issue trackers, next to the
+              source: one for the app at app.modgrad.com, one for the Rust SDK.
             </p>
             <div class="flex gap-2">
-              <a href={site.issues} target="_blank" rel="noopener" class="btn btn-ghost flex-1 justify-center">Issues ↗</a>
-              <a href={site.repo} target="_blank" rel="noopener" class="btn btn-ghost flex-1 justify-center">Source ↗</a>
+              <a href={site.trackerIssues} target="_blank" rel="noopener" class="btn btn-ghost flex-1 justify-center">App issues ↗</a>
+              <a href={site.issues} target="_blank" rel="noopener" class="btn btn-ghost flex-1 justify-center">SDK issues ↗</a>
             </div>
           </div>
         </div>

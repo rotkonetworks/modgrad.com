@@ -1,7 +1,7 @@
 import { A } from "@solidjs/router";
 import { For } from "solid-js";
 import CopyCode from "@/components/CopyCode";
-import { appUrl, site } from "@/data/site";
+import { appUrl } from "@/data/site";
 import { hero, sections } from "@/data/landing";
 import { useDocMeta } from "@/lib/meta";
 
@@ -22,7 +22,13 @@ export default function Home() {
               <h1 id="hero-h" class="text-[clamp(2.3rem,5.6vw,3.9rem)] leading-[1.06] font-650 tracking-[-0.03em]">
                 {hero.h1}
               </h1>
-              <p class="mt-6 text-[1.14rem] text-dim max-w-[44ch] leading-relaxed">{hero.sub}</p>
+              <p class="mt-6 text-[1.14rem] text-dim max-w-[44ch] leading-relaxed">
+                {hero.sub} {hero.source.pre}
+                <a href={hero.source.href} target="_blank" rel="noopener" class="underline underline-offset-4">
+                  {hero.source.link}
+                </a>
+                {hero.source.post}
+              </p>
               <div class="mt-8 flex flex-wrap gap-3">
                 <a href={hero.primaryHref} rel="external" class="btn btn-primary">{hero.primary} ↗</a>
                 <a href={appUrl} rel="external" class="btn btn-ghost">{hero.secondary} ↗</a>
@@ -75,9 +81,11 @@ export default function Home() {
         <h2 id={s.works.id} class={h2}>{s.works.h2}</h2>
         <dl class="mt-6 border-t border-line">
           <For each={s.works.items}>
-            {([term, desc]) => (
+            {([term, desc, href]) => (
               <div class="py-4 border-b border-line grid sm:grid-cols-[12rem_1fr] gap-x-6 gap-y-1 items-baseline">
-                <dt class="text-[1.02rem] font-600">{term}</dt>
+                <dt class="text-[1.02rem] font-600">
+                  <A href={href} class="underline underline-offset-4 hover:text-accent">{term}</A>
+                </dt>
                 <dd class="text-dim leading-relaxed max-w-[60ch]">{desc}</dd>
               </div>
             )}
@@ -116,8 +124,8 @@ export default function Home() {
             )}
           </For>
           <li>
-            <a href={site.repo} target="_blank" rel="noopener" class="text-accent underline underline-offset-4">
-              Source on GitHub ↗
+            <a href={s.research.source[1]} target="_blank" rel="noopener" class="text-accent underline underline-offset-4">
+              {s.research.source[0]} ↗
             </a>
           </li>
         </ul>
@@ -129,6 +137,11 @@ export default function Home() {
           <h2 id={s.status.id} class="text-[1.3rem] tracking-[-0.02em]">{s.status.h2}</h2>
           <div class="mt-3 flex flex-col gap-3">
             <For each={s.status.body}>{(t) => <p class="text-dim leading-relaxed max-w-[70ch]">{t}</p>}</For>
+            <p>
+              <a href={s.status.issues[1]} target="_blank" rel="noopener" class="text-accent underline underline-offset-4">
+                {s.status.issues[0]} ↗
+              </a>
+            </p>
           </div>
         </div>
       </section>

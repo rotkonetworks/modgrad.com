@@ -41,3 +41,5 @@ with HTTP 413.
 Claimed and account-owned projects, and SSH keys' projects, are kept until you
 delete them. Anonymous projects are deleted 30 days after their last write; see
 [projects](/docs/projects#anonymous-projects).
+
+Training in Rust? [The Rust SDK →](/docs/sdk)

@@ -52,19 +52,22 @@ const DEFAULT_DESC = siteCopy.description;
 const h = esc;
 const p = (t: string) => `<p>${h(t)}</p>`;
 const homeBody =
-  `<main data-prerender><h1>${h(hero.h1)}</h1><p>${h(hero.sub)}</p>` +
+  `<main data-prerender><h1>${h(hero.h1)}</h1>` +
+  `<p>${h(hero.sub)} ${h(hero.source.pre)}<a href="${hero.source.href}">${h(hero.source.link)}</a>${h(hero.source.post)}</p>` +
   `<p>${h(hero.stepGet)} <a href="${hero.primaryHref}">${h(hero.primary)}</a></p>` +
   `<p>${h(hero.stepRun)}</p><pre><code>${h(hero.run)}</code></pre><p>${h(hero.note)}</p>` +
   `<figure><img src="${hero.shot}" alt="${h(hero.shotAlt)}" width="1400" height="860"><figcaption>${h(hero.shotCaption)}</figcaption></figure>` +
   `<p><a href="${process.env.VITE_APP_URL || "https://app.modgrad.com"}/">${h(hero.secondary)}</a></p>` +
   `<h2>${h(sec.noAccount.h2)}</h2>${sec.noAccount.body.map(p).join("")}` +
   `<h2>${h(sec.browser.h2)}</h2>${sec.browser.body.map(p).join("")}` +
-  `<h2>${h(sec.works.h2)}</h2><ul>${sec.works.items.map(([a, b]) => `<li><strong>${h(a)}</strong> ${h(b)}</li>`).join("")}</ul>` +
+  `<h2>${h(sec.works.h2)}</h2><ul>${sec.works.items.map(([a, b, c]) => `<li><strong><a href="${c}">${h(a)}</a></strong> ${h(b)}</li>`).join("")}</ul>` +
   `<h2>${h(sec.neurons.h2)}</h2>${sec.neurons.body.map(p).join("")}` +
   `<h2>${h(sec.pricing.h2)}</h2>${sec.pricing.body.map(p).join("")}` +
   `<h2>${h(sec.research.h2)}</h2>${sec.research.body.map(p).join("")}` +
-  `<ul>${sec.research.links.map(([a, b]) => `<li><a href="${b}">${h(a)}</a></li>`).join("")}</ul>` +
-  `<h2>${h(sec.status.h2)}</h2>${sec.status.body.map(p).join("")}</main>`;
+  `<ul>${sec.research.links.map(([a, b]) => `<li><a href="${b}">${h(a)}</a></li>`).join("")}` +
+  `<li><a href="${sec.research.source[1]}">${h(sec.research.source[0])}</a></li></ul>` +
+  `<h2>${h(sec.status.h2)}</h2>${sec.status.body.map(p).join("")}` +
+  `<p><a href="${sec.status.issues[1]}">${h(sec.status.issues[0])}</a></p></main>`;
 emit("/", variant(siteCopy.title, DEFAULT_DESC, "/").replace('<div id="app"></div>', `<div id="app">${homeBody}</div>`));
 
 // play — interactive demo

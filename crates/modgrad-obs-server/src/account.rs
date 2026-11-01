@@ -839,16 +839,18 @@ impl Auth {
         Ok(d)
     }
 
-    /// What Explore may list, under one read of the store: owned projects that are public, whose
-    /// owner account exists and has signed in on the web (not an SSH key's automatic account), and
-    /// whose name is not an anonymous one (`anon-…`: an SSH key's project starts public, and an
-    /// anonymous board is listed only by its URL, as `/api/index` does). Each as (name, owner's
+    /// What Explore may list, under one read of the store: owned projects that are public and whose
+    /// owner account exists and has signed in on the web (not an SSH key's automatic account). A
+    /// claimed `anon-…` project counts once its owner made it public (claiming makes it private); an
+    /// unclaimed one is not owned and never listed. An SSH key's project is never listed, whoever
+    /// holds the key now: it starts public without anyone choosing that. Each as (name, owner's
     /// handle, description); never the owner's account id.
     pub fn explore_projects(&self) -> Vec<(String, Option<String>, Option<String>)> {
         let db = self.db.read().unwrap();
+        let ssh: std::collections::HashSet<&String> = db.ssh_keys.values().collect();
         db.owned
             .iter()
-            .filter(|(name, o)| o.visibility == Visibility::Public && !name.starts_with(ANON_PREFIX))
+            .filter(|(name, o)| o.visibility == Visibility::Public && !ssh.contains(name))
             .filter_map(|(name, o)| {
                 let a = db.accounts.get(&o.owner).filter(|a| !a.auto)?;
                 Some((name.clone(), a.handle.clone(), o.description.clone()))
@@ -1180,6 +1182,22 @@ mod tests {
         let j = a.sign_in(None, ssh("SHA256:j")).unwrap().account;
         a.new_session(&j, "").unwrap();
         assert_eq!(a.sign_in(Some(&me), ssh("SHA256:j")), Err(AccountError::CredTaken));
+    }
+
+    /// Explore: an SSH key's project (public from its first connect) is never listed, neither while its
+    /// account is automatic nor once the key is in a web account; a web account's public project is.
+    #[test]
+    fn explore_skips_ssh_key_projects() {
+        let a = Auth::memory(AuthConfig::default());
+        let names = |a: &Auth| a.explore_projects().into_iter().map(|(n, _, _)| n).collect::<Vec<_>>();
+        let (project, _) = a.ssh_key_project_with("SHA256:k", Some("ssh-ed25519 AAAA k")).unwrap();
+        assert_eq!(a.owned(&project).unwrap().visibility, Visibility::Public);
+        assert!(names(&a).is_empty(), "an automatic account's project");
+        let me = a.sign_in(None, email("me@x.org")).unwrap().account;
+        a.sign_in(Some(&me), ssh("SHA256:k")).unwrap();
+        assert_eq!(a.owned(&project).unwrap().owner, me);
+        a.create_project(&me, "web-lab", Visibility::Public, false).unwrap();
+        assert_eq!(names(&a), ["web-lab"], "the key's project stays out once the key is in a web account");
     }
 
     #[test]

@@ -233,7 +233,8 @@ Accounts (sign in on the web)
                                    projects: [{project, owner (handle | null), description, runs, last_unix,
                                    run (the newest), metrics (≤8 names), series: {key, step, value} (≤64 points
                                    of a loss-like metric of the newest run) | null}]}. Owned public projects
-                                   with runs only: never private, unowned or anon-… ones. Cached up to 60 s.
+                                   with runs only (a claimed anon-… one once made public): never private,
+                                   unclaimed or an SSH key's project. Cached up to 60 s.
                                    Access-Control-Allow-Origin: https://modgrad.com (this route alone)
   POST   /api/v1/me/projects       {"name", "visibility"?: "private"|"public"} -> 201; 409 name_taken; 400 bad_name
                                    name: 3-40 of a-z 0-9 '-', not anon-…, not reserved

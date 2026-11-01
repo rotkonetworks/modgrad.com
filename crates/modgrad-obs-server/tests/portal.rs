@@ -1300,16 +1300,22 @@ async fn explore_lists_public_boards_only() {
     assert!(mine["projects"].as_array().unwrap().iter().any(|p| p["description"] == "Small <b>CTM</b> runs"));
     let (_, _, prof) = call(&t, "GET", "/api/v1/u/ada", Req::default(), Value::Null).await;
     assert_eq!(prof["projects"][0]["description"], "Small <b>CTM</b> runs");
-    // an anonymous project claimed and made public stays out of Explore (an anon-… name is listed only by
-    // its URL; an SSH key's project has such a name and starts public), though the owner's profile lists it
+    // an anonymous board claimed and then made public by its owner shows (claiming made it private)
     let (c, _, v) = call(&t, "POST", "/api/v1/me/claim", me.clone(), json!({ "project": anon_name, "token": anon["token"] })).await;
     assert_eq!(c, StatusCode::OK, "{v}");
+    let (_, _, text) = get("/api/v1/explore").await;
+    assert!(!text.contains(&anon_name), "claimed, still private: {text}");
     let (c, _, _) = call(&t, "PATCH", &format!("/api/v1/me/projects/{anon_name}"), me.clone(), json!({ "visibility": "public" })).await;
     assert_eq!(c, StatusCode::OK);
+    let (_, _, v) = get("/api/v1/explore").await;
+    let v: Value = serde_json::from_str(&v).unwrap();
+    let card = v["projects"].as_array().unwrap().iter().find(|p| p["project"] == anon_name.as_str()).unwrap_or_else(|| panic!("claimed and public: {v}"));
+    assert_eq!(card["owner"], "ada");
+    // a second, unclaimed anonymous board with data stays out (it is not owned, cached or not)
+    let (_, _, anon2) = call(&t, "POST", "/api/v1/projects", Req { no_origin: true, ..Default::default() }, Value::Null).await;
+    log(anon2["token"].as_str().unwrap().to_string(), rows.clone()).await;
     let (_, _, text) = get("/api/v1/explore").await;
-    assert!(!text.contains(&anon_name), "{text}");
-    let (_, _, prof) = call(&t, "GET", "/api/v1/u/ada", Req::default(), Value::Null).await;
-    assert!(prof.to_string().contains(&anon_name), "{prof}");
+    assert!(!text.contains(anon2["project"].as_str().unwrap()), "unclaimed: {text}");
     // a stale session changes neither
     t.auth.backdate_session(&ada, 3600.0);
     let (c, _, e) = call(&t, "PATCH", "/api/v1/me/projects/open-lab", me.clone(), json!({ "description": "stale" })).await;

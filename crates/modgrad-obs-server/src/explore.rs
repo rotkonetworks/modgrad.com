@@ -7,8 +7,9 @@
 //! summary) never passes through, and neither does the owner's account id.
 //!
 //! Which projects: those [`crate::auth::Auth::explore_projects`] gives (owned, public, an owner
-//! that signed in on the web, not an `anon-…` name) that have at least one run. Never a private
-//! project, an unowned one or an anonymous one.
+//! that signed in on the web, not an SSH key's project) that have at least one run. Never a
+//! private project, an unowned one (an unclaimed `anon-…` board included) or an SSH key's project;
+//! a claimed `anon-…` board shows once its owner makes it public.
 //!
 //! Cost (the bounded-read patterns of reviews r3b, r11-r15):
 //! * The response does not depend on who asks (no cookie or token is read), so it is cached.

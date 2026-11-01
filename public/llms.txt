@@ -1,6 +1,6 @@
 # modgrad
 
-> Track your training runs. Experiment tracking at https://app.modgrad.com: the unmodified wandb package logs to it, no signup to start. Get a token with `curl -s -X POST https://app.modgrad.com/api/v1/projects`, then run your script with WANDB_BASE_URL=https://app.modgrad.com WANDB_API_KEY=<token> WANDB_PROJECT=<project> (the `project` field of the reply). Early beta, by Rotko Networks; the tracker's source and the Rust SDK's are on GitHub (see Links).
+> Track your training runs. Experiment tracking at https://app.modgrad.com: the unmodified wandb package logs to it, no signup to start. Get a token with `curl -s -X POST https://app.modgrad.com/api/v1/projects`, then run your script with WANDB_BASE_URL=https://app.modgrad.com WANDB_API_KEY=<token> WANDB_PROJECT=<project> (the `project` field of the reply). Early beta, by Rotko Networks; the Rust SDK's source and an older version of the tracker's are on GitHub (see Links).
 
 ## Track runs
 - [Quickstart](https://modgrad.com/docs/quickstart): a project token with one curl, then the unmodified wandb package
@@ -23,7 +23,7 @@
 - [Results](https://modgrad.com/research/results): dated log of pre-registered results with their verdicts
 
 ## Links
-- [Tracker source on GitHub](https://github.com/rotkonetworks/modgrad.com) (the published branch trails the live build)
+- [Tracker source on GitHub](https://github.com/rotkonetworks/modgrad.com) (the published branch predates the live build: last updated 2026-10-13; the W&B support is not in it yet)
 - [Tracker issues](https://github.com/rotkonetworks/modgrad.com/issues)
 - [Rust SDK source on GitHub](https://github.com/rotkonetworks/modgrad)
 - [Discussions](https://github.com/rotkonetworks/modgrad/discussions)

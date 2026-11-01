@@ -14,7 +14,7 @@ export const hero = {
     pre: "Running on our own servers; ",
     link: "the source is on GitHub",
     href: repos.tracker,
-    post: " (the published branch trails the live build).",
+    post: " (the published branch predates the live build: last updated 2026-10-13; the W&B support is not in it yet).",
   },
   stepGet: "1. Press Start tracking. You get a board and a token, no account.",
   stepRun: "2. Copy the token, and the project name from the board's address (#project=anon-…), into the lines below. Then run your wandb script. It needs no code changes, unless it passes project= to wandb.init(); then drop that argument.",
@@ -98,6 +98,13 @@ export const sections = {
       "Passkeys, SSH keys and zafu sign-in work. Email sign-in is off for now, and Hugging Face and GitHub sign-in are coming soon.",
       "It runs on Rotko Networks' own servers, hardened, and has been through repeated rounds of adversarial security review. It is still early: expect rough edges, and tell us about them.",
     ],
+    // the tracker's published source, and what it does not have yet
+    source: {
+      pre: "The ",
+      link: "tracker's source on GitHub",
+      href: repos.tracker,
+      post: " is behind the live build: its published branch was last updated 2026-10-13, and the W&B support is not in it yet.",
+    },
     issues: ["Report an issue on GitHub", repos.trackerIssues],
   },
 } as const;

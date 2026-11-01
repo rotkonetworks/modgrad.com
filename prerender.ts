@@ -67,6 +67,7 @@ const homeBody =
   `<ul>${sec.research.links.map(([a, b]) => `<li><a href="${b}">${h(a)}</a></li>`).join("")}` +
   `<li><a href="${sec.research.source[1]}">${h(sec.research.source[0])}</a></li></ul>` +
   `<h2>${h(sec.status.h2)}</h2>${sec.status.body.map(p).join("")}` +
+  `<p>${h(sec.status.source.pre)}<a href="${sec.status.source.href}">${h(sec.status.source.link)}</a>${h(sec.status.source.post)}</p>` +
   `<p><a href="${sec.status.issues[1]}">${h(sec.status.issues[0])}</a></p></main>`;
 emit("/", variant(siteCopy.title, DEFAULT_DESC, "/").replace('<div id="app"></div>', `<div id="app">${homeBody}</div>`));
 

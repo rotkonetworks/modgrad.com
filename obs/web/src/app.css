@@ -77,7 +77,14 @@ nav.tabs a.on { color: var(--ink); border-color: var(--frame); background: var(-
 @media (prefers-reduced-motion: reduce) { .live-badge.on::before { animation: none; } }
 .live-wait { border: 1px solid var(--frame); padding: 10px 12px; margin: 8px 0 12px; }
 .live-wait b { font-weight: 600; }
-.live-wait pre { font: 12px var(--mono); white-space: pre-wrap; word-break: break-all; margin: 4px 0 8px; padding: 6px 8px; border: 1px dashed var(--muted); }
+.live-wait > div, .live-wait details > div { margin: 2px 0; }
+.live-wait .copyline { margin: 4px 0 8px; }
+.live-wait .copyline code { white-space: pre-wrap; word-break: break-all; padding: 6px 8px; }
+.live-wait h3.wsub { font: 600 13px var(--mono); margin: 10px 0 2px; }
+.live-wait details.wother { margin: 6px 0 8px; }
+.live-wait details.wother summary { cursor: pointer; font-weight: 600; }
+.live-wait details.wother[open] summary { margin-bottom: 4px; }
+.live-wait .wboard { margin-top: 6px; }
 .live-wait .dim { color: var(--muted); font-size: 11px; }
 
 /* ------------------------------------------------------------ chart panels (RRD look, unchanged) */

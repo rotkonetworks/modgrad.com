@@ -1,9 +1,9 @@
 import { createEffect, onCleanup } from "solid-js";
+import { siteCopy } from "@/data/copy";
 
 const SITE = "https://modgrad.com";
-const DEFAULT_TITLE = "modgrad — a Rust SDK for composable brains";
-const DEFAULT_DESC =
-  "A Rust SDK for Continuous Thought Machines and multi-region brains: graph composition, bio-inspired learning, and GPU-resident training. No framework, no YAML.";
+const DEFAULT_TITLE = siteCopy.title;
+const DEFAULT_DESC = siteCopy.description;
 
 function setMeta(selector: string, attr: string, value: string) {
   let el = document.head.querySelector<HTMLElement>(selector);

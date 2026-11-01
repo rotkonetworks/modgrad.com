@@ -2,7 +2,7 @@
 title: The CTM
 section: Rust SDK
 order: 110
-description: How a Continuous Thought Machine works in modgrad-ctm. The per-tick loop, U-Net synapse, neuron-level memory, synchronization read-out, learned early exit, the loss, backpropagation through time, and the region graph behind the /play brain.
+description: How a Continuous Thought Machine works in modgrad-ctm. The per-tick loop, U-Net synapse, neuron-level memory, synchronization read-out, learned early exit, the loss, backpropagation through time, and the region graph.
 ---
 
 # The Continuous Thought Machine
@@ -97,7 +97,7 @@ Training unrolls all `T` ticks and computes gradients for every weight. Tests ch
 the backward pass against finite differences. Hot operations go through
 `modgrad-device`, so the same code runs on the CPU or a [GPU backend](/docs/compute-gpu).
 
-## The region graph and the /play brain
+## The region graph
 
 `modgrad_ctm::graph` wires CTMs into a directed graph of regions (`RegionalConfig`,
 `RegionalWeights`). Regions pass activations over learned linear connections, an
@@ -107,15 +107,11 @@ cortical regions of 32 neurons and four of 8, named input, attention, output, mo
 cerebellum, basal ganglia, insula and hippocampus. No test shows the regions take on
 those roles.
 
-The brain on [/play](/play) is an `eight_region_small` brain (cortex width 32),
-trained on 9×9 maze images and compiled to WebAssembly. It predicts a 20-step route
-from the image. On 200 random 9×9 mazes:
-
-| | |
-|---|---|
-| first step right | 199 / 200 |
-| steps matching the shortest route | 4.3 of 17.4 on average |
-| route correct to the goal | 0 / 200 |
+The brain that used to run on /play was an `eight_region_small` brain (cortex width
+32), trained on 9×9 maze images to predict a 20-step route. It got the first step right
+on 199 of 200 random mazes but the whole route on none. The
+[maze demo](/demos/maze) uses a different, single-block model: the spatial maze CTM
+from the [results](/research/results#mazes).
 
 A graph of blocks did no better than one block at matched parameters, so new work
 uses one block; see [results](/research/results).

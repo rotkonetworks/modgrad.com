@@ -42,7 +42,7 @@ higher ones, so you can take only the parts you need.
 | **modgrad-attribution** | gradient-based data attribution (per-sample influence ranking) |
 | **modgrad-substrate** | host observability: CPU frequency, throttle counters, thermal sensors |
 | **modgrad-prompts** | shared system and user prompts |
-| **modgrad-wasm** | WebAssembly bindings, the engine behind [/play](/play) |
+| **modgrad-wasm** | WebAssembly bindings, the engine the [maze demo](/demos/maze) runs on |
 | **sonotxt** | text-to-speech (Orpheus 3B + SNAC) on ROCm |
 | **anneal** | decentralized, verifiable DiffusionBlocks training (research) |
 

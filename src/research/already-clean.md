@@ -26,8 +26,8 @@ out, as recorded.
 **In short.** Six tests. One passed: a memory key learned for its readers beats
 designed ones (M3c). One is inconclusive: new facts land on units that already respond
 to the entity, but a made-up name does the same (T-offramp). Four came out NO. One of
-those moved 51 points in the essay's direction but missed its bar: a shared encoder
-mostly repairs a broken maze model (M-cmp2). The CTM as a memory key fell short of a
+those moved 51 points in the essay's direction but missed its bar: a shared encoder,
+with the freed budget spent on a wider core, mostly repairs a broken maze model (M-cmp2). The CTM as a memory key fell short of a
 plain MLP (M3d). And in two training runs, neurons did not measurably grow outward from
 what they already respond to (T-growth, T-growth2); what locality we found follows the
 phase of the game.
@@ -35,7 +35,8 @@ phase of the game.
 **What this is not.** Every test here is on small models, most of them young: chess
 CTMs with 128 neurons, maze models of about 27,000 parameters, memory encoders under
 half a million, and one 360M language model. The essay's
-claims are about large, well-trained networks. A NO here says our measure did not
+evidence comes from vision models from 92k parameters up to DINOv2, and from large
+language models, all trained on large data. A NO here says our measure did not
 find the effect at our scale. It does not refute the essay.
 
 ## The claims we took on
@@ -60,12 +61,16 @@ at the end.
 ## Architecture decides what looks messy
 
 **Test: M-cmp2.** In M-cmp, a flat-token CTM read a maze through a position table and
-walk-solved 2.7% of held-out 11×11 mazes. S2, a CTM spread over the pixel lattice
-with the same parameter count, solved 99.4%. 62% of the flat model's parameters were
-the position table. Under the essay's claim 6, that table is the problem: nothing it
-learns at one cell can be reused at another. M-cmp2 kept the flat core and replaced
-the table with a small convolutional encoder shared across positions (27,252
-parameters against S2's 27,522), on S2's exact mazes. **Bar:** within 10 points of S2
+walk-solved 2.7% of held-out 11×11 mazes. Our spatial maze CTM (S2), a CTM spread
+over the pixel lattice with the same parameter count, solved 99.4%. (S2 marks the path
+square by square, an easier setup than the CTM paper's route written out as moves, and a
+DeepThinking-style recurrent network that is not a CTM also solves 11×11; S2's edge is
+on larger mazes. See [results](/research/results#mazes).) 62% of the flat
+model's parameters were the position table. Under the essay's architecture claim (our
+claim 6), that table is the problem: nothing it learns at one cell can be reused at
+another. M-cmp2 kept the flat-token design, replaced the table with a small
+convolutional encoder shared across positions, and spent the freed budget on a wider
+core (d_model 32 → 64): 27,252 parameters against S2's 27,522, on S2's exact mazes. **Bar:** within 10 points of S2
 at 11×11 (≥ 89.4%). **Prediction:** NO, about 20% YES.
 
 **Result: NO.** 53.5% at 11×11, 34.6% at 17×17 (3 seeds).
@@ -73,19 +78,22 @@ at 11×11 (≥ 89.4%). **Prediction:** NO, about 20% YES.
 ```figure maze
 **Figure 1.** Walk-solve on held-out mazes, mean of 3 seeds, dots are single seeds.
 S2 trained on 11×11 only; the larger sizes test transfer. Dashed: the M-cmp2 bar at
-11×11. S2's numbers are its recorded result, not re-run. Data:
+11×11. S2's numbers are its recorded result, not re-run, at its registered budget of
+4 ticks per side (44 to 132); at 160 ticks, the most tested, it reaches 93.4 (25×25) and
+81.4 (33×33). The 25×25 and 33×33 sets are mazes of any distance. Data:
 `maze_cmp.jsonl` and the `S2_WALK` constant in `maze_cmp.rs`.
 ```
 
-| walk-solve % | M-cmp (table) | M-cmp2 (shared) | S2 (spatial) |
+| walk-solve % | M-cmp (table) | M-cmp2 (shared) | S2 (spatial, 4 ticks per side) |
 |---|---|---|---|
 | 11×11 | 2.7 | 53.5 | 99.4 |
 | 17×17 | 0.3 | 34.6 | 96.6 |
 | 25×25 | 0.0 | 7.1 | 88.8 |
 | 33×33 | 0.0 | 3.6 | 76.6 |
 
-The position table was most of the collapse: +51 points from removing it, at the same
-budget, and the larger mazes now partly transfer. That is the essay's direction. It is
+Removing the table and widening the core with the freed budget gained +51 points at
+the same parameter budget, and the larger mazes now partly transfer; this test does not
+separate the two changes. That is the essay's direction. It is
 not the essay's size: one small core still has to carry a whole route, and its 87.5%
 per-move accuracy compounds over a walk. The NO is for this encoder at this
 budget.
@@ -108,27 +116,30 @@ boards is +0.32 to +0.49.
 
 Three caveats, all in the record:
 
-- **Part of the margin is storage layout, not learning.** The learned key keeps more
-  anchor boards per game than the raw-board store. Random codes with the same anchors
+- **Part of the margin is storage layout, not learning.** The learned key keeps codes
+  for more anchors per game (4 or 16) than the raw-board store keeps boards (1 or 4). Random codes with the same anchors
   gain +0.12 to +0.22 on their own. The effect of training alone is **+0.20 to +0.27**,
   still above the bar in every cell. That is the number to credit.
-- **It does not see what strong players see.** Strong human players tell real
-  positions from shuffled ones easily. The learned key is no better at that than raw
-  boards.
+- **It does not see what strong players see.** Strong players recall real positions
+  far better than shuffled ones; the learned key separates real from shuffled positions
+  no better than raw boards do.
 - **One training seed decided it.** A second seed, run after the verdict, agrees
   within 0.023.
 
 **Test: M3d.** Can the CTM itself be that key? Same training, a 4-tick CTM in place of
-the MLP. **Bar:** within 0.05 of the MLP on far cues. **Result: NO.** The CTM key beats
-raw boards and random codes, but is 0.075 to 0.122 below the MLP. Its tick-4 code
-beats its tick-1 code by a wide margin, but the code head was trained on tick 4 only,
-so that does not show that thinking helps.
+the MLP. One departure from the pre-registration, recorded with the result: the
+registered input embedding could not say where a piece is, so the CTM reads a
+per-(square, piece) embedding instead. **Bar:** within 0.05 of the MLP on far cues.
+**Result: NO.** The CTM key beats raw boards and random codes, but is 0.075 to 0.122
+below the MLP. Its tick-4 code beats its tick-1 code by a wide margin (claim 2,
+recorded YES), but the code head was trained on tick 4 only, so that does not show
+that thinking helps.
 
 ## Do neurons grow outward?
 
 This is the essay's central mechanism: a neuron starts with a broad idea and grows
 branches toward related inputs, and that growth is what we have been calling
-polysemanticity. Its strongest test is to watch it happen. We exported every neuron's
+polysemanticity. The most direct test is to watch it happen. We exported every neuron's
 top 64 inputs at 8 checkpoints during chess training (behaviour cloning of a greedy
 teacher, 128 neurons, the same held-out positions at every checkpoint).
 
@@ -140,8 +151,8 @@ the export was the teacher's move, so we compared move geometry. **Bar:** YES if
 of neurons pass, NO if ≤ 50%. **Prediction:** YES.
 
 **Result: NO, on the line.** 64 of 128 neurons pass (50.0%) on seed 0; 64 and 60 on
-seeds 1 and 2. Re-drawing the control with other seeds gives 63, 63 and 61, so the NO
-does not hinge on the draw. The direction is real: in about 90% of neurons the new
+seeds 1 and 2. Re-scoring seed 0 with other control draws, which is not part of the verdict, gives
+63, 63 and 61, so the NO does not hinge on the draw. The direction is consistent: in about 90% of neurons the new
 members sit closer to the neuron's own set than to the average other set. The size is
 small: 0.504 against 0.478, where any two moves score about 0.47.
 
@@ -179,19 +190,19 @@ What the two runs show together:
   checkpoint. In T-growth about 40 of 64 are replaced every 500 steps. In T-growth2 it
   falls from 46 to 26 per 6,000 steps but never stops. Within a single transition, only
   6 to 23% of neurons pass.
-- **Far above chance, far below the bar.** 40 to 50% of neurons pass where about 5%
+- **Far above chance, far below the bar.** 38 to 50% of neurons pass where about 5%
   would by chance. There is weak locality. It is not the growth the hypothesis needs.
 
 ```figure growth
-**Figure 3.** Three neurons of T-growth2 seed 0, picked by a rule fixed in the data
-script before any board was drawn: the run's sink coordinate, the neuron with the
-lowest p, and the neuron at the median p. Boards are the top 4 positions by
+**Figure 3.** Three neurons of T-growth2 seed 0, picked by a rule in the data script:
+the run's sink coordinate; of the 36 neurons tied at the smallest possible p (0.005),
+the one with the largest own-minus-control gap; and the neuron at the median p. Boards are the top 4 positions by
 activation; the teacher's move is shaded; **new** marks a board that was not in the
 previous checkpoint's top 64. The strip gives new members per transition and the mean
 material phase of the top 64. Data: `seed0/neurons.jsonl` and `positions.jsonl`.
 ```
 
-The figure shows the problem with the test. The neuron with the lowest p (n39) has a
+The figure shows the problem with the test. The passing neuron shown (n39, one of the 36 tied at the smallest p) has a
 top 64 made almost entirely of positions with all pieces still on the board (mean
 phase 23.7 to 24.0 of 24). Opening positions overlap heavily with each other, so its
 new members score high against its own set. That is a pass, but for a phase unit, not
@@ -211,13 +222,14 @@ over the control, NO below 1.5×. **Prediction:** about 2×, INCONCLUSIVE.
 the second; the third came out at 3.08× but is VOID, because too many writes hit the
 step cap. The control sits at the random-unit rate, so the excess is specific to the
 entity. It sharpens at the top: units whose single strongest entity is the fact's
-person are 6.7 to 7.7× over-represented among the 16 most-changed units (all three
+person are 6.7 to 7.7× over-represented among the 16 most-changed units (6.7 and 7.7× on the two valid
 orders).
 
 Then the surprise. A pre-registered secondary arm used made-up names the model had
-never seen as names ("Pemar", "Zosel"). It gave the same 2.57×. So what this test
+never seen as names ("Pemar", "Zosel"). It gave the same 2.57×, though under the primary rule that arm is VOID (8 of 64
+writes hit the step cap); we report it as the registered secondary. So what this test
 measures is the write landing on neurons that respond to the *name's tokens*. That is
-claim 4's mechanism at the level of tokens. It is not evidence that a fact about a
+the off-ramp mechanism (our claim 4) at the level of tokens. It is not evidence that a fact about a
 known person joins what the model already knows about that person. Separating the two
 needs probes without the name in them, such as "the physicist who proposed
 relativity". That test is not run yet.
@@ -231,8 +243,8 @@ exemplars. We built both checks into the neuron export, as the essay recommends.
 **Sink coordinate.** In both chess runs, one coordinate of the CTM's state carries a
 large share of the squared activity across all positions. In T-growth seed 0 it is
 neuron 23, at 35 to 60% of the total. In T-growth2 seed 0 it is again neuron 23,
-falling from 44% to 19% over the longer training. Seeds 1 and 2 have different and
-weaker sinks. These are two separate trainings of the same recipe family, not one
+falling from 44% to 19% over the longer training. Seeds 1 and 2 have different sinks, weaker than seed 0's by the end of training
+(T-growth seed 2's n122 starts at 62% and falls to about 26%). These are two separate trainings of the same recipe family, not one
 trajectory.
 
 ```figure sink
@@ -242,22 +254,23 @@ coordinate, per checkpoint and seed. Left: T-growth (4,000 steps). Right: T-grow
 `results.jsonl`.
 ```
 
-The sinks are not noise. Every sink we could check against boards (T-growth2, all
-three seeds) is a game-phase unit: seed 0's neuron 23 prefers positions with most
+The sinks are not noise. The main sink of each T-growth2 seed, the run with boards in
+its export, is a game-phase unit (seed 1's last sink, n75, drifts from endgames toward
+the average): seed 0's neuron 23 prefers positions with most
 material on the board (mean phase 19 to 22, against 12.5 over all positions), and seed
 2's sink prefers endgames (about 8). In T-growth, which has no boards in its export,
 neuron 23's top inputs drift to the opening over training. So the check has to be read,
 not just applied: dropping the sink from every view as an artifact would hide a real
 unit.
 
-**Gate sign regimes.** Our synapse has a gate, `v · sigmoid(g)`. We split each
+**Gate sign regimes.** Each neuron's neuron-level model ends in a gate, `v · sigmoid(g)`. We split each
 neuron's readings by the sign of the gate's input and of the value. The essay's
 double-negative regime is a SwiGLU effect: there the gate's activation can be negative,
 so negative times negative flips the output positive. Our sigmoid gate is always
 positive, so in our model (g < 0, v < 0) means a mostly closed gate on a negative value.
 The output keeps its sign. It is the same check, but not the same phenomenon. Pooled
 over neurons and positions, that regime holds 21.3% of readings at the end of T-growth
-and 18.9% at the end of T-growth2, close to the quarter you would expect from signs
+and 18.9% at the end of T-growth2 (seed 0), close to the quarter you would expect from signs
 alone. Per neuron it ranges from 0 to 100%: about a quarter of neurons never enter it,
 and one in ten spend over 60% of their inputs there. We report it. We have not shown it
 changes any reading. (These shares were computed for this page from the exports, by the
@@ -266,8 +279,8 @@ script below. They are not part of a pre-registered result.)
 ## What we would need to test the claims properly
 
 - **A well-trained model.** Our chess CTMs match a greedy teacher's move 9.5 to 17.3%
-  of the time. The essay's evidence is from networks trained to convergence on large
-  data. Growth may only look outward once the coarse structure has settled.
+  of the time. The essay's evidence is from vision models up to DINOv2 and large language models,
+  all trained on large data. Growth may only look outward once the coarse structure has settled.
 - **A control that matches phase.** Draw control neurons with the same phase preference,
   so that a pass means more than "this neuron likes openings".
 - **Probes without the name** for off-ramps, and one head per tick before claiming that
@@ -289,11 +302,11 @@ Each test's pre-registration and result are in the SDK's design notes:
 `docs/design/maze-flat-vs-spatial.md` (M-cmp). The dated summary is on the
 [results](/research/results) page. The code is not published yet.
 
-The figures are drawn from small JSON files that
-`scripts/build-already-clean-data.py` (in this site's repository) writes from the SDK's
-recorded results and per-seed neuron exports. It re-scores nothing. A provenance file
-records the SDK commit and the sha256 of every input, including the exports that are
-too large to commit.
+The figures are drawn from small JSON files that a data script
+(`scripts/build-already-clean-data.py`, not yet published) writes from the SDK's
+recorded results and per-seed neuron exports. It re-scores no test; it computes only
+the gate-sign shares and Figure 3's phase means. A provenance file records the SDK
+commit and the sha256 of every input, including the exports that are not in git.
 
 ## Prior work
 

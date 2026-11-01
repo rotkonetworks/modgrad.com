@@ -37,13 +37,15 @@ Most recent verdicts are NO, and we publish those too.
 
 - **Mazes.** A CTM that reads the maze as a pixel lattice (27.5k parameters)
   walk-solves 99.4% of held-out 11×11 mazes and 96.6% of 17×17 mazes, trained on
-  11×11 only. A CTM that reads the maze as a flat token sequence does not come close
+  11×11 only. It predicts a per-square path mask, an easier task than the CTM
+  paper's route output, and a recurrent network that is not a CTM also solves
+  11×11; the CTM's edge is on larger mazes. A CTM that reads the maze as a flat token sequence does not come close
   at the same size (2.7%; 53.5% with a shared local encoder).
 - **One block or many.** A graph of CTM blocks did no better than one block at
   matched parameters, so new work uses one block.
 - **Do more ticks help?** On mazes, yes: given more ticks at test time than it
   trained with, the 11×11 maze CTM solves more of the larger mazes (21×21: 72.9% at
-  40 ticks, 96.3% at 160). Elsewhere mostly no: eight ticks did not beat one at
+  40 ticks, 96.3% at 160, the most we tested). Elsewhere mostly no: eight ticks did not beat one at
   behaviour cloning a chess teacher, and extra ticks rarely paid in the two-hop
   recall tests.
 - **Memory.** On recalling chess games from positions, a learned contrastive key

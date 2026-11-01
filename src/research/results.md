@@ -28,17 +28,26 @@ is not published yet.
 | 2026-10-31 | E1 | Does the brain's memory improve a language model's answers over BM25? | **VOID** |
 | 2026-10-31 | G1 | Do n-gram hints help a small GPT? | G1a **NO**, G1b **YES** |
 | 2026-10-21 to 10-30 | C-series | Do extra ticks pay on two-hop recall? | mostly **NO** |
-| 2026-10-10 | S2 | Does a spatial CTM reach a decent maze level? | **DECENT** (the bar's level) |
+| 2026-10-10 | S2 (spatial maze CTM) | Does a spatial CTM reach a decent maze level? | **DECENT** (the bar's level) |
 | 2026-10-10 | Graph vs block | Does a graph of CTM blocks beat one block? | **no difference** |
 
 ## Mazes
 
-**S2, spatial CTM (2026-10-10): DECENT.** A CTM on the pixel lattice (one block,
+**S2, spatial maze CTM (2026-10-10): DECENT.** A CTM on the pixel lattice (one block,
 weights shared per pixel, 27.5k parameters), trained only on 10,000 11×11 mazes,
 predicts the path mask; the route is walked from the start on the mask alone and
-checked by the maze rules. Bar: walk-solve ≥ 90% at 11×11
-and ≥ 70% at 17×17. Result over 3 seeds: **99.4 ± 0.8% (11×11), 96.6 ± 1.5%
-(17×17)**; at 160 ticks, 25×25 93.4% and 33×33 81.4% on mazes of any distance.
+checked by the maze rules. This is an easier formulation than the CTM paper's maze
+task: a per-square path mask learned from a label on every square, not a route
+written out as moves. Bar: walk-solve at the registered budget of 4 ticks per side
+≥ 90% at 11×11 and ≥ 70% at 17×17. Result over 3 seeds: **99.4 ± 0.8% (11×11),
+96.6 ± 1.5% (17×17)**. On mazes of any distance at 4 ticks per side, 25×25 88.8% and
+33×33 76.6%; at 160 ticks, the most we tested, 93.4% and 81.4%.
+The pre-registered comparator, a DeepThinking-style recurrent network that is not a
+CTM (`maze_dt`), also solves 11×11: 100.0% exact mask at 4 ticks per side (17×17
+99.7%). On the larger mazes it marks the exact path in 66.6% of 25×25 and 37.2% of
+33×33, against S2's 71.4% and 49.6% (3-seed means, exact mask; sources: the S2
+pre-registration and `docs/design/maze-flat-vs-spatial.md`). The CTM's edge is on
+sizes it did not train on.
 On mazes larger than the training size, solve rate rises with ticks past the 40 it
 trained with. Up to 17×17 it levels off at about 4 to 5 ticks per side length
 (13×13: 98.7% from 52 to 160 ticks; 15×15: 98.4% at 80, 98.3% at 160); from 21×21 up
@@ -52,12 +61,13 @@ against a bar of S2 minus 5 points. 62% of its parameters were the position tabl
 and it was far from converged at S2's step count. The NO is for this recipe at this
 budget.
 
-**M-cmp2, shared local encoder (2026-11-01): NO.** The flat core again, but with a
-convolutional encoder shared across positions and no position table (27,252
-parameters). Walk-solve: **53.5% (11×11), 34.6% (17×17)**; the bar was 89.4 at
-11×11. The position table was most of M-cmp's collapse, but sharing alone does not
-make one 32-unit core match a CTM spread over the lattice: 87.5% per-move accuracy
-compounds over a walk.
+**M-cmp2, shared local encoder (2026-11-01): NO.** The flat-token design again, but
+with a convolutional encoder shared across positions and no position table (27,252
+parameters, with the freed budget moved into a core twice as wide). Walk-solve:
+**53.5% (11×11), 34.6% (17×17)**; the bar was 89.4 at 11×11. Removing the table and
+widening the core together gained +51 points at 11×11; this test does not separate
+the two. A single flat core still does not match a CTM spread over the lattice:
+87.5% per-move accuracy compounds over a walk.
 
 ## One block or a graph
 
@@ -112,13 +122,14 @@ positions of the same game to nearby 64-bit codes beats the raw-board store on
 on `near` cues. At 32 bytes per game, far-cue identity is 0.866 (10,000 stored
 games) and 0.745 (100,000) for the learned key, 0.595 and 0.484 for random 64-bit
 codes with the same anchors, and 0.379 and 0.278 for raw boards (chance 0.125).
-Part of the far-cue margin comes from keeping more boards per game (a
-random-code store with the same anchors gains +0.12 to +0.22 on its own); the effect
+Part of the far-cue margin comes from storage layout: the learned key keeps codes for
+more anchors per game (4 or 16) than the raw store keeps boards (1 or 4), and a
+random-code store with the same anchors gains +0.12 to +0.22 on its own; the effect
 of training alone is +0.20 to +0.27, still above the 0.05 bar at every cell. A
 second training seed, run after the verdict, gives the same result (seeds
 within 0.023).
-It is not better at telling real positions from shuffled ones, which strong human
-players do easily.
+Strong players recall real positions far better than shuffled ones; the learned key
+separates real from shuffled positions no better than raw boards do.
 
 **M3d, the CTM as the key (2026-11-01): NO on the main claim.** The same training,
 with a CTM (4 ticks, 200,144 parameters) in place of the MLP (426,560). It beats the
@@ -145,7 +156,8 @@ written into the plastic weights of a language model, are the most-changed units
 already respond to that entity? Enrichment over a random-fact control: **2.58×**
 (95% CI 2.16 to 3.02); the bar was ≥ 3× for YES and < 1.5× for NO. Synthetic names
 (a pre-registered secondary arm) gave the same 2.57×, so the effect may not depend on
-prior knowledge.
+prior knowledge; that arm is VOID under the primary rule (8 of 64 writes hit the step
+cap) and is reported as the registered secondary.
 
 ## How networks grow
 

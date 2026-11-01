@@ -18,8 +18,13 @@ list, and only people with the board link find it. Anyone with the link can watc
 it.
 
 An anonymous project is deleted after **30 days without new data**, unless you
-claim it. Each write resets the clock. The [SSH pipe](/docs/ssh) gives every SSH key
-its own anonymous project, under the same rule.
+claim it. Each write resets that clock, but not the token's: the token stops working
+**30 days after it was made** (`expires_unix` in the reply), however often you
+write. To keep logging past that, [claim the project](#claiming-a-project) and make
+a new token.
+
+The [SSH pipe](/docs/ssh) gives every SSH key its own project. It belongs to the key
+and is kept, not deleted after 30 days.
 
 ## Tokens
 
@@ -29,11 +34,14 @@ its own anonymous project, under the same rule.
 | run token | `obsr_…` | write one run; returned once, when a run is created with `POST /api/v1/runs` |
 
 Send either as `Authorization: Bearer <token>`. The wandb client sends
-`WANDB_API_KEY` for you. Anonymous project tokens expire (the `expires_unix` in the
-reply that created them).
+`WANDB_API_KEY` for you. An anonymous project's token expires 30 days after it was
+made (the `expires_unix` in the reply that created it), however often you write.
+So does each token that `ssh ssh.modgrad.com token` prints; run it again for a new
+one.
 
-Signed in, you can make more tokens for your projects, each with a label and an
-optional expiry, and revoke them. A new token is shown once.
+Signed in, you can make more tokens for your projects on the account page (or with
+`POST /api/v1/me/tokens`), each with a label and an optional expiry, and revoke
+them. A new token is shown once.
 
 ## Signing in
 
@@ -51,8 +59,16 @@ to another account is refused.
 ## Claiming a project
 
 Signed in, claim an anonymous project with its token: open the `claim` link from
-the reply that created it. A claimed project is yours. It becomes private, and it
-no longer expires.
+the reply that created it. The link keeps working after the token has expired, as
+long as the project still exists. A claimed project is yours. It becomes private,
+and it is no longer deleted for inactivity.
+
+Claiming does not renew the old token: tokens issued while the project was
+anonymous keep their 30-day expiry. Make a new token for the project (see
+[tokens](#tokens)) and use that one from then on.
+
+An SSH key's project is not claimed with a link: sign in with the key
+(`ssh ssh.modgrad.com login`), and it is already yours.
 
 ## Private and public
 

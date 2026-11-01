@@ -24,10 +24,11 @@ python train.py 2>&1 | ssh ssh.modgrad.com
 ## Your key is your identity
 
 There is no signup and no password. Any key type is accepted. The key's
-fingerprint maps to an anonymous project, made on your first connect, and the same
-key always lands in the same project. Like any anonymous project, it is deleted
-after 30 days without new data unless you claim it (see
-[projects](/docs/projects)).
+fingerprint maps to a project, made on your first connect, and the same key always
+lands in the same project. The project belongs to the key: it is not deleted for
+inactivity, and it is public to anyone with its link. Until you sign in on the web
+with the key (`ssh ssh.modgrad.com login`), it has the anonymous allowance of
+200 MB; after that, your account's 1 GB (see [limits](/docs/limits)).
 
 ## Commands
 
@@ -37,7 +38,7 @@ Each connection runs one fixed command, never a shell:
 |---|---|
 | `ssh ssh.modgrad.com` (with input piped in) | stream into a new run with an automatic name |
 | `ssh ssh.modgrad.com run <name>` | the same, into the run `<project>/<name>` |
-| `ssh ssh.modgrad.com token` | print a project token for this key's project, for the [HTTP API](/docs/http-api) or wandb |
+| `ssh ssh.modgrad.com token` | print a new project token for this key's project, for the [HTTP API](/docs/http-api) or wandb; it expires after 30 days, so run it again for a new one |
 | `ssh ssh.modgrad.com runs` | list this key's runs |
 | `ssh ssh.modgrad.com tail <run>` | latest values of a run |
 | `ssh ssh.modgrad.com login` | a one-time link, valid 10 minutes |

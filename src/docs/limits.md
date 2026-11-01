@@ -2,7 +2,7 @@
 title: Limits and pricing
 section: Track runs
 order: 60
-description: What is free on app.modgrad.com: 1 GB of storage per account, 200 MB per anonymous project for 30 days of inactivity, 100 runs per project, and the per-request limits.
+description: What is free on app.modgrad.com: 1 GB of storage per account, 200 MB per anonymous project, 100 runs per project, and the per-request limits.
 ---
 
 # Limits and pricing
@@ -15,7 +15,8 @@ for bigger runs and longer history are planned, not available yet.
 | who | limit |
 |---|---|
 | an account | **1 GB** in total, summed over all its projects |
-| an anonymous project | **200 MB**, deleted after 30 days without new data unless claimed |
+| an anonymous project | **200 MB**; deleted after 30 days without new data unless claimed, and its token expires 30 days after it was made |
+| an SSH key not yet used to sign in on the web | **200 MB** over its project; the project is kept |
 | any project | **100 runs** |
 
 Usage is the size of the project's data on disk. A write that would cross a limit
@@ -37,6 +38,6 @@ with HTTP 413.
 
 ## Retention
 
-Claimed and account-owned projects are kept until you delete them. Anonymous
-projects are deleted 30 days after their last write; see
+Claimed and account-owned projects, and SSH keys' projects, are kept until you
+delete them. Anonymous projects are deleted 30 days after their last write; see
 [projects](/docs/projects#anonymous-projects).

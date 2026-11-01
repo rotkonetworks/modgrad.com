@@ -28,7 +28,7 @@ export const sections = {
     h2: "No account to start.",
     body: [
       "A project needs no account. You get a token that can write to it and a board link anyone you send it to can watch.",
-      "An unclaimed project is deleted after 30 days without new data. Sign in and claim it before then, and it is yours to keep, private or public.",
+      "Its token works for 30 days from when it was made. To keep logging after that, sign in, claim the project and make a new token; a claimed project is yours to keep, private or public. An unclaimed project is deleted after 30 days without new data.",
     ],
   },
   browser: {
@@ -45,7 +45,7 @@ export const sections = {
     items: [
       ["The W&B SDK", "The unmodified wandb package, conformance-tested against its client. A modgrad package with the same API is coming to PyPI."],
       ["Plain HTTP", "A small JSON API. Log from curl, from Rust, from anything."],
-      ["An SSH pipe", "python train.py 2>&1 | ssh ssh.modgrad.com. No signup: your SSH key is your identity, and the same key always lands in the same project."],
+      ["An SSH pipe", "python train.py 2>&1 | ssh ssh.modgrad.com. No signup: your SSH key is your identity, and the same key always lands in the same project, which is kept."],
       ["MCP for agents", "An endpoint where an agent can read your runs and analyse them."],
       ["The modgrad Rust SDK", "Our own Rust training runs feed into it through an internal log feeder; a native logger for SDK users is next. The neuron summaries described below will come from the SDK."],
     ],
@@ -63,7 +63,7 @@ export const sections = {
     id: "pricing",
     h2: "Free to start.",
     body: [
-      "Every account gets 1 GB of storage free. Anonymous projects get 200 MB for their 30 days. Paid plans for bigger runs and longer history are coming.",
+      "Every account gets 1 GB of storage free once you sign in on the web. An anonymous project gets 200 MB, and so does an SSH key's project until you sign in with the key. Paid plans for bigger runs and longer history are coming.",
     ],
   },
   research: {

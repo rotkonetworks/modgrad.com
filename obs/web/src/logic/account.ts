@@ -8,7 +8,12 @@ import { detectZafu, zafuSign, type ZafuHandle } from '@/logic/zafu';
 // ------------------------------------------------------------------ wire types
 export type CredKind = 'ssh' | 'email' | 'zafu' | 'passkey' | 'huggingface' | 'github' | (string & {});
 export interface AccountSummary { id: string; created: number; /** the email, else the first credential's label */ label?: string | null; handle?: string | null }
-export interface Profile { handle: string; since: number; projects: { name: string; runs: number; last_unix: number | null; created: number }[] }
+export interface Profile { handle: string; since: number; projects: { name: string; description?: string | null; runs: number; last_unix: number | null; created: number }[] }
+/** one public board in Explore (GET /api/v1/explore): `series` is ≤64 points of one loss-like metric of its newest run */
+export interface ExploreCard { project: string; owner: string | null; description: string | null; runs: number; last_unix: number | null; run: string; metrics: string[]; series: { key: string; step: number[]; value: number[] } | null }
+export interface ExplorePage { total: number; offset: number; limit: number; next_offset: number | null; projects: ExploreCard[] }
+/** characters a project description may have (the server's DESCRIPTION_MAX) */
+export const DESCRIPTION_MAX = 200;
 /** a provider the server can sign in with (id is the path segment: hf, github); absent = not configured */
 export interface ExternalMethod { id: string; title: string }
 export interface Methods { email: boolean; zafu: boolean; passkey: boolean; ssh: { command: string } | null; external?: ExternalMethod[]; account: AccountSummary | null }
@@ -16,7 +21,7 @@ export interface Methods { email: boolean; zafu: boolean; passkey: boolean; ssh:
 export interface ExtPending { issuer: string; title: string; display: string; signed_in: boolean; /** seconds since the provider answered */ age?: number }
 export interface Notice { at: number; text: string }
 export interface Cred { kind: CredKind; id: string; label: string; added: number; last_used: number | null }
-export interface Project { name: string; visibility: 'private' | 'public'; runs: number; last_unix: number | null; anon: boolean; expires?: number | null }
+export interface Project { name: string; visibility: 'private' | 'public'; description?: string | null; runs: number; last_unix: number | null; anon: boolean; expires?: number | null }
 export interface Session { id: string; created: number; last_seen: number; ua: string; current: boolean }
 export interface Token { id: string; project: string; label: string; created: number; expires: number | null; last_used: number | null; spend?: boolean }
 export interface Me { account: AccountSummary; creds: Cred[]; projects: Project[]; sessions: Session[]; tokens: Token[]; notices?: Notice[]; /** seconds this session may still change ways in without confirming it's you (absent: an older server) */ fresh_for?: number }
@@ -166,6 +171,7 @@ export const api = {
   passkeyLoginVerify: (b: unknown) => call<SignedIn>('POST', 'auth/passkey/login/verify', b),
   createProject: (name: string, visibility: 'private' | 'public') => call<Project>('POST', 'me/projects', { name, visibility }),
   setVisibility: (name: string, visibility: 'private' | 'public') => call<unknown>('PATCH', 'me/projects/' + encodeURIComponent(name), { visibility }),
+  setDescription: (name: string, description: string | null) => call<{ description: string | null }>('PATCH', 'me/projects/' + encodeURIComponent(name), { description }),
   claim: (project: string, token: string) => call<unknown>('POST', 'me/claim', { project, token }),
   // the token in the body, never in a URL the app requests: the claim page and the account page's field
   claimPeek: (token: string) => call<{ project: string; claimed: boolean }>('POST', 'claim/peek', { token }),
@@ -188,6 +194,7 @@ export const api = {
   // keepalive: sent as the page is left (an in-app move that reloads the page, review r27)
   extCancel: () => call<void>('DELETE', 'auth/ext/pending', undefined, undefined, { keepalive: true }),
   profile: (handle: string) => call<Profile>('GET', 'u/' + encodeURIComponent(handle)),
+  explore: (limit: number, offset = 0) => call<ExplorePage>('GET', `explore?limit=${limit}&offset=${offset}`),
 };
 
 // ------------------------------------------------------------------ composite flows

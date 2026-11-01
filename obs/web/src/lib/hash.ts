@@ -6,6 +6,7 @@
 //   view=<tab>      samples | evals | cross | arrays | chase | research | runs (board is the default)
 //   panel=<id>      focus view of one panel (the legacy form #panel-<id> is accepted too)
 //   view=profile&u=<handle>  an account's public profile (its public projects)
+//   view=explore    public boards (GET /api/v1/explore), newest first; `#explore` alone is the same
 import { createSignal } from 'solid-js';
 
 export const BOARD_NAME = /^[A-Za-z0-9._~-]+$/;
@@ -28,7 +29,8 @@ export function parseHash(h = location.hash): HashState {
   return {
     run: okId(p.get('run'), RUN_ID), project: okId(p.get('project'), PROJECT), isNew: p.has('new'),
     board: board && BOARD_NAME.test(board) ? board : null,
-    view: p.get('view'), panel: panel && PANEL_ID.test(panel) ? panel : null,
+    // `#explore` (the landing page's link) is `#view=explore`
+    view: p.get('view') ?? (p.has('explore') ? 'explore' : null), panel: panel && PANEL_ID.test(panel) ? panel : null,
     user: (() => { const u = (p.get('u') || '').toLowerCase(); return HANDLE.test(u) ? u : null; })(),
   };
 }

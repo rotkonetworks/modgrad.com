@@ -22,7 +22,7 @@ export default function ProfileView() {
                 <thead><tr><th>project</th><th>runs</th><th>last write</th></tr></thead>
                 <tbody><For each={x().projects}>{(pr) => (
                   <tr>
-                    <td><a href={boardHref(pr.name)} title={`open the board of ${pr.name}`}>{pr.name}</a></td>
+                    <td><a href={boardHref(pr.name)} title={`open the board of ${pr.name}`}>{pr.name}</a><Show when={pr.description}> <span class="dim">{pr.description}</span></Show></td>
                     <td class="num">{pr.runs}</td>
                     <td><Show when={pr.last_unix} fallback={<span class="note">-</span>}>{(t) => <When unix={t()} />}</Show></td>
                   </tr>

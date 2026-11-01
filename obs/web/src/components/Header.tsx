@@ -8,7 +8,7 @@ import { TABS, openMenu, openPopover, setPaletteOpen, simpleMode, boardProject, 
 import { resetDefault, exportBoard, inspector, setInspector } from '@/stores/board';
 import { openImport, SettingsPop } from '@/views/BoardView';
 import { anomaliesOpen, setAnomaliesOpen } from '@/components/Anomalies';
-import { accountId, accountLabel, available, goAccount, goLogin, portalView, signOut } from '@/stores/account';
+import { accountId, accountLabel, available, goAccount, goExplore, goLogin, portalView, signOut } from '@/stores/account';
 import { kindsOf } from '@/logic/chase';
 import { LEDGER_RUN } from '@/logic/research';
 import type { Run } from '@/logic/types';
@@ -82,6 +82,10 @@ export default function Header() {
       </span>
       <button type="button" class="wideonly" title="re-fetch the index and data" aria-label="reload the index and data" onClick={() => reloadIndex(indexURL(hash().project, hash().run))}>reload</button>
       <button type="button" class="wideonly" title="cycle theme: auto / light / dark" aria-label={'theme: ' + themeMode() + ', click to cycle'} onClick={cycleTheme}>theme: {themeMode()}</button>
+      <Show when={available()}>
+        <a href="#view=explore" classList={{ explorelink: true, on: portalView() === 'explore' }} aria-current={portalView() === 'explore' ? 'page' : undefined}
+          title="public boards: what people track here" onClick={(e) => { e.preventDefault(); goExplore(); }}>Explore</a>
+      </Show>
       <AccountButton />
       <nav class="tabs" aria-label="views">
         <For each={shownTabs()}>{([t, label]) => (

@@ -13,8 +13,9 @@ import { showToast } from '@/stores/ui';
 import { ssGet, ssSet } from '@/lib/storage';
 import { recallToken } from '@/stores/live';
 
-export type PortalView = 'login' | 'account' | 'profile' | 'claim';
-export const portalView = (): PortalView | null => { const v = hash().view; return v === 'login' || v === 'account' || v === 'claim' || (v === 'profile' && hash().user) ? (v as PortalView) : null; };
+export type PortalView = 'login' | 'account' | 'profile' | 'claim' | 'explore';
+export const portalView = (): PortalView | null => { const v = hash().view; return v === 'login' || v === 'account' || v === 'claim' || v === 'explore' || (v === 'profile' && hash().user) ? (v as PortalView) : null; };
+export const goExplore = (): void => setHash({ view: 'explore', panel: null, project: null, run: null, board: null, user: null }, true);
 export const goProfile = (handle: string): void => setHash({ view: 'profile', user: handle, panel: null, project: null, run: null });
 export const goLogin = (): void => setHash({ view: 'login', panel: null });
 export const goAccount = (): void => setHash({ view: 'account', panel: null });

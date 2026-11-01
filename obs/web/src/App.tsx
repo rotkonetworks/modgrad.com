@@ -38,6 +38,7 @@ import LoginView from '@/views/LoginView';
 import AccountView from '@/views/AccountView';
 import ProfileView from '@/views/ProfileView';
 import ClaimView from '@/views/ClaimView';
+import ExploreView from '@/views/ExploreView';
 
 /** palette actions: the same operations as the chips, menus and inspector */
 function runAction(a: Action): void {
@@ -137,6 +138,7 @@ export default function App() {
           <Match when={portalView() === 'account'}><AccountView /></Match>
           <Match when={portalView() === 'profile'}><ProfileView /></Match>
           <Match when={portalView() === 'claim'}><ClaimView /></Match>
+          <Match when={portalView() === 'explore'}><ExploreView /></Match>
           <Match when={!ready()}><div class="note">loading…</div></Match>
           <Match when={currentTab() === 'board'}><BoardView /></Match>
           <Match when={currentTab() === 'samples'}><SamplesView /></Match>

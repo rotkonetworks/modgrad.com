@@ -1,5 +1,5 @@
 import { createMemo, createSignal, For, Show } from 'solid-js';
-import { api, ApiError, claimTokenIn, projectNameProblem, type Cred, type MintedToken } from '@/logic/account';
+import { api, ApiError, claimTokenIn, DESCRIPTION_MAX, projectNameProblem, type Cred, type MintedToken } from '@/logic/account';
 import { webauthn } from '@/logic/account';
 import { me, meError, refreshMe, signOut, goLogin, heldAnonTokens, claimProject, extPending, extLink, extCancel, extError, dismissExtError, confirmNeeded } from '@/stores/account';
 import { showToast } from '@/stores/ui';
@@ -195,6 +195,25 @@ function SshAdd() {
   );
 }
 
+/** a project's one-line description (plain text, shown on the public profile and in Explore) */
+function Description(props: { project: string; value: string }) {
+  const [text, setText] = createSignal(props.value);
+  const a = useAction();
+  const changed = () => text().trim() !== props.value;
+  const save = (e: Event) => {
+    e.preventDefault();
+    void a.run(async () => { await api.setDescription(props.project, text().trim() || null); await refreshMe(); showToast(`description of ${props.project} saved`); });
+  };
+  return (
+    <form class="pdesc" onSubmit={save}>
+      <input type="text" name="project-description" placeholder="Description (optional, one line)" maxLength={DESCRIPTION_MAX} spellcheck={true} autocomplete="off"
+        aria-label={'description of ' + props.project} value={text()} onInput={(e) => { setText(e.currentTarget.value); a.setErr(''); }} />
+      <Show when={changed()}><button type="submit" disabled={a.busy()} aria-label={'save the description of ' + props.project}>{a.busy() ? 'saving…' : 'save'}</button></Show>
+      <Msg err={a.err()} />
+    </form>
+  );
+}
+
 function Projects() {
   const [name, setName] = createSignal('');
   const [vis, setVis] = createSignal<'private' | 'public'>('private');
@@ -217,12 +236,13 @@ function Projects() {
           <tbody><For each={me()!.projects}>{(p) => (
             <tr>
               <td class="mono"><a href={boardHref(p.name)} title={'open the board of ' + p.name}>{p.name}</a>
-                <Show when={p.anon}> <span class="tag" title="anonymous project: claim it below to keep it">anon{p.expires ? ', expires ' : ''}<Show when={p.expires}><When unix={p.expires} /></Show></span></Show></td>
+                <Show when={p.anon}> <span class="tag" title="anonymous project: claim it below to keep it">anon{p.expires ? ', expires ' : ''}<Show when={p.expires}><When unix={p.expires} /></Show></span></Show>
+                <Description project={p.name} value={p.description ?? ''} /></td>
               <td data-h="visibility">{p.visibility}</td>
               <td class="num" data-h="runs">{p.runs}</td>
               <td data-h="last run"><When unix={p.last_unix} never="-" /></td>
               <td class="act">
-                <button type="button" disabled={row.busy()} title={p.visibility === 'private' ? 'anyone with the URL can read it' : 'only you and project tokens can read it'}
+                <button type="button" disabled={row.busy()} title={p.visibility === 'private' ? 'anyone with the URL can read it, and it appears in Explore' : 'only you and project tokens can read it'}
                   aria-label={(p.visibility === 'private' ? 'make public: ' : 'make private: ') + p.name}
                   onClick={() => row.run(async () => { await api.setVisibility(p.name, p.visibility === 'private' ? 'public' : 'private'); await refreshMe(); })}>
                   {p.visibility === 'private' ? 'make public' : 'make private'}</button>
@@ -240,7 +260,7 @@ function Projects() {
         <button type="submit" class="pri" disabled={create.busy() || !name() || !!problem()} title="create the project" aria-label="create project">{create.busy() ? 'creating…' : 'Create project'}</button>
       </form>
       <Msg err={create.err() || problem() || ''} />
-      <p class="note">Private: readable with your session or a project token. Public: anyone with the URL.</p>
+      <p class="note">Private: readable with your session or a project token. Public: anyone with the URL. Public boards appear in <a href="#view=explore">Explore</a>, with their description.</p>
       <Show when={claimable().length}>
         <h3 class="psub">Anonymous boards in this browser</h3>
         <p class="note">This tab holds the write token of these anonymous projects. Claiming one makes it yours: it keeps its name and stops expiring.</p>

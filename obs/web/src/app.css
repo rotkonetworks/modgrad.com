@@ -556,3 +556,25 @@ table.ntable td.nname { overflow-wrap: anywhere; }
 .bvars .bvar { display: inline-flex; gap: 4px; align-items: center; }
 .bvars select { font: 11px var(--mono); max-width: 220px; }
 .portal.profile h2 { text-transform: none; font-size: 16px; letter-spacing: 0; }
+
+/* Explore: public boards as cards */
+header.top a.explorelink { font: 12px var(--mono); color: var(--ink); text-decoration: none; padding: 2px 4px; border-bottom: 2px solid transparent; }
+header.top a.explorelink:hover { text-decoration: underline; }
+header.top a.explorelink.on { border-bottom-color: var(--accent); }
+.portal.explore { max-width: 1200px; }
+.ecards { list-style: none; padding: 0; margin: 10px 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.ecard { display: flex; flex-direction: column; gap: 4px; border: 1px solid var(--rule); background: var(--panel); padding: 10px 12px; min-width: 0; }
+.ecard:hover { border-color: var(--frame); }
+.ecard-main { display: flex; flex-direction: column; gap: 4px; color: var(--ink); text-decoration: none; min-width: 0; }
+.ecard-name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ecard-main:hover .ecard-name { text-decoration: underline; }
+.ecard-desc { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.ecard-spark { display: flex; flex-direction: column; gap: 2px; color: var(--wire); margin-top: 2px; }
+.ecard-spark svg.spark { width: 100%; height: 44px; display: block; }
+.ecard-key, .ecard-metrics { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ecard-key b { color: var(--ink); font-weight: 600; }
+.ecard-nospark { font: 11px var(--mono); height: 44px; display: flex; align-items: center; }
+.ecard-meta { margin-top: 2px; }
+.ecard-meta a { color: var(--ink); }
+.portal .pdesc { display: flex; gap: 4px; margin-top: 3px; }
+.portal .pdesc input[type=text] { font: 12px var(--sans); flex: 1 1 18em; }

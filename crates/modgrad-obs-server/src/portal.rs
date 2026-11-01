@@ -566,6 +566,16 @@ fn finish(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, c
 /// removed address is told too (removing the email first must not silence
 /// the rest: review r7). No user-chosen label goes in the mail.
 fn cred_notice(st: &AppState, h: &HeaderMap, a: &crate::auth::Account, changed: &CredKind, added: bool) {
+    // the in-app list first: an account without an email address still sees the change (design §1.5)
+    let word = if added { "added to" } else { "removed from" };
+    let label = match changed {
+        CredKind::External { issuer, .. } => format!("a {} login", issuer.title()),
+        CredKind::Email { address } => format!("the email address {address}"),
+        other => format!("a {} sign-in", other.kind()),
+    };
+    if let Err(e) = st.auth.add_notice(&a.id, format!("A sign-in method was {word} this account: {label}.")) {
+        tracing::warn!("notice for {}: {e}", a.id);
+    }
     let mut to: Vec<String> = a.creds.iter().filter_map(|c| match &c.kind {
         CredKind::Email { address } if c.kind.key() != changed.key() => Some(address.clone()),
         _ => None,
@@ -578,6 +588,7 @@ fn cred_notice(st: &AppState, h: &HeaderMap, a: &crate::auth::Account, changed: 
     }
     let what = match changed {
         CredKind::Email { address } => format!("the email address {address}"),
+        CredKind::External { issuer, .. } => format!("a {} login", issuer.title()),
         other => format!("a {} key", other.kind()),
     };
     let (subject, verb) = if added { ("A sign-in method was added to your modgrad account", "added to") } else { ("A sign-in method was removed from your modgrad account", "removed from") };
@@ -923,6 +934,9 @@ async fn me(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
                 v["fingerprint"] = json!(fingerprint);
                 v["verified"] = json!(verified);
             }
+            if let CredKind::External { issuer, .. } = &c.kind {
+                v["issuer"] = json!(issuer.as_str());
+            }
             v
         })
         .collect();
@@ -943,6 +957,7 @@ async fn me(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
     let mut r = axum::Json(json!({
         "account": { "id": a.id, "created": a.created, "handle": a.handle },
         "creds": creds,
+        "notices": a.notices.iter().rev().map(|n| json!({ "at": n.at, "text": n.text })).collect::<Vec<_>>(),
         "projects": projects,
         "sessions": st.auth.sessions_json(&account, Some(&c)),
         "tokens": st.auth.tokens_json(&account),

@@ -164,6 +164,12 @@ pub fn normalize_email(s: &str) -> Option<String> {
     ok.then_some(a)
 }
 
+/// `anon-` plus the random suffix the server mints (or a chosen label): a name an anonymous
+/// project can have, nothing else.
+pub fn check_project_name_anon(name: &str) -> bool {
+    name.len() <= 64 && name.starts_with(ANON_PREFIX) && name.bytes().all(|c| c.is_ascii_digit() || c.is_ascii_lowercase() || c == b'-')
+}
+
 /// The project of a run id (its first segment).
 pub fn project_of(run: &str) -> &str {
     run.split('/').next().unwrap_or(run)
@@ -261,7 +267,7 @@ impl Auth {
                     return Err(AccountError::RateLimited("too many new accounts; try again later".into()));
                 }
                 let id = new_account_id().map_err(store)?;
-                db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![Credential { kind: kind.clone(), added: now, last_used: Some(now) }], auto: false, handle: None });
+                db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![Credential { kind: kind.clone(), added: now, last_used: Some(now) }], auto: false, handle: None, notices: Vec::new() });
                 SignIn { account: id, linked: false, created: true }
             }
         };
@@ -584,6 +590,56 @@ impl Auth {
         Ok(expires)
     }
 
+    /// [`Auth::put_challenge`] with its own lifetime (the external-identity flow lives 10 minutes).
+    pub fn put_challenge_for(&self, bytes: &[u8], c: Challenge, ttl: f64) -> Result<f64, AccountError> {
+        let now = Self::now();
+        let expires = now + ttl;
+        let mut db = self.db.write().unwrap();
+        if db.challenges.len() >= self.portal.max_challenges {
+            db.challenges.retain(|_, (_, e)| *e > now);
+            if db.challenges.len() >= self.portal.max_challenges {
+                return Err(AccountError::Busy);
+            }
+        }
+        db.challenges.insert(hash_bytes(bytes), (c, expires));
+        Ok(expires)
+    }
+
+    /// A challenge's content without using it up (None if unknown or expired).
+    pub fn peek_challenge(&self, bytes: &[u8]) -> Option<Challenge> {
+        let db = self.db.read().unwrap();
+        let (c, e) = db.challenges.get(&hash_bytes(bytes))?;
+        (*e > Self::now()).then(|| c.clone())
+    }
+
+    /// Put back a challenge taken for an action that was refused without being tried (a stale
+    /// session asked to link): its owner can sign in again and retry within the same lifetime.
+    pub fn restore_challenge(&self, bytes: &[u8], c: Challenge, expires: f64) {
+        self.db.write().unwrap().challenges.insert(hash_bytes(bytes), (c, expires));
+    }
+
+    /// Take a challenge back with its expiry (see [`Auth::restore_challenge`]).
+    pub fn take_challenge_until(&self, bytes: &[u8]) -> Option<(Challenge, f64)> {
+        let (c, e) = self.db.write().unwrap().challenges.remove(&hash_bytes(bytes))?;
+        (e > Self::now()).then_some((c, e))
+    }
+
+    /// The account that holds the credential with this key, if any (matching is by key only:
+    /// for an external identity `(issuer, subject)`, never an address).
+    pub fn holder_of(&self, kind: &CredKind) -> Option<String> {
+        self.db.read().unwrap().holder(&kind.key()).map(|(a, _)| a.id.clone())
+    }
+
+    /// Record a change to an account's sign-in methods in its notice list (kept: the last 50).
+    pub fn add_notice(&self, account: &str, text: String) -> Result<(), AccountError> {
+        let mut db = self.db.write().unwrap();
+        let Some(a) = db.accounts.get_mut(account) else { return Ok(()) };
+        a.notices.push(crate::auth::Notice { at: Self::now(), text });
+        let over = a.notices.len().saturating_sub(crate::auth::MAX_NOTICES);
+        a.notices.drain(..over);
+        self.persist(&mut db).map_err(store)
+    }
+
     /// Take a challenge back, once; None if unknown, used or expired.
     pub fn take_challenge(&self, bytes: &[u8]) -> Option<Challenge> {
         let (c, e) = self.db.write().unwrap().challenges.remove(&hash_bytes(bytes))?;
@@ -890,6 +946,7 @@ fn touch(a: &mut Account, kind: &CredKind, now: f64) {
         match (&mut c.kind, kind) {
             (CredKind::Passkey { sign_count, .. }, CredKind::Passkey { sign_count: n, .. }) => *sign_count = *n,
             (CredKind::Ssh { public_key: p @ None, .. }, CredKind::Ssh { public_key: Some(l), .. }) => *p = Some(l.clone()),
+            (CredKind::External { display, .. }, CredKind::External { display: Some(n), .. }) => *display = Some(n.clone()),
             _ => {}
         }
     }
@@ -1184,4 +1241,41 @@ mod tests {
         assert_eq!(crate::files::epoch("ep-lab"), before + 1);
     }
 
+
+    // docs/design/obs-external-identity.md §3, §4.1: the key is (issuer, subject); the display
+    // name and any email play no part; old stores (no notices, no external kinds) load.
+    #[test]
+    fn external_identity_is_matched_by_issuer_and_subject_only() {
+        use crate::auth::Issuer;
+        let a = Auth::memory(AuthConfig::default());
+        let hf = |sub: &str, d: &str| CredKind::External { issuer: Issuer::HuggingFace, subject: sub.into(), display: Some(d.into()) };
+        let one = a.sign_in(None, hf("42", "alice")).unwrap();
+        assert!(one.created);
+        // renamed on the provider: same account
+        let again = a.sign_in(None, hf("42", "alice-renamed")).unwrap();
+        assert_eq!((again.account.as_str(), again.created), (one.account.as_str(), false));
+        assert_eq!(a.account(&one.account).unwrap().creds[0].kind.label(), "alice-renamed");
+        // same subject at another issuer, same display name: another identity
+        let gh = a.sign_in(None, CredKind::External { issuer: Issuer::GitHub, subject: "42".into(), display: Some("alice".into()) }).unwrap();
+        assert_ne!(gh.account, one.account);
+        // an email equal to the display never merges
+        let em = a.sign_in(None, email("alice@x.org")).unwrap();
+        assert_ne!(em.account, one.account);
+        // a stored account without the new fields still loads
+        let old: Account = serde_json::from_str(r#"{"id":"acct_x","created":1.0,"creds":[{"kind":"email","address":"a@b.c","added":1.0}]}"#).unwrap();
+        assert!(old.notices.is_empty());
+        let ext: Credential = serde_json::from_str(r#"{"kind":"external","issuer":"huggingface","subject":"7","added":1.0}"#).unwrap();
+        assert_eq!(ext.kind.key(), "ext:huggingface:7");
+    }
+
+    #[test]
+    fn notices_are_bounded() {
+        let a = Auth::memory(AuthConfig::default());
+        let id = a.sign_in(None, email("n@x.org")).unwrap().account;
+        for i in 0..80 {
+            a.add_notice(&id, format!("n{i}")).unwrap();
+        }
+        let n = a.account(&id).unwrap().notices;
+        assert_eq!((n.len(), n[0].text.as_str(), n[49].text.as_str()), (50, "n30", "n79"));
+    }
 }

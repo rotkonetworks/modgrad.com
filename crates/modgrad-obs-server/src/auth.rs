@@ -190,7 +190,77 @@ pub enum CredKind {
         #[serde(default)]
         label: Option<String>,
     },
+    /// A login at an outside provider (docs/design/obs-external-identity.md §3). Matched by
+    /// `(issuer, subject)` alone; `display` is shown, never matched, and no provider token is kept.
+    External {
+        issuer: Issuer,
+        subject: String,
+        #[serde(default)]
+        display: Option<String>,
+    },
 }
+
+/// The providers that can vouch for a person (closed set; the server config enables each).
+/// Serialised lowercase (`huggingface`, `github`): it is persisted, so the names are pinned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Issuer {
+    HuggingFace,
+    GitHub,
+}
+
+impl Issuer {
+    pub const ALL: [Issuer; 2] = [Issuer::HuggingFace, Issuer::GitHub];
+    /// The persisted name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Issuer::HuggingFace => "huggingface",
+            Issuer::GitHub => "github",
+        }
+    }
+    /// The segment in `/auth/ext/<slug>/…`.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Issuer::HuggingFace => "hf",
+            Issuer::GitHub => "github",
+        }
+    }
+    pub fn from_slug(s: &str) -> Option<Issuer> {
+        Issuer::ALL.into_iter().find(|i| i.slug() == s)
+    }
+    /// For people.
+    pub fn title(self) -> &'static str {
+        match self {
+            Issuer::HuggingFace => "Hugging Face",
+            Issuer::GitHub => "GitHub",
+        }
+    }
+}
+
+/// What a provider proved, and nothing else. Built only by the broker (design §3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerifiedIdentity {
+    pub issuer: Issuer,
+    pub subject: String,
+    pub display: Option<String>,
+}
+
+impl VerifiedIdentity {
+    /// The credential this identity is. The display name is cleaned (no control characters, 100 chars).
+    pub fn cred(&self) -> CredKind {
+        let display = self.display.as_ref().map(|d| d.chars().filter(|c| !c.is_control()).take(100).collect::<String>()).filter(|d| !d.is_empty());
+        CredKind::External { issuer: self.issuer, subject: self.subject.clone(), display }
+    }
+}
+
+/// An in-app notice of a change to the account's sign-in methods (design §1.5): accounts without
+/// email still see them. The last [`MAX_NOTICES`] are kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Notice {
+    pub at: f64,
+    pub text: String,
+}
+pub const MAX_NOTICES: usize = 50;
 
 fn yes() -> bool {
     true
@@ -203,6 +273,7 @@ impl CredKind {
             CredKind::Email { .. } => "email",
             CredKind::Zafu { .. } => "zafu",
             CredKind::Passkey { .. } => "passkey",
+            CredKind::External { issuer, .. } => issuer.as_str(),
         }
     }
     /// What makes two credentials the same one (one account may hold it).
@@ -212,6 +283,7 @@ impl CredKind {
             CredKind::Email { address } => format!("email:{address}"),
             CredKind::Zafu { public_key } => format!("zafu:{}", public_key.to_ascii_lowercase()),
             CredKind::Passkey { cred_id, .. } => format!("passkey:{cred_id}"),
+            CredKind::External { issuer, subject, .. } => format!("ext:{}:{subject}", issuer.as_str()),
         }
     }
     /// Stable public id (`cred_<16 hex>`), for listing and removal.
@@ -225,6 +297,7 @@ impl CredKind {
             CredKind::Email { address } => address.clone(),
             CredKind::Zafu { public_key } => format!("zafu {}…", &public_key[..public_key.len().min(12)]),
             CredKind::Passkey { label, .. } => label.clone().unwrap_or_else(|| "passkey".into()),
+            CredKind::External { issuer, display, .. } => display.clone().unwrap_or_else(|| issuer.title().into()),
         }
     }
 }
@@ -253,6 +326,9 @@ pub struct Account {
     /// by the owner; None = no public profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
+    /// Sign-in methods added or removed, newest last, at most [`MAX_NOTICES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<Notice>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +412,10 @@ pub enum Challenge {
     /// user handle (the account id, or a fresh one for a new account).
     PasskeyRegister { account: Option<String>, user: String },
     PasskeyLogin,
+    /// A started external-identity flow (design §4.2); memory only, so a restart drops it.
+    ExtFlow(crate::extid::ExtFlow),
+    /// A proven identity no account holds, waiting for "create" or "link" (design §4.4).
+    ExtPending(crate::extid::ExtPending),
 }
 
 #[derive(Default)]
@@ -540,7 +620,7 @@ fn migrate_v1(db: &mut Db, now: f64) -> io::Result<()> {
         }
         let id = new_account_id()?;
         let cred = Credential { kind: CredKind::Ssh { fingerprint: fp, public_key: None, label: None, verified: true }, added: now, last_used: None };
-        db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![cred], auto: true, handle: None });
+        db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![cred], auto: true, handle: None, notices: Vec::new() });
         db.owned.entry(project).or_insert(Owned { owner: id, visibility: Visibility::Public, created: now });
     }
     Ok(())
@@ -770,7 +850,7 @@ impl Auth {
             None => {
                 let id = new_account_id().map_err(store_err)?;
                 let cred = Credential { kind: CredKind::Ssh { fingerprint: fingerprint.into(), public_key: public_key.map(String::from), label: None, verified: true }, added: now, last_used: Some(now) };
-                db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![cred], auto: true, handle: None });
+                db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![cred], auto: true, handle: None, notices: Vec::new() });
                 id
             }
         };

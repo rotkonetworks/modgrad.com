@@ -19,6 +19,7 @@ pub mod account;
 pub mod auth;
 pub mod bounded;
 pub mod error;
+pub mod extid;
 pub mod files;
 #[cfg(feature = "h3")]
 pub mod h3;

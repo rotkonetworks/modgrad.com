@@ -15,7 +15,11 @@ Live: `https://app.modgrad.com` (the obs app), SSH door `ssh ssh.modgrad.com`. T
 
 * No sshd, no MTA (purged). Manage with `pct enter 7470` from the host.
 * `nftables.conf`: default-deny inbound; 80/443 and the SSH door (public 22 redirected to the app's
-  unprivileged 2222); ICMP essentials.
+  unprivileged 2222); ICMP essentials. No global new-connection rate limit (review r17: one flood used
+  the shared bucket up and dropped everyone's SYNs; SYN cookies and nginx's per-client `limit_conn` do
+  that job). Output: the app's user (DynamicUser, uid 61184-65519) may talk to loopback and answer
+  connections clients opened, and nothing else (a new outbound connection from it is dropped). JMAP
+  mail needs one commented line there, with the mail host's address.
 * nginx 1.22 (Debian) on 80/443, `app.modgrad.com.nginx` (= `deploy/app/nginx/app.modgrad.com.conf`, upstream
   127.0.0.1:8790, certbot's TLS lines, HSTS 1 year, no subdomains). Let's Encrypt via certbot (nginx
   plugin), registered without an email; renewal by `certbot.timer`.
@@ -25,6 +29,26 @@ Live: `https://app.modgrad.com` (the obs app), SSH door `ssh ssh.modgrad.com`. T
   tokens, runs, boards, SSH host key).
 * unattended-upgrades on (Debian security).
 
+## Limits and the data volume (review r17)
+
+* `--min-free-gb 4` (in the unit): below 4 GiB free on the data volume, new projects, runs, appends and
+  uploads get 507 with `Retry-After: 300`; reads, sign-in and deletes work, so space can be freed.
+  Retention (`--anon-retention-days 30`) now really deletes unclaimed anonymous projects that saw no
+  write for 30 days (the dry-run flag is gone). Watch `df /var/lib/modgrad`; 507s in the nginx log mean
+  the floor is hit.
+* nginx spools a response that does not fit its buffers to `proxy_temp_path` (default
+  `/var/lib/nginx/proxy`), at most 8 MiB per connection, and none for `/api/v1/runs/.../(files|raw)/...`
+  (`proxy_max_temp_file_size 0`; the app's own send deadline frees a stalled reader). An upload is spooled to
+  `client_body_temp_path` (default `/var/lib/nginx/body`) up to 65 MiB per request. Both live on the CT's
+  root filesystem, which the app's floor does not watch; to bound them, mount small tmpfs on both
+  (`tmpfs /var/lib/nginx/body tmpfs size=1g,uid=<www-data>,gid=<www-data> 0 0`, same for `proxy`), or set
+  `proxy_temp_path`/`client_body_temp_path` to a directory on such a mount. Not done here: a full tmpfs
+  makes nginx answer 500 for big uploads, which is the right failure.
+* `--mail log` offers no email sign-in (`/auth/methods` says `email: false`, the route answers 501) and logs
+  nothing of a message. Passkey, zafu and SSH-key sign-in work.
+* Port 80: the dashboard gets a 308 to https; `/api`, `/graphql`, `/files`, `/mcp` and `/llms.txt` get 426
+  "use https" and no redirect.
+
 ## Deploy a new build
 
 The binary is cross-built for glibc 2.36 (zig `x86_64-linux-gnu.2.36` wrappers, `--features jmap`); the
@@ -33,8 +57,8 @@ sha256, `systemctl restart modgrad-app`.
 
 ## Open
 
-* Mail: `--mail log` (email sign-in links are only logged) until JMAP credentials are set as
-  `Environment=` in a drop-in and `--mail jmap` is used.
+* Mail: `--mail log` (no email sign-in at all) until JMAP credentials are set as `Environment=` in a drop-in
+  and `--mail jmap` is used; then uncomment the one JMAP line in the nftables output chain.
 * Backups of `/var/lib/modgrad`: target not chosen yet.
 * IPv6 (AAAA), and the cut-over of `modgrad.com` (static) and `/app` → 308 to `app.modgrad.com`
   (`deploy/app/nginx/modgrad.com-cutover.conf`).

@@ -18,7 +18,8 @@ ExecStart=/opt/modgrad/bin/modgrad-server \
   --ssh 0.0.0.0:2222 --ssh-host ssh.modgrad.com \
   --mcp \
   --quota-account-mb 5120 --quota-anon-mb 200 --quota-runs-per-project 100 \
-  --anon-retention-days 30 --retention-dry-run
+  --anon-retention-days 30 \
+  --min-free-gb 4
 Restart=on-failure
 RestartSec=2
 
@@ -45,6 +46,10 @@ ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# review r17 (R17-08): the app listens on 8790 (nginx) and 2222 (the SSH door) and binds nothing else
+SocketBindAllow=tcp:8790
+SocketBindAllow=tcp:2222
+SocketBindDeny=any
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

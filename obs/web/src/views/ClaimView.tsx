@@ -15,7 +15,8 @@ export default function ClaimView() {
     async (t) => {
       try {
         const r = await api.claimPeek(t);
-        setClaimLinkProject(r.project);
+        // a link to a project an account owns already claims nothing: the board must not say Unclaimed
+        if (r.claimed) forgetClaimLink(); else setClaimLinkProject(r.project);
         return r;
       } catch (e) {
         // spent (claimed), expired or deleted: nothing to keep in this tab

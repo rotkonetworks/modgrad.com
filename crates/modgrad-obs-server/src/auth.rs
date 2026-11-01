@@ -262,7 +262,7 @@ impl VerifiedIdentity {
     /// providers' usernames ([`username_like`]; a free-text name could read as part of the prompt's
     /// sentence, or overflow it: review r23, R23-04); otherwise, and when it is empty or renders
     /// blank, the provider's subject is shown, so the "add this login?" prompt never shows an empty
-    /// name (review r22, R22-04).
+    /// name (review r22, R22-04). [`CredKind::label`] shows it beside the stable id (review r24, R24-06).
     pub fn cred(&self) -> CredKind {
         let display = self.display.as_deref().map(clean_display).filter(|d| username_like(d)).or_else(|| Some(clean_display(&self.subject)).filter(|d| !d.is_empty()));
         CredKind::External { issuer: self.issuer, subject: self.subject.clone(), display }
@@ -365,8 +365,17 @@ impl CredKind {
             CredKind::Email { address } => address.clone(),
             CredKind::Zafu { public_key } => format!("zafu {}…", &public_key[..public_key.len().min(12)]),
             CredKind::Passkey { label, .. } => label.clone().unwrap_or_else(|| "passkey".into()),
-            // a name stored before review r23 that is not username-shaped shows as the subject
-            CredKind::External { issuer, subject, display } => display.clone().filter(|d| username_like(d)).or_else(|| Some(clean_display(subject)).filter(|d| !d.is_empty())).unwrap_or_else(|| issuer.title().into()),
+            // the provider's stable id always, and beside it the name if it is username-shaped (a name
+            // stored before review r23 that is not shows the id alone): a look-alike name next to
+            // another id reads as someone else's (review r24, R24-06)
+            CredKind::External { issuer, subject, display } => {
+                let sub = clean_display(subject);
+                let id = if sub.is_empty() { issuer.title().to_string() } else { format!("{} #{sub}", issuer.title()) };
+                match display.as_deref().filter(|d| username_like(d) && *d != sub) {
+                    Some(name) => format!("{name} ({id})"),
+                    None => id,
+                }
+            }
         }
     }
 }

@@ -108,6 +108,21 @@ async fn nth_mail(t: &T, n: usize) -> modgrad_obs_server::mail::Mail {
     panic!("no mail #{n}");
 }
 
+/// Wait for the first sign-in mail to `to` at or after index `from`. A sign-in method added a moment
+/// before sends a notice mail off the request, which may land after `from` was read: matching by
+/// position alone could take that notice (review r24, R24-03).
+async fn sign_in_mail(t: &T, from: usize, to: &str) -> modgrad_obs_server::mail::Mail {
+    let to = to.trim().to_lowercase();
+    for _ in 0..200 {
+        let found = t.mail.0.lock().unwrap().iter().skip(from).find(|m| m.to == to && m.body.contains("#email=")).cloned();
+        if let Some(m) = found {
+            return m;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no sign-in mail to {to} from #{from}");
+}
+
 fn link_token(m: &modgrad_obs_server::mail::Mail, kind: &str) -> String {
     let at = m.body.find(&format!("#{kind}=")).expect("link in the body") + kind.len() + 2;
     m.body[at..].split_whitespace().next().unwrap().to_string()
@@ -119,8 +134,7 @@ async fn email_sign_in(t: &T, address: &str, cookie: Option<&str>) -> (StatusCod
     // asked for from the same browser (signed in or not) that then opens the link
     let (c, _, v) = call(t, "POST", "/api/v1/auth/email", as_cookie(cookie), json!({ "email": address })).await;
     assert_eq!(c, StatusCode::ACCEPTED, "{v}");
-    let m = nth_mail(t, before).await;
-    assert_eq!(m.to, address.trim().to_lowercase());
+    let m = sign_in_mail(t, before, address).await;
     let (c, h, v) = call(t, "POST", "/api/v1/auth/email/consume", as_cookie(cookie), json!({ "token": link_token(&m, "email") })).await;
     (c, set_cookie(&h), v)
 }
@@ -131,7 +145,7 @@ async fn signed_in_raw(t: &T, address: &str) -> (String, String, String) {
     let before = t.mail.0.lock().unwrap().len();
     let (c, _, v) = call(t, "POST", "/api/v1/auth/email", as_cookie(None), json!({ "email": address })).await;
     assert_eq!(c, StatusCode::ACCEPTED, "{v}");
-    let m = nth_mail(t, before).await;
+    let m = sign_in_mail(t, before, address).await;
     let (c, h, v) = call(t, "POST", "/api/v1/auth/email/consume", as_cookie(None), json!({ "token": link_token(&m, "email") })).await;
     assert_eq!(c, StatusCode::OK, "{v}");
     (set_cookie(&h).expect("a session cookie"), v["account"]["id"].as_str().unwrap().to_string(), h.get("set-cookie").unwrap().to_str().unwrap().to_string())
@@ -685,7 +699,7 @@ async fn origin_mode(tag: &str, public: &str, host: &str, origin: &str, base: &s
     let before = t.mail.0.lock().unwrap().len();
     let (c, _, v) = call(&t, "POST", "/api/v1/auth/email", mk(None, origin, host), json!({ "email": "me@x.org" })).await;
     assert_eq!(c, StatusCode::ACCEPTED, "{v}");
-    let m = nth_mail(&t, before).await;
+    let m = sign_in_mail(&t, before, "me@x.org").await;
     assert!(m.body.contains(&format!("{base}/login#email=")), "{}", m.body);
     let (c, h, v) = call(&t, "POST", "/api/v1/auth/email/consume", mk(None, origin, host), json!({ "token": link_token(&m, "email") })).await;
     assert_eq!(c, StatusCode::OK, "{v}");
@@ -703,7 +717,7 @@ async fn origin_mode(tag: &str, public: &str, host: &str, origin: &str, base: &s
     assert!(sc.contains("Max-Age=0") && sc.contains(&format!("Path={path};")) && sc.contains("SameSite=Lax") && !sc.to_ascii_lowercase().contains("domain"), "{sc}");
     let (c, _, v) = call(&t, "POST", "/api/v1/auth/email", mk(None, origin, host), json!({ "email": "me@x.org" })).await;
     assert_eq!(c, StatusCode::ACCEPTED, "{v}");
-    let m = nth_mail(&t, before + 1).await;
+    let m = sign_in_mail(&t, before + 1, "me@x.org").await;
     let (_, h, _) = call(&t, "POST", "/api/v1/auth/email/consume", mk(None, origin, host), json!({ "token": link_token(&m, "email") })).await;
     let cookie = set_cookie(&h).unwrap();
     // CSRF: only the origin itself (never a path, never the other mode's origin)
@@ -828,7 +842,7 @@ async fn foreign_email_link_does_not_link() {
     let before = t.mail.0.lock().unwrap().len();
     let (c, _, _) = call(&t, "POST", "/api/v1/auth/email", Req::default(), json!({ "email": "attacker@x.org" })).await;
     assert_eq!(c, StatusCode::ACCEPTED);
-    let tok = link_token(&nth_mail(&t, before).await, "email");
+    let tok = link_token(&sign_in_mail(&t, before, "attacker@x.org").await, "email");
     let (c, h, v) = call(&t, "POST", "/api/v1/auth/email/consume", as_cookie(Some(&victim_cookie)), json!({ "token": tok })).await;
     assert_eq!((c, v["code"].as_str()), (StatusCode::CONFLICT, Some("link_other_session")), "{v}");
     assert!(set_cookie(&h).is_none());

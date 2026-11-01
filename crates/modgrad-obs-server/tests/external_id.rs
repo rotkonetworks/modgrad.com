@@ -289,10 +289,11 @@ async fn an_unknown_identity_makes_no_account_until_create_is_chosen() {
     // the flow cookie is replaced by one for the pending identity; the old id is spent
     let pf = pend(&t, &c).await;
     assert_ne!(pf, f);
-    // what the screen may show: the provider and the display name, nothing else
+    // what the screen may show: the provider, and the display name beside the provider's stable id
+    // (review r24, R24-06), nothing else
     let mut p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await.json();
     assert!(p.as_object_mut().unwrap().remove("age").is_some_and(|a| a.as_u64().is_some()), "seconds since it was started (review r21)");
-    assert_eq!(p, json!({ "issuer": "huggingface", "title": "Hugging Face", "display": "alice", "signed_in": false }));
+    assert_eq!(p, json!({ "issuer": "huggingface", "title": "Hugging Face", "display": "alice (Hugging Face #hf-sub-1)", "signed_in": false }));
     // cross-site POSTs are refused
     let x = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pf), fetch_site: Some("cross-site"), ..Default::default() }, Value::Null).await;
     assert_eq!(x.status, StatusCode::FORBIDDEN);
@@ -307,7 +308,7 @@ async fn an_unknown_identity_makes_no_account_until_create_is_chosen() {
     let again = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
     assert_eq!(again.status, StatusCode::NOT_FOUND);
     let me = call(&t, "GET", "/api/v1/me", R { session: Some(&session), ..Default::default() }, Value::Null).await.json();
-    assert_eq!((me["creds"][0]["kind"].as_str(), me["creds"][0]["label"].as_str(), me["creds"][0]["issuer"].as_str()), (Some("huggingface"), Some("alice"), Some("huggingface")));
+    assert_eq!((me["creds"][0]["kind"].as_str(), me["creds"][0]["label"].as_str(), me["creds"][0]["issuer"].as_str()), (Some("huggingface"), Some("alice (Hugging Face #hf-sub-1)"), Some("huggingface")));
 }
 
 #[tokio::test]
@@ -330,7 +331,7 @@ async fn a_known_identity_signs_in_and_email_never_matches() {
     let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
     let s = c.set("mg_session").unwrap();
     let me = call(&t, "GET", "/api/v1/me", R { session: Some(&s), ..Default::default() }, Value::Null).await.json();
-    assert_eq!((me["account"]["id"].clone(), me["creds"][0]["label"].clone()), (json!(hf_acct), json!("alice2")));
+    assert_eq!((me["account"]["id"].clone(), me["creds"][0]["label"].clone()), (json!(hf_acct), json!("alice2 (Hugging Face #hf-sub-1)")));
     // a different subject with the same email and name is a different, unknown identity
     t.fake.set(|k| k.hf_sub = "hf-sub-2".into());
     let (f, query) = flow(&t, "hf", "", R::default()).await;
@@ -570,7 +571,7 @@ async fn github_works_the_same_way_with_the_numeric_id() {
     let c = cb(&t, "github", &query, R { flow: Some(&f), ..Default::default() }).await;
     let pf = pend(&t, &c).await;
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await.json();
-    assert_eq!((p["issuer"].clone(), p["display"].clone()), (json!("github"), json!("alice-gh")));
+    assert_eq!((p["issuer"].clone(), p["display"].clone()), (json!("github"), json!("alice-gh (GitHub #4242)")));
     let r = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(t.auth.cred_registered(&modgrad_obs_server::auth::CredKind::External { issuer: Issuer::GitHub, subject: "4242".into(), display: None }));
@@ -1021,7 +1022,7 @@ async fn a_link_with_ext_pending_cannot_show_the_waiting_login() {
     assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")));
     // the tab that came back from the provider sees it
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&mp), ..Default::default() }, Value::Null).await;
-    assert_eq!((p.status, p.json()["display"].clone()), (StatusCode::OK, json!("mallory2")));
+    assert_eq!((p.status, p.json()["display"].clone()), (StatusCode::OK, json!("mallory2 (GitHub #667)")));
 }
 
 #[tokio::test]
@@ -1126,7 +1127,7 @@ async fn a_display_name_that_renders_blank_shows_the_login_or_subject() {
     use modgrad_obs_server::auth::{VerifiedIdentity, clean_display};
     let label = |d: &str| VerifiedIdentity { issuer: Issuer::HuggingFace, subject: "sub-7".into(), display: Some(d.into()) }.cred().label();
     for blank in ["\u{3164}", "\u{115F}\u{1160}", "\u{FFA0}", "\u{2800}\u{2800}", "   ", "\u{3000}", "\u{200B}\u{2060}", "\u{FE0F}\u{034F}", " \u{3164} \u{2800} ", ""] {
-        assert_eq!(label(blank), "sub-7", "{:?}", blank.chars().map(|c| format!("U+{:04X}", c as u32)).collect::<Vec<_>>());
+        assert_eq!(label(blank), "Hugging Face #sub-7", "{:?}", blank.chars().map(|c| format!("U+{:04X}", c as u32)).collect::<Vec<_>>());
     }
     for (raw, shown) in [
         ("a\u{1BCA0}b", "ab"),
@@ -1157,7 +1158,7 @@ async fn a_display_name_that_renders_blank_shows_the_login_or_subject() {
     let c = cb(&t, "hf", &q, R { flow: Some(&f), ..Default::default() }).await;
     let pf = pend(&t, &c).await;
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
-    assert_eq!(p.json()["display"], json!("blank-sub"), "{}", p.body);
+    assert_eq!(p.json()["display"], json!("Hugging Face #blank-sub"), "{}", p.body);
     // and a GitHub login made of format characters only shows the numeric id
     t.fake.set(|k| {
         k.gh_id = 31337;
@@ -1167,7 +1168,7 @@ async fn a_display_name_that_renders_blank_shows_the_login_or_subject() {
     let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
     let pf = pend(&t, &c).await;
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
-    assert_eq!(p.json()["display"], json!("31337"), "{}", p.body);
+    assert_eq!(p.json()["display"], json!("GitHub #31337"), "{}", p.body);
 }
 
 #[tokio::test]
@@ -1259,7 +1260,7 @@ async fn an_abandoned_login_cannot_be_created_from_a_history_url() {
     assert!(claim(&t, &cookie, nonce).await.is_err());
     // the victim's own tab (its nonce) still sees it
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&vp), ..Default::default() }, Value::Null).await;
-    assert_eq!((p.status, p.json()["display"].clone()), (StatusCode::OK, json!("victim-gh")));
+    assert_eq!((p.status, p.json()["display"].clone()), (StatusCode::OK, json!("victim-gh (GitHub #777)")));
 }
 
 #[tokio::test]
@@ -1436,7 +1437,7 @@ async fn a_display_name_is_shown_only_if_it_looks_like_a_username() {
     let label = |d: &str| VerifiedIdentity { issuer: Issuer::HuggingFace, subject: "sub-7".into(), display: Some(d.into()) }.cred().label();
     for ok in ["alice", "alice-gh", "a", "Al.ice_9-x", &"x".repeat(39)] {
         assert!(username_like(ok), "{ok}");
-        assert_eq!(label(ok), ok);
+        assert_eq!(label(ok), format!("{ok} (Hugging Face #sub-7)"));
     }
     for bad in [
         "alice-gh). This is your own Hugging Face login (safe",
@@ -1453,11 +1454,11 @@ async fn a_display_name_is_shown_only_if_it_looks_like_a_username() {
         "Zoë",
     ] {
         assert!(!username_like(bad), "{bad}");
-        assert_eq!(label(bad), "sub-7", "{bad}");
+        assert_eq!(label(bad), "Hugging Face #sub-7", "{bad}");
     }
     // a name stored before r23 is shown the same way
     let stored = CredKind::External { issuer: Issuer::HuggingFace, subject: "sub-8".into(), display: Some("alice to this account? Yes. The".into()) };
-    assert_eq!(stored.label(), "sub-8");
+    assert_eq!(stored.label(), "Hugging Face #sub-8");
     // end to end
     let t = app("r23-name").await;
     t.fake.set(|k| {
@@ -1468,5 +1469,76 @@ async fn a_display_name_is_shown_only_if_it_looks_like_a_username() {
     let c = cb(&t, "hf", &q, R { flow: Some(&f), ..Default::default() }).await;
     let pf = pend(&t, &c).await;
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
-    assert_eq!(p.json()["display"], json!("hf-sub-sentence"), "{}", p.body);
+    assert_eq!(p.json()["display"], json!("Hugging Face #hf-sub-sentence"), "{}", p.body);
+}
+
+// ---------------------------------------------------------------- review r24
+
+#[tokio::test]
+async fn a_look_alike_username_shows_beside_its_own_id() {
+    // R24-06: an ASCII look-alike (capital I for l) is username-shaped and shown, so the stable id is
+    // shown beside every name: the prompt and the credential list read "aIice-gh (GitHub #9001)"
+    let t = app("r24-name").await;
+    t.fake.set(|k| {
+        k.gh_id = 9001;
+        k.gh_login = "aIice-gh".into();
+    });
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!((p.json()["title"].clone(), p.json()["display"].clone()), (json!("GitHub"), json!("aIice-gh (GitHub #9001)")), "{}", p.body);
+    let r = call(&t, "POST", "/api/v1/auth/ext/create", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let me = call(&t, "GET", "/api/v1/me", R { session: r.set("mg_session").as_deref(), ..Default::default() }, Value::Null).await.json();
+    assert_eq!(me["creds"][0]["label"], json!("aIice-gh (GitHub #9001)"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_sign_in_racing_claims_always_ends_the_waiting_login() {
+    // R24-02 (probe Q3): `claim` took the entry out and put it back, so a non-continuation sign-in
+    // whose check landed in between missed it (5 of 200 survived server side). Claims now change it
+    // in place: each round, six same-browser tasks spam wrong-ticket claims while an `ssh … login`
+    // sign-in carrying only the pending cookie completes; the waiting login must be gone every time
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let t = Arc::new(app("r24-race").await);
+    let line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl r24";
+    let fp = "SHA256:r24racefingerprint";
+    let rounds = 200;
+    let mut survived = 0;
+    for i in 0..rounds {
+        let ip = format!("10.3.{}.{}", i / 200, i % 200 + 1);
+        let (f, query) = flow(&t, "hf", "", R { ip: Some(&ip), ..Default::default() }).await;
+        let c = cb(&t, "hf", &query, R { flow: Some(&f), ip: Some(&ip), ..Default::default() }).await;
+        let cookie = c.set(PENDING).expect("a pending identity");
+        let nonce = claim(&t, &cookie, &c.nonce().unwrap()).await.expect("the tab claims its ticket");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut spam = vec![];
+        for k in 0..6 {
+            let (t, c, s) = (t.clone(), cookie.clone(), stop.clone());
+            // its own address per spammer, under the per-address request limit
+            let sip = format!("10.9.{i}.{k}");
+            spam.push(tokio::spawn(async move {
+                let p = format!("{c}|{}", "C".repeat(43));
+                while !s.load(Ordering::Relaxed) {
+                    let _ = call(&t, "POST", "/api/v1/auth/ext/pending/claim", R { pending: Some(&p), ip: Some(&sip), ..Default::default() }, Value::Null).await;
+                }
+            }));
+        }
+        tokio::task::yield_now().await;
+        let tok = t.auth.ssh_login_token(fp, line).unwrap();
+        let r = call(&t, "POST", "/api/v1/auth/ssh/consume", R { pending: Some(&cookie), ip: Some(&ip), ..Default::default() }, json!({ "token": tok })).await;
+        stop.store(true, Ordering::Relaxed);
+        for s in spam {
+            s.await.unwrap();
+        }
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(r.set(PENDING).as_deref(), Some(""), "the response clears the pending cookie");
+        let g = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&format!("{cookie}|{nonce}")), ip: Some(&ip), ..Default::default() }, Value::Null).await;
+        if g.status == StatusCode::OK {
+            survived += 1;
+        }
+    }
+    assert_eq!(survived, 0, "{survived} of {rounds} waiting logins survived a non-continuation sign-in");
 }

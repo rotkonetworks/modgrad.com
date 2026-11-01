@@ -117,16 +117,14 @@ fn ticket(st: &AppState) -> Option<(String, (String, f64))> {
 /// A new claim ticket for the pending identity `id` (a continuation came back to its tab): the tab's
 /// nonce ends, and the tab claims a new one with the ticket. None if it is gone.
 fn renew_ticket(st: &AppState, id: &str) -> Option<String> {
-    let (c, until) = st.auth.take_challenge_until(id.as_bytes())?;
-    let Challenge::ExtPending(mut p) = c else {
-        st.auth.restore_challenge(id.as_bytes(), c, until);
-        return None;
-    };
-    let fresh = ticket(st);
-    p.tab = String::new();
-    p.ticket = fresh.as_ref().map(|(_, k)| k.clone());
-    st.auth.restore_challenge(id.as_bytes(), Challenge::ExtPending(p), until);
-    fresh.map(|(t, _)| t)
+    // changed in place: a sign-in that ends it meanwhile cannot find it missing (review r24, R24-02)
+    st.auth.update_challenge(id.as_bytes(), |c| {
+        let Challenge::ExtPending(p) = c else { return None };
+        let fresh = ticket(st);
+        p.tab = String::new();
+        p.ticket = fresh.as_ref().map(|(_, k)| k.clone());
+        fresh.map(|(t, _)| t)
+    })?
 }
 
 /// Does this request come from the tab holding the pending identity's nonce? Then a sign-in it
@@ -418,20 +416,17 @@ fn pending_for(st: &AppState, h: &HeaderMap, me: Option<&str>) -> Result<(String
 /// the tab's nonce is replaced. Any failure is [`no_pending`] (review r23, R23-01/02).
 pub(crate) async fn claim(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
     let id = pending_id(&h).ok_or_else(no_pending)?;
-    let (c, until) = st.auth.take_challenge_until(id.as_bytes()).ok_or_else(no_pending)?;
-    let Challenge::ExtPending(mut p) = c else {
-        st.auth.restore_challenge(id.as_bytes(), c, until);
-        return Err(no_pending());
-    };
-    let live = p.ticket.as_ref().is_some_and(|(kept, t_until)| *t_until > modgrad_obs::now_unix() && nonce_matches(&h, kept));
-    let fresh = if live { secret() } else { None };
-    let Some((nonce, kept)) = fresh else {
-        st.auth.restore_challenge(id.as_bytes(), Challenge::ExtPending(p), until);
-        return Err(no_pending());
-    };
-    p.ticket = None;
-    p.tab = kept;
-    st.auth.restore_challenge(id.as_bytes(), Challenge::ExtPending(p), until);
+    // checked and spent in place, under one lock: two claims cannot both win, and the entry is never
+    // out of the store, so a sign-in that ends it meanwhile cannot miss it (review r24, R24-02)
+    let nonce = st.auth.update_challenge(id.as_bytes(), |c| {
+        let Challenge::ExtPending(p) = c else { return None };
+        let live = p.ticket.as_ref().is_some_and(|(kept, t_until)| *t_until > modgrad_obs::now_unix() && nonce_matches(&h, kept));
+        let (nonce, kept) = if live { secret()? } else { return None };
+        p.ticket = None;
+        p.tab = kept;
+        Some(nonce)
+    });
+    let nonce = nonce.flatten().ok_or_else(no_pending)?;
     let mut r = json_status(StatusCode::OK, json!({ "nonce": nonce }));
     r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(r)
@@ -467,10 +462,17 @@ pub(crate) async fn create(AxState(st): AxState<AppState>, peer: Option<ConnectI
     if session(&st, &h).is_some() {
         return Err(perr(StatusCode::CONFLICT, "signed_in", "you are signed in: add this login to your account, or sign out to create a new account"));
     }
-    let (_, until) = st.auth.take_challenge_until(id.as_bytes()).map(|(c, e)| (c, e)).ok_or_else(|| perr(StatusCode::GONE, "ext_expired", "this sign-in expired; start again"))?;
+    // held for this create in place: its tab nonce is set aside, so a second create (or link) finds
+    // no match, while the entry stays in the store for a sign-in that ends it (review r24, R24-02)
+    let held = st.auth.update_challenge(id.as_bytes(), |c| match c {
+        Challenge::ExtPending(q) if !q.tab.is_empty() && nonce_matches(&h, &q.tab) => Some(std::mem::take(&mut q.tab)),
+        _ => None,
+    });
+    let tab = held.flatten().ok_or_else(|| perr(StatusCode::GONE, "ext_expired", "this sign-in expired; start again"))?;
     let kind = p.identity.cred();
     match finish_core(&st, &h, peer, None, kind, true, true) {
         Ok(f) => {
+            st.auth.take_challenge(id.as_bytes());
             let mut r = json_status(StatusCode::OK, json!({ "account": { "id": f.account, "created": f.created_at }, "linked": f.linked, "created": f.created, "next": p.dest.fragment() }));
             r.headers_mut().append(header::SET_COOKIE, pending_cookie("", 0));
             if let Some(c) = f.cookie {
@@ -479,8 +481,16 @@ pub(crate) async fn create(AxState(st): AxState<AppState>, peer: Option<ConnectI
             Ok(r)
         }
         Err(e) => {
-            // a limit says "later": the pending identity waits out its own lifetime
-            st.auth.restore_challenge(id.as_bytes(), Challenge::ExtPending(p), until);
+            // a limit says "later": the pending identity waits out its own lifetime, with its tab
+            // nonce back, unless a sign-in ended it (or a continuation renewed it) meanwhile
+            st.auth.update_challenge(id.as_bytes(), |c| {
+                if let Challenge::ExtPending(q) = c
+                    && q.tab.is_empty()
+                    && q.ticket.is_none()
+                {
+                    q.tab = tab;
+                }
+            });
             Err(e)
         }
     }

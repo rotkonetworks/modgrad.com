@@ -705,16 +705,15 @@ impl Auth {
         (*e > Self::now()).then(|| c.clone())
     }
 
-    /// Put back a challenge taken for an action that was refused without being tried (a stale
-    /// session asked to link): its owner can sign in again and retry within the same lifetime.
-    pub fn restore_challenge(&self, bytes: &[u8], c: Challenge, expires: f64) {
-        self.db.write().unwrap().challenges.insert(hash_bytes(bytes), (c, expires));
-    }
-
-    /// Take a challenge back with its expiry (see [`Auth::restore_challenge`]).
-    pub fn take_challenge_until(&self, bytes: &[u8]) -> Option<(Challenge, f64)> {
-        let (c, e) = self.db.write().unwrap().challenges.remove(&hash_bytes(bytes))?;
-        (e > Self::now()).then_some((c, e))
+    /// Change a live challenge in place, under one write lock: `f` sees it and answers; None if it
+    /// is unknown or expired. No other request ever finds it missing meanwhile, so a sign-in that
+    /// ends it cannot miss it while it is being changed (it replaces a take-and-put-back: review r24,
+    /// R24-02).
+    pub fn update_challenge<R>(&self, bytes: &[u8], f: impl FnOnce(&mut Challenge) -> R) -> Option<R> {
+        let now = Self::now();
+        let mut db = self.db.write().unwrap();
+        let (c, e) = db.challenges.get_mut(&hash_bytes(bytes))?;
+        (*e > now).then(|| f(c))
     }
 
     /// The account that holds the credential with this key, if any (matching is by key only:
@@ -1484,7 +1483,7 @@ mod tests {
         // renamed on the provider: same account
         let again = a.sign_in(None, hf("42", "alice-renamed")).unwrap();
         assert_eq!((again.account.as_str(), again.created), (one.account.as_str(), false));
-        assert_eq!(a.account(&one.account).unwrap().creds[0].kind.label(), "alice-renamed");
+        assert_eq!(a.account(&one.account).unwrap().creds[0].kind.label(), "alice-renamed (Hugging Face #42)");
         // same subject at another issuer, same display name: another identity
         let gh = a.sign_in(None, CredKind::External { issuer: Issuer::GitHub, subject: "42".into(), display: Some("alice".into()) }).unwrap();
         assert_ne!(gh.account, one.account);

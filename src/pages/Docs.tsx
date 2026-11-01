@@ -67,7 +67,7 @@ function DocsView(props: { c: Collection }) {
       </aside>
 
       {/* content */}
-      <main class="min-w-0">
+      <div class="min-w-0">
         {/* below lg the sidebar is hidden: the same list, folded */}
         <details class="lg:hidden mb-8 border border-line rounded">
           <summary class="cursor-pointer px-4 py-2.5 text-[.9rem] font-550">{c().label}: all pages</summary>
@@ -128,7 +128,7 @@ function DocsView(props: { c: Collection }) {
             </>
           )}
         </Show>
-      </main>
+      </div>
 
       {/* on-page toc */}
       <aside class="hidden xl:block">

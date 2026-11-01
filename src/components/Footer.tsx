@@ -33,7 +33,7 @@ const cols: { title: string; links: Link[] }[] = [
     links: [
       { label: "Tracker source (older than the live build)", href: site.trackerRepo, ext: true, title: trackerSourceNote },
       { label: "SDK source", href: site.repo, ext: true },
-      { label: "Discussions", href: site.discussions, ext: true },
+      { label: "Discussions (SDK repository)", href: site.discussions, ext: true },
       { label: "Contact", href: "/contact" },
     ],
   },

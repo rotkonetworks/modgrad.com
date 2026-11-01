@@ -13,7 +13,7 @@ export default function Contact() {
   useDocMeta(() => ({
     title: "Community & contact",
     description:
-      "Ask questions in the open on GitHub Discussions, file issues, or get in touch about building on modgrad or funding where it's headed.",
+      "Ask questions in the open on GitHub Discussions (in the SDK repository), file issues, or get in touch about building on modgrad or funding where it's headed.",
     path: "/contact",
   }));
 
@@ -121,11 +121,12 @@ export default function Contact() {
             <div class="eyebrow mb-3">Open forum</div>
             <h2 class="text-lg mb-2">Ask in public</h2>
             <p class="text-sm text-dim leading-relaxed mb-4">
-              Questions, ideas, and design discussion happen on GitHub Discussions,
-              searchable, and open to everyone.
+              Questions, ideas, and design discussion happen on GitHub Discussions in
+              the SDK repository (rotkonetworks/modgrad), searchable and open to
+              everyone.
             </p>
             <a href={site.discussions} target="_blank" rel="noopener" class="btn btn-ghost w-full justify-center">
-              Open Discussions ↗
+              Open Discussions (SDK repository) ↗
             </a>
           </div>
           <div class="card card-hover">

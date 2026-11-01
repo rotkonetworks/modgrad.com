@@ -85,7 +85,7 @@ emit(
   "/contact",
   variant(
     "Community & contact — modgrad",
-    "Ask questions in the open on GitHub Discussions, file issues, or get in touch about building on modgrad or funding where it's headed.",
+    "Ask questions in the open on GitHub Discussions (in the SDK repository), file issues, or get in touch about building on modgrad or funding where it's headed.",
     "/contact",
   ),
 );

@@ -26,5 +26,5 @@
 - [Tracker source on GitHub](https://github.com/rotkonetworks/modgrad.com) (the published branch predates the live build: last updated 2026-10-13; the W&B support is not in it yet)
 - [Tracker issues](https://github.com/rotkonetworks/modgrad.com/issues)
 - [Rust SDK source on GitHub](https://github.com/rotkonetworks/modgrad)
-- [Discussions](https://github.com/rotkonetworks/modgrad/discussions)
+- [Discussions, in the SDK repository](https://github.com/rotkonetworks/modgrad/discussions) (the tracker repository has none)
 - [Contact](https://modgrad.com/contact)

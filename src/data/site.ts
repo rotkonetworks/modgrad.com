@@ -7,6 +7,7 @@ export const site = {
   url: "https://modgrad.com",
   /** the Rust SDK */
   repo: repos.sdk,
+  /** GitHub Discussions are enabled only on the SDK repository; label links to it so */
   discussions: "https://github.com/rotkonetworks/modgrad/discussions",
   issues: repos.sdkIssues,
   /** the tracker (app.modgrad.com) and this site */

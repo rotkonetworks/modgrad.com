@@ -2,7 +2,7 @@
 title: Rust SDK
 section: Rust SDK
 order: 100
-description: modgrad's Rust SDK is a Cargo workspace of crates for Continuous Thought Machines, compute backends and training. What is published, how to build it, a first brain in twenty lines, and the known issues in the published code.
+description: modgrad's Rust SDK is a Cargo workspace of crates for Continuous Thought Machines, compute backends and training. What is published, why it does not build from a clean clone yet, a first brain in twenty lines, which packages need ROCm, and the known issues in the published code.
 ---
 
 # Rust SDK
@@ -29,16 +29,20 @@ published yet. Where these pages mention something that is only on the developme
 branch, they say so. The [research results](/research/results) were produced on the
 development branch.
 
-## Add it
+## It does not build from a clean clone yet
 
-```toml
-[dependencies]
-modgrad-ctm = { git = "https://github.com/rotkonetworks/modgrad" }
-modgrad-compute = { git = "https://github.com/rotkonetworks/modgrad" }
-modgrad-training = { git = "https://github.com/rotkonetworks/modgrad" }
-```
+The published `main` branch fails before it compiles anything. `modgrad-compute`
+has a path dependency on `candle-kernels` in a `candle` checkout beside the
+repository (`../../../candle/candle-kernels`), outside the repository itself.
+Cargo loads optional path dependencies too, so on a clean clone `cargo metadata`
+fails for the whole workspace, and a git dependency on the repository fails the
+same way. Behind that, the `penumbra_arena` example has absolute path dependencies
+that exist only on our machines, and the repository records a submodule
+(`isis/benchmarks/fusion-blossom`) with no URL.
 
-Rust 2024 edition.
+Publishing an SDK that builds from a clean clone is next. Until then this page
+describes the published API; it does not give install or build commands, because
+they would fail. The crates use the Rust 2024 edition.
 
 ## A first brain
 
@@ -67,28 +71,31 @@ let reply = nc.chat("hello", 100, 0.8);
 ```
 
 `regional_train_token` runs one token forward and backward and adds to the
-gradients; `opt.step` applies them. Other presets on `RegionalConfig`:
-`four_region`, `eight_region`, `eight_region_medium`, `eight_region_large`,
+gradients; `opt.step` applies them. Other presets on `RegionalConfig` include
+`four_region`, `eight_region`, `eight_region_medium`, `eight_region_large` and
 `eight_region_billion`.
 
-For a whole program in one file, `minictm` is the shortest example:
+For a whole program in one file, `minictm` (`examples/minictm`) is the shortest
+example. It trains on a text file and saves `minictm.bin`; run with `--chat` and
+no `--data`, it loads that file and chats. It needs ROCm to build (below).
 
-```bash
-cargo run -p minictm --release -- --data train.txt --steps 5000
-cargo run -p minictm --release -- --data train.txt --steps 5000 --chat
-```
+## Which packages need ROCm
 
-## Build
+The ROCm backend links the system HIP, hipBLAS and MIOpen libraries at build time,
+so a package that turns it on does not build without ROCm installed. CUDA is
+different: `cudarc` loads `libcuda.so` at run time, so CUDA support builds without
+CUDA installed. In the published workspace:
 
-```bash
-cargo build --release                    # default features: CPU, plus CUDA loaded at runtime
-cargo build --release --features rocm    # adds AMD ROCm (needs HIP and hipBLAS at link time)
-cargo test  --release
-```
+| package | GPU backends on by default | builds without ROCm |
+|---|---|---|
+| the library crates (`modgrad-ctm`, `modgrad-compute`, `modgrad-training`, ...) | none (CPU) | yes |
+| the root package `modgrad` (what a bare `cargo build` builds) | CUDA, loaded at run time | yes |
+| `isis-runtime` | ROCm | only with `--no-default-features` |
+| `isis` | ROCm | no: it pulls in `isis-runtime` with its defaults |
+| `minictm`, `modgrad-debugger`, `lm_validate`, `qwen_chat` | ROCm, through `isis-runtime` | no: they have no feature that turns it off |
+| the whole workspace (`--workspace`) | all of the above | no, not even with `--no-default-features` |
 
-CUDA is in the default features because `cudarc` loads `libcuda.so` at run time, so
-the build works without CUDA installed. ROCm is opt-in because it links the system
-HIP libraries at build time. See [compute backends](/docs/compute-gpu).
+See [compute backends](/docs/compute-gpu).
 
 ## Known issues in the published code
 

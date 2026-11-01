@@ -36,8 +36,9 @@ python3 modgrad_pipe.py my-run -- cargo run --release -p my-trainer
 ```
 
 The SDK's own `minictm` example prints lines of this shape on stderr
-(`step   100: loss=2.310 avg50=2.400 acc=31/64`): the parser takes the step, `loss`
-and the other values, and reads a fraction like `31/64` as `acc` and `acc_total`.
+every 200 steps (`step   200: loss=2.310 avg50=2.400 acc=11/32`): the parser takes the
+step, `loss` and the other values, and reads a fraction like `11/32` as `acc` and
+`acc_total`.
 The line formats it understands are listed under
 [log raw text](/docs/http-api#log-raw-text).
 

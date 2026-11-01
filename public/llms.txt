@@ -12,7 +12,7 @@
 - [Agent quickstart on the app](https://app.modgrad.com/llms.txt)
 
 ## Rust SDK
-- [Rust SDK](https://modgrad.com/docs/sdk): what is published, how to build, a first brain, known issues
+- [Rust SDK](https://modgrad.com/docs/sdk): what is published, why it does not build from a clean clone yet, which packages need ROCm, a first brain, known issues
 - [The CTM](https://modgrad.com/docs/continuous-thought-machine): ticks, neuron-level memory, U-Net synapse, synchronization, early exit, BPTT
 - [Crates](https://modgrad.com/docs/crates): the published crates, the isis runtime, the debugger, examples
 - [Compute backends](https://modgrad.com/docs/compute-gpu): CPU/CUDA/ROCm/KFD/Vulkan dispatch and GPU residency

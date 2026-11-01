@@ -15,3 +15,9 @@ declare module "virtual:docs" {
   export const pages: DocPage[];
   export const sections: DocSection[];
 }
+
+declare module "virtual:research" {
+  import type { DocPage, DocSection } from "virtual:docs";
+  export const pages: DocPage[];
+  export const sections: DocSection[];
+}

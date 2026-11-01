@@ -6,7 +6,8 @@ import Footer from "@/components/Footer";
 // Home is the landing page — import it directly so it paints in the first mount
 // (lazy-loading it inserts content after Header/Footer and causes a large CLS).
 import Home from "@/pages/Home";
-const Docs = lazy(() => import("@/pages/Docs"));
+const Docs = lazy(() => import("@/pages/Docs").then((m) => ({ default: m.DocsPage })));
+const Research = lazy(() => import("@/pages/Docs").then((m) => ({ default: m.ResearchPage })));
 const Contact = lazy(() => import("@/pages/Contact"));
 const Play = lazy(() => import("@/pages/Play"));
 
@@ -36,6 +37,8 @@ export default function App() {
       <Route path="/" component={Home} />
       <Route path="/docs" component={Docs} />
       <Route path="/docs/:slug" component={Docs} />
+      <Route path="/research" component={Research} />
+      <Route path="/research/:slug" component={Research} />
       <Route path="/play" component={Play} />
       <Route path="/contact" component={Contact} />
       <Route path="*" component={Docs} />

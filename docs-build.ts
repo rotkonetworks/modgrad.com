@@ -1,12 +1,20 @@
-// Build-time docs pipeline. Reads src/docs/*.md, parses frontmatter, renders
-// HTML with markdown-it, injects heading ids + a table of contents.
+// Build-time docs pipeline. Reads a collection of markdown pages (src/docs/*.md: the
+// tracker docs at /docs; src/research/*.md: the research pages at /research), parses
+// frontmatter, renders HTML with markdown-it, injects heading ids + a table of contents.
 // Shared by the Vite virtual-module plugin (dev/build) and prerender.ts (SEO).
 import { readFileSync, readdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import MarkdownIt from "markdown-it";
 
-const DOCS_DIR = join(dirname(fileURLToPath(import.meta.url)), "src/docs");
+const ROOT = dirname(fileURLToPath(import.meta.url));
+
+/** The two page collections: their source directory and their URL base. */
+export const COLLECTIONS = {
+  docs: { dir: join(ROOT, "src/docs"), base: "/docs" },
+  research: { dir: join(ROOT, "src/research"), base: "/research" },
+} as const;
+export type Collection = keyof typeof COLLECTIONS;
 
 const md = new MarkdownIt({ html: false, linkify: true, typographer: true });
 
@@ -57,10 +65,11 @@ function render(body: string): { html: string; toc: TocItem[] } {
   return { html, toc };
 }
 
-export function buildDocs(): { pages: DocPage[]; sections: DocSection[] } {
-  const files = readdirSync(DOCS_DIR).filter((f) => f.endsWith(".md"));
+export function buildCollection(c: Collection): { pages: DocPage[]; sections: DocSection[] } {
+  const dir = COLLECTIONS[c].dir;
+  const files = readdirSync(dir).filter((f) => f.endsWith(".md"));
   const pages: DocPage[] = files.map((file) => {
-    const raw = readFileSync(join(DOCS_DIR, file), "utf-8");
+    const raw = readFileSync(join(dir, file), "utf-8");
     const { meta, body } = parseFrontmatter(raw);
     const { html, toc } = render(body);
     return {
@@ -88,3 +97,6 @@ export function buildDocs(): { pages: DocPage[]; sections: DocSection[] } {
 
   return { pages, sections };
 }
+
+export const buildDocs = () => buildCollection("docs");
+export const buildResearch = () => buildCollection("research");

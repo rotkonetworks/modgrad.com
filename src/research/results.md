@@ -1,0 +1,154 @@
+---
+title: Results
+section: Research
+order: 20
+description: A dated log of modgrad's pre-registered results, newest first, with the verdict each test recorded (YES, NO, INCONCLUSIVE, VOID), the deciding numbers, and what each one does and does not show.
+---
+
+# Results
+
+Newest first. Each entry is a test that was pre-registered (question, metric, the
+bar for YES and our prediction written down before it ran), with the verdict as
+recorded. The code and the full write-ups are on our development branch, not yet
+published; the names (M3d, T-offramp, ...) are the ones used there.
+
+## Summary
+
+| date | test | question | verdict |
+|---|---|---|---|
+| 2026-11-01 | M3d | Is the CTM as good a memory key as an MLP? | **NO** (claim 1) |
+| 2026-11-01 | T-offramp | Do new facts land on units that already know the entity? | **INCONCLUSIVE** |
+| 2026-11-01 | T-growth2 | Do neurons grow toward related inputs? (longer run) | **NO** |
+| 2026-11-01 | T-growth | Do neurons grow toward related inputs? | **NO** |
+| 2026-11-01 | M3c | Does a learned key recall games from distant positions? | **YES** |
+| 2026-11-01 | M-cmp2 | Does a flat CTM with a shared encoder match the spatial CTM on mazes? | **NO** |
+| 2026-10-31 | M-cmp | Does the flat-token CTM match the spatial CTM on mazes? | **NO** |
+| 2026-10-31 | M3b | Does any memory beat raw boards at a fixed byte budget? | **NO** |
+| 2026-10-31 | M3a | Are the chess-recall baselines sound? | **VALID** |
+| 2026-10-31 | E2 | Do more ticks help behaviour cloning? | **NO** |
+| 2026-10-31 | E1 | Does the brain's memory improve a language model's answers over BM25? | **VOID** |
+| 2026-10-31 | G1 | Do n-gram hints help a small GPT? | G1a **NO**, G1b **YES** |
+| 2026-10-19 to 10-30 | C-series | Do extra ticks pay on two-hop recall? | mostly **NO** |
+| 2026-10-10 | S2 | Does a spatial CTM reach a decent maze level? | **YES** (DECENT) |
+| 2026-10-10 | Graph vs block | Does a graph of CTM blocks beat one block? | **no difference** |
+
+## Mazes
+
+**S2, spatial CTM (2026-10-10): DECENT.** A CTM on the pixel lattice (one CTM
+block with shared weights per pixel, 27.5k parameters), trained only on 10,000 11×11
+mazes, predicts the path mask; the route is then walked from the start on the
+model's mask alone and checked by the maze rules. Bar: walk-solve ≥ 90% at 11×11
+and ≥ 70% at 17×17. Result over 3 seeds: **99.4 ± 0.8% (11×11), 96.6 ± 1.5%
+(17×17)**; at 160 ticks, 25×25 93.4% and 33×33 81.4% on mazes of any distance.
+Solve rate keeps rising with ticks past the 40 it trained with.
+
+**M-cmp, flat-token CTM (2026-10-31): NO.** The same mazes and parameter count
+(28,120 vs 27,522), but the CTM reads a flat token sequence with a learned position
+table and predicts one move at a time. Walk-solve: **2.7% (11×11), 0.3% (17×17)**,
+against a bar of S2 minus 5 points. 62% of its parameters were the position table,
+and it was far from converged at S2's step count; the NO is for this recipe at this
+budget.
+
+**M-cmp2, shared local encoder (2026-11-01): NO.** The flat core again, but with a
+convolutional encoder shared across positions and no position table (27,252
+parameters). Walk-solve: **53.5% (11×11), 34.6% (17×17)**; the bar was 89.4 at
+11×11. The position table was most of M-cmp's collapse, but sharing alone does not
+make one 32-unit core match a CTM spread over the lattice: 87.5% per-move accuracy
+compounds over a walk.
+
+## One block or a graph
+
+**Graph vs block (2026-10-10): no difference.** A task with two streams (parity of
+fixed bits and recall of a delayed symbol), a graph of 3 CTM blocks against one
+block with at least its parameters, 3 seeds. Version 1: graph 96.5 ± 4.5, block
+99.8 ± 0.3. Version 2 (harder): graph 23.4 ± 2.9, block 20.5 ± 7.0. Decision: the
+single block is the model; a graph is used only if it wins a new pre-registered
+comparison. (An earlier 21×21 maze result in the SDK README that favoured an
+8-region graph predates two training bugs found later; see
+[known issues](/docs/sdk#known-issues-in-the-published-code).)
+
+## Ticks
+
+**E2, more ticks in behaviour cloning (2026-10-31): NO.** A CTM learns chess moves
+from a greedy one-ply teacher, 3 seeds. Read at tick 8 it matches the teacher more
+often than the same model read at tick 1 (+0.079), but against a model trained for
+one tick, 8 ticks match only slightly more often (+0.018) and do not play better
+against a random player (−0.018; the bar was +0.03). Ticks 1 to 7 of the 8-tick
+model were never trained, which makes the first comparison unfair.
+
+**C-series, two-hop recall (2026-10-19 to 2026-10-30): mostly NO.** A long series of
+pre-registered tests of whether a reader that ticks can chase a two-hop question
+through stored lines: find the first line, follow its name to the second. The extra
+ticks rarely paid. Examples: C25b, the ticking chain 19.6 vs a one-tick reader 19.2;
+C26, ticks did not improve a language model's answers (22.3 vs 21.9, BM25 21.1);
+C31, the last of the series, found neither a two-layer transformer reader (66.8)
+nor the ticking chain (67.3) beat one CTM tick on the trained store (71.1). Where
+chaining did work (C27f, 98.0 at 4 ticks, 4 of 4 seeds), it relied on a hard rule:
+snapping to the top line's name and masking lines already visited.
+
+## Memory: recalling chess games (the M3 "Carlsen test")
+
+Given a position, recall the game: white, black, date, event, the next move, the
+result. Data: Lichess games from 2013-01. Cues are the exact stored position, a
+`near` position 1 to 4 plies away, a `far` position 15 to 30 plies away (from M3c),
+a `novel` position from an unstored game, or a `shuffled` one.
+
+**M3a, baselines (2026-10-31): VALID.** The baseline deciders behave as the checks
+require. A nearest-board search over every stored position identifies the players
+from a `near` cue 0.987 of the time at 1,000 games and 0.945 at 100,000: raw
+square-by-square similarity is a strong baseline.
+
+**M3b, fixed byte budget (2026-10-31): NO.** At 32 or 128 bytes per game, no
+compressed memory (random 64-bit sketches, k-winners-take-all episodic codes,
+hashed chunks) beat simply keeping a few raw boards per game, at any of the four
+(store size, budget) cells. Hashed chunks were worst (0.16 to 0.31 identity on
+`near` cues).
+
+**M3c, a learned key (2026-11-01): YES.** A small MLP trained contrastively to map
+positions of the same game to nearby 64-bit codes beats the raw-board store on
+`far` cues by **+0.32 to +0.49** identity accuracy at every cell, and loses nothing
+on `near` cues. A second training seed gives the same verdict (seeds within 0.023).
+It is not better at telling real positions from shuffled ones, which strong human
+players do easily.
+
+**M3d, the CTM as the key (2026-11-01): NO on the main claim.** The same training,
+with a CTM (4 ticks, 200,144 parameters) in place of the MLP (426,560). It beats the
+raw-board store and the random sketches on `far` cues, but is **0.075 to 0.122 below
+the MLP** (the bar was within 0.05). Its tick-4 code beats its tick-1 code by +0.31
+to +0.41, but the code head was trained on tick 4 only, so that does not show that
+thinking helps. One training seed.
+
+## Memory in a language model
+
+**E1, memory to answers (2026-10-31): VOID.** Does the brain's memory of notes
+give a frozen language model better answers to two-hop questions than BM25
+retrieval? The run is void by its own sanity rule: given the gold lines, the model
+scored 67.8% on multiple choice, under the required 70. Reported only descriptively:
+brain 52.8 vs BM25 47.3 (+5.5, 3 of 4 seeds).
+
+**G1, n-gram hints (2026-10-31, one seed each).** A 61M-parameter GPT trained on
+CPU on 72M tokens. G1a, "the plain stack reaches validation loss 4.20": **NO**
+(4.369). G1b, "hints from n-gram matches in a 4-billion-token index help": **YES**,
+validation loss 4.154 with hints vs 4.369 without (bar −0.05), lower at every eval.
+
+**T-offramp (2026-11-01): INCONCLUSIVE.** When 64 new facts about known entities are
+written into the plastic weights of a language model, are the most-changed units the ones that
+already respond to that entity? Enrichment over a random-fact control: **2.58×**
+(95% CI 2.16 to 3.02); the bar was ≥ 3× for YES and < 1.5× for NO. Synthetic names
+gave the same 2.57×, so the effect may not depend on prior knowledge.
+
+## How networks grow
+
+Two tests of an outside hypothesis (N. Cammarata, *Neural Networks Are Already
+Clean*, Goodfire 2026), which we hold as a prior our tests can overturn: a neuron
+grows outward from what it already responds to.
+
+**T-growth (2026-11-01): NO.** During chess behaviour cloning, for each of 128
+neurons, are the new members of its top-64 inputs closer to its old ones than a
+shuffled-neuron control? Bar: YES in ≥ 80% of neurons, NO at ≤ 50%. Result:
+**50.0%** (seed 0), 50.0% and 46.9% on seeds 1 and 2. The direction is consistent
+but small.
+
+**T-growth2 (2026-11-01): NO.** The same with a longer run (48,000 steps) and a
+board-based similarity: **40.6%**, then 37.5% and 38.3%. Under a game-phase measure,
+62 to 68% of neurons pass, which the pre-registered rule does not count.

@@ -4,7 +4,8 @@
 import { readFileSync, writeFileSync, mkdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-import { buildDocs } from "./docs-build";
+import { buildDocs, buildResearch, type DocPage } from "./docs-build";
+import { redirects } from "./src/data/redirects";
 import { siteCopy } from "./src/data/copy";
 import { hero, sections as sec } from "./src/data/landing";
 
@@ -65,16 +66,6 @@ const homeBody =
   `<h2>${h(sec.status.h2)}</h2>${sec.status.body.map(p).join("")}</main>`;
 emit("/", variant(siteCopy.title, DEFAULT_DESC, "/").replace('<div id="app"></div>', `<div id="app">${homeBody}</div>`));
 
-// docs index
-emit(
-  "/docs",
-  variant(
-    "Documentation — modgrad",
-    "modgrad documentation — architecture, the SDK crates, compute, and the runtime.",
-    "/docs",
-  ),
-);
-
 // play — interactive demo
 emit(
   "/play",
@@ -95,18 +86,41 @@ emit(
   ),
 );
 
-// one page per doc
-const { pages } = buildDocs();
-for (const p of pages) {
-  emit(`/docs/${p.slug}`, variant(`${p.title} — modgrad`, p.description || DEFAULT_DESC, `/docs/${p.slug}`));
+// docs and research: one page per markdown file, its text written into <div id="app"> as for
+// the home page, and each collection's index (/docs, /research) as its first page.
+const docBody = (p: DocPage) => `<main data-prerender><article>${p.html}</article></main>`;
+const withBody = (html: string, p: DocPage) => html.replace('<div id="app"></div>', `<div id="app">${docBody(p)}</div>`);
+const docs = buildDocs().pages;
+const research = buildResearch().pages;
+const indexDesc = {
+  "/docs": "modgrad docs: track training runs on app.modgrad.com (wandb, HTTP, SSH, MCP, projects, limits) and the Rust SDK for Continuous Thought Machines.",
+  "/research": "modgrad research: Continuous Thought Machines in Rust, memory, and a dated log of pre-registered results with their verdicts.",
+};
+const pagePaths: string[] = [];
+for (const [base, pages, label] of [["/docs", docs, "Docs"], ["/research", research, "Research"]] as const) {
+  emit(base, withBody(variant(`${label} — modgrad`, indexDesc[base], `${base}/${pages[0].slug}`), pages[0]));
+  pagePaths.push(base);
+  for (const p of pages) {
+    emit(`${base}/${p.slug}`, withBody(variant(`${p.title} — modgrad`, p.description || DEFAULT_DESC, `${base}/${p.slug}`), p));
+    pagePaths.push(`${base}/${p.slug}`);
+  }
+}
+
+// old docs URLs: a page that sends readers (and crawlers, via canonical) to the new home
+for (const [from, to] of Object.entries(redirects)) {
+  const target = to.split("#")[0];
+  const html = variant("Moved — modgrad", DEFAULT_DESC, target)
+    .replace("</head>", `<meta http-equiv="refresh" content="0; url=${esc(to)}"><meta name="robots" content="noindex"></head>`)
+    .replace('<div id="app"></div>', `<div id="app"><main data-prerender><p>This page moved to <a href="${esc(to)}">${esc(to)}</a>.</p></main></div>`);
+  emit(from, html);
 }
 
 // sitemap.xml
-const urls = ["/", "/play", "/contact", "/docs", ...pages.map((p) => `/docs/${p.slug}`)];
+const urls = ["/", "/play", "/contact", ...pagePaths];
 const sitemap =
   `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
   urls.map((u) => `  <url><loc>${SITE}${u}</loc></url>`).join("\n") +
   `\n</urlset>\n`;
 writeFileSync(join(dist, "sitemap.xml"), sitemap);
 
-console.log(`prerendered ${pages.length + 4} routes + sitemap`);
+console.log(`prerendered ${pagePaths.length + 3} routes, ${Object.keys(redirects).length} redirects + sitemap`);

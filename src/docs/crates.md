@@ -45,6 +45,7 @@ Lower layers don't depend on higher ones: `modgrad-compute` doesn't know about
 | **modgrad-prompts** | shared system and user prompts |
 | **modgrad-wasm** | WebAssembly bindings, the engine behind [/play](/play) |
 | **sonotxt** | text-to-speech (Orpheus 3B + SNAC) on ROCm |
+| **anneal** | decentralized, verifiable DiffusionBlocks training (research; a workspace member outside `crates/`) |
 
 ## Not published yet
 
@@ -71,7 +72,9 @@ and the core CTM trains without any of them.
 ## Runtime, debugger and examples
 
 **isis** is a runtime built on the crates: a region-graph brain with multimodal input
-and an interactive mode. You don't need it to use the SDK.
+and an interactive mode. You don't need it to use the SDK. It turns on ROCm by
+default, so it needs ROCm installed to build; see
+[which packages need ROCm](/docs/sdk#which-packages-need-rocm).
 
 ```bash
 isis train model.bin          # byte curriculum; --multimodal --images ... --audio ...
@@ -93,8 +96,9 @@ synchronization, with pause, step and token injection:
 modgrad-debugger 127.0.0.1:4747
 ```
 
-**Examples.** The workspace has about 36 example binaries, among them `minictm` (a
-single-file trainer), `mazes` and `maze_viz`, `parity` (CPU/GPU numerical parity),
+**Examples.** The workspace has 35 example packages, among them `minictm` (a
+single-file trainer), `mazes` and `maze_viz`, `parity` (the bit-parity task: tick
+depth and adaptive exit against accuracy),
 `bench_brain_crossover`, `lm_validate` (byte-level transformer training with a
 held-out split), `qwen_chat` (Qwen2.5 inference), the `blt_*` examples, and vision
 probes such as `cifar10_probe` and `v4ctm_classifier`.

@@ -36,9 +36,10 @@ across PCIe on every call. A `GpuVec` keeps a buffer on the device, and the
 resident `Linear` types cover the common cases:
 
 - `LinearResident` (fp32) and `LinearResidentBf16` (half the memory)
-- `LinearResidentQuantized`: Q4_K/Q5_K/Q6_K weights with fused dequant-matvec
-- `LinearResidentStreaming`: weights fetched from a VRAM pool per call, for models
-  too large to keep resident in 8 GB
+- `LinearResidentQuantized`: Q4_K weights on the host, dequantised into an fp32 device buffer when uploaded
+  (the fused Q4_K/Q5_K/Q6_K dequant-matvec kernels are separate ROCm ops)
+- `LinearResidentStreaming`: weights uploaded on demand and optionally evicted
+  after each call, so layers can take turns in 8 GB of VRAM
 
 The SDK README reports resident matvec at 1024×512 as 55× and 5.6× faster than the
 path that copies through the host, on the GPU below.
@@ -47,14 +48,16 @@ path that copies through the host, on the GPU below.
 
 End-to-end maze training times from
 [`docs/GPU_BENCHMARKS.md`](https://github.com/rotkonetworks/modgrad/blob/main/docs/GPU_BENCHMARKS.md)
-(measured 2026-04), on an AMD Radeon RX 7600M XT (gfx1102), single runs:
+(measured 2026-04), on an AMD Radeon RX 7600M XT (gfx1102), single runs. The rows
+are different configurations (maze size and step count differ), so compare CPU and
+ROCm within a row, not times across rows:
 
-| `d_model` | CPU | ROCm | difference |
-|-----------|-----|------|------------|
-| 128 | 140 s | 144 s | −3% (dispatch overhead dominates) |
-| 256 | 657 s | 603 s | +8% |
-| 384 | 465 s | 393 s | +15% |
-| 512 | 696 s | 661 s | +5% |
+| `d_model` | maze | steps | CPU | ROCm | ROCm time saved |
+|-----------|------|-------|-----|------|-----------------|
+| 128 | 11×11 | 500 | 140 s | 144 s | −3% (dispatch overhead dominates) |
+| 256 | 21×21 | 300 | 657 s | 603 s | +8% |
+| 384 | 21×21 | 200 | 465 s | 393 s | +15% |
+| 512 | 21×21 | 200 | 696 s | 661 s | +5% |
 
 Eval results were bit-identical between CPU and ROCm in every row.
 

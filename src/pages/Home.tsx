@@ -123,11 +123,6 @@ export default function Home() {
               </li>
             )}
           </For>
-          <li>
-            <a href={s.research.source[1]} target="_blank" rel="noopener" class="text-accent underline underline-offset-4">
-              {s.research.source[0]} ↗
-            </a>
-          </li>
         </ul>
       </section>
 

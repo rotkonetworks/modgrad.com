@@ -93,6 +93,7 @@ CUDA installed. In the published workspace:
 | `isis-runtime` | ROCm | only with `--no-default-features` |
 | `isis` | ROCm, and CUDA (through `modgrad`) | no: it pulls in `isis-runtime` with its defaults |
 | `minictm`, `modgrad-debugger`, `lm_validate`, `qwen_chat` | ROCm, through `isis-runtime` | no: they have no feature that turns it off |
+| `multimodal_smoke`, `cortex_cerebellum_reader`, `eight_region_v2_brain_smoke`, `qwen_cerebellum_smoke`, and the six `blt_*` examples | ROCm, through `modgrad-compute` (asked for in their `Cargo.toml`) | no |
 | the whole workspace (`--workspace`) | all of the above | no, not even with `--no-default-features` |
 
 See [compute backends](/docs/compute-gpu).

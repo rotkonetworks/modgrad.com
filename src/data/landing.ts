@@ -83,13 +83,12 @@ export const sections = {
       "modgrad is also a Rust SDK for Continuous Thought Machines: small recurrent networks that think over many internal ticks. We built the tracker to watch our own runs, and we are building the neuron view because loss curves alone could not tell us why a run worked. The board above is one of our own runs.",
     ],
     links: [
+      ["The Rust SDK: what is published, and why it does not build from a clean clone yet", "/docs/sdk"],
       ["The Continuous Thought Machine", "/docs/continuous-thought-machine"],
       ["The Rust crates", "/docs/crates"],
       ["Watch a small brain think, in your browser", "/play"],
       ["Results, verdicts included", "/research/results"],
     ],
-    // the SDK's repository (the tracker's is linked from the hero and the status card)
-    source: ["SDK source on GitHub", repos.sdk],
   },
   status: {
     id: "status",

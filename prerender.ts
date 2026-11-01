@@ -64,8 +64,7 @@ const homeBody =
   `<h2>${h(sec.neurons.h2)}</h2>${sec.neurons.body.map(p).join("")}` +
   `<h2>${h(sec.pricing.h2)}</h2>${sec.pricing.body.map(p).join("")}` +
   `<h2>${h(sec.research.h2)}</h2>${sec.research.body.map(p).join("")}` +
-  `<ul>${sec.research.links.map(([a, b]) => `<li><a href="${b}">${h(a)}</a></li>`).join("")}` +
-  `<li><a href="${sec.research.source[1]}">${h(sec.research.source[0])}</a></li></ul>` +
+  `<ul>${sec.research.links.map(([a, b]) => `<li><a href="${b}">${h(a)}</a></li>`).join("")}</ul>` +
   `<h2>${h(sec.status.h2)}</h2>${sec.status.body.map(p).join("")}` +
   `<p>${h(sec.status.source.pre)}<a href="${sec.status.source.href}">${h(sec.status.source.link)}</a>${h(sec.status.source.post)}</p>` +
   `<p><a href="${sec.status.issues[1]}">${h(sec.status.issues[0])}</a></p></main>`;

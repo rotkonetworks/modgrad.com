@@ -74,7 +74,9 @@ and the core CTM trains without any of them.
 **isis** is a runtime built on the crates: a region-graph brain with multimodal input
 and an interactive mode. You don't need it to use the SDK. It turns on ROCm by
 default, so it needs ROCm installed to build; see
-[which packages need ROCm](/docs/sdk#which-packages-need-rocm).
+[which packages need ROCm](/docs/sdk#which-packages-need-rocm). Like the rest of the
+published workspace, it and the debugger below do not build from a clean clone yet;
+see [the SDK page](/docs/sdk#it-does-not-build-from-a-clean-clone-yet).
 
 ```bash
 isis train model.bin          # byte curriculum; --multimodal --images ... --audio ...

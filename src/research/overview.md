@@ -51,6 +51,8 @@ Most recent verdicts are NO, and we publish those too.
   random-code store with the same anchors). A CTM as that key beats designed codes
   but not a plain MLP.
 - **How networks grow.** Two tests of whether a neuron's new top inputs are close to
-  its old ones both came out NO.
+  its old ones both came out NO. The note
+  [Is a recurrent network already clean?](/research/already-clean) puts these and the
+  other tests of the same outside hypothesis side by side, with figures.
 
 Every number above, with its date and verdict: [results](/research/results).

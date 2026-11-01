@@ -1,0 +1,49 @@
+/* Figures of /research/already-clean (loaded with the figure chunk only). */
+.note-fig {
+  margin: 1.8rem 0 2rem;
+  --sq-light: #ece4d4;
+  --sq-dark: #b9a98d;
+  --sq-mark: rgba(98, 67, 217, 0.28);
+  --sq-coord: rgba(27, 24, 34, 0.55);
+  --s1: #2a78d6;
+  --s2: #eb6834;
+  --s3: #1baf7a;
+  --zone-no: color-mix(in srgb, var(--text-mute) 10%, transparent);
+  --zone-yes: color-mix(in srgb, var(--pos) 12%, transparent);
+}
+[data-theme="dark"] .note-fig {
+  --sq-light: #cfc6b4;
+  --sq-dark: #8f8169;
+  --sq-mark: rgba(167, 139, 250, 0.45);
+  --sq-coord: rgba(20, 19, 26, 0.6);
+  --s1: #3987e5;
+  --s2: #d95926;
+  --s3: #199e70;
+}
+.note-fig figcaption { font-size: .86rem; line-height: 1.55; color: var(--text-mute); margin-top: .7rem; }
+.note-fig .fig-box { border: 1px solid var(--line); border-radius: 6px; background: var(--bg-card); padding: 14px; }
+.note-fig .fig-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
+.note-fig .fig-btn {
+  font: inherit; font-size: .8rem; padding: 4px 10px; border: 1px solid var(--line-2); border-radius: 999px;
+  background: transparent; color: var(--text-dim); cursor: pointer; min-height: 32px;
+}
+.note-fig .fig-btn[aria-pressed="true"] { color: var(--text); border-color: var(--text); font-weight: 600; }
+.note-fig .fig-readout { font-family: var(--mono); font-size: .76rem; color: var(--text-dim); min-height: 2.6em; line-height: 1.45; }
+.note-fig .fig-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: .78rem; color: var(--text-dim); margin-top: 6px; }
+.note-fig .fig-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.note-fig svg text { font-family: var(--sans); }
+.note-fig .boards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 560px) { .note-fig .boards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.note-fig .board-cap { font-family: var(--mono); font-size: .72rem; color: var(--text-dim); margin-top: 3px; display: flex; justify-content: space-between; gap: 4px; }
+.note-fig .tag-new { color: var(--accent); font-weight: 650; }
+.note-fig .strip { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 3px; margin-top: 12px; }
+.note-fig .strip button {
+  font: inherit; font-family: var(--mono); font-size: .68rem; line-height: 1.35; padding: 5px 1px; border: 1px solid var(--line);
+  border-radius: 4px; background: transparent; color: var(--text-dim); cursor: pointer; text-align: center;
+}
+.note-fig .strip button[aria-pressed="true"] { border-color: var(--accent); color: var(--text); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.note-fig .strip b { display: block; color: var(--text); font-weight: 600; font-size: .74rem; }
+.note-fig input[type="range"] { width: 100%; accent-color: var(--accent); }
+.note-fig .two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+@media (max-width: 640px) { .note-fig .two { grid-template-columns: 1fr; } }
+.note-fig .sub { font-size: .8rem; font-weight: 600; color: var(--text); margin-bottom: 2px; }

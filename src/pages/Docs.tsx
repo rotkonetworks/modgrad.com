@@ -1,5 +1,5 @@
 import { A, Navigate, useLocation, useParams } from "@solidjs/router";
-import { For, Show, createMemo } from "solid-js";
+import { For, Show, createEffect, createMemo, onCleanup } from "solid-js";
 import { useDocMeta } from "@/lib/meta";
 import { adjacent, collections, getPage, type Collection } from "@/lib/docs";
 import { redirects } from "@/data/redirects";
@@ -121,7 +121,7 @@ function DocsView(props: { c: Collection }) {
           {(p) => (
             <>
               <div class="eyebrow mb-3">{p().section}</div>
-              <article class="prose" innerHTML={p().html} />
+              <article class="prose" innerHTML={p().html} ref={(el) => mountFigures(el, () => p().html)} />
 
               <nav class="grad-rule mt-14 mb-6" />
               <PrevNext c={c()} slug={p().slug} />
@@ -151,6 +151,39 @@ function DocsView(props: { c: Collection }) {
       </aside>
     </div>
   );
+}
+
+/** Mounts the interactive figures of a page (```figure <name> slots, see docs-build.ts) when
+ *  they come near the viewport; the figure code is a separate chunk loaded only then. */
+function mountFigures(el: HTMLElement, html: () => string) {
+  createEffect(() => {
+    html(); // re-run when the page (and so the article's HTML) changes
+    const slots = [...el.querySelectorAll<HTMLElement>("[data-figure]")];
+    if (!slots.length) return;
+    const disposers: (() => void)[] = [];
+    let dead = false;
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (!e.isIntersecting) continue;
+          io.unobserve(e.target);
+          const fig = e.target as HTMLElement;
+          import("@/research/already-clean/figures").then((m) => {
+            const slot = fig.querySelector<HTMLElement>(".note-fig-slot");
+            if (dead || !slot) return;
+            disposers.push(m.mountFigure(fig.dataset.figure!, slot));
+          });
+        }
+      },
+      { rootMargin: "400px 0px" },
+    );
+    slots.forEach((s) => io.observe(s));
+    onCleanup(() => {
+      dead = true;
+      io.disconnect();
+      disposers.forEach((d) => d());
+    });
+  });
 }
 
 function PrevNext(props: { c: Collection; slug: string }) {

@@ -151,6 +151,8 @@ prior knowledge.
 
 Two tests of an outside hypothesis (N. Cammarata, *Neural Networks Are Already
 Clean*, Goodfire 2026): a neuron grows outward from what it already responds to.
+The research note [Is a recurrent network already clean?](/research/already-clean)
+reads these together with M-cmp2, M3c, M3d and T-offramp, with figures.
 
 **T-growth (2026-11-01): NO.** During chess behaviour cloning, for each of 128
 neurons, are the new members of its top-64 inputs closer to its old ones than a

@@ -20,6 +20,21 @@ const md = new MarkdownIt({ html: false, linkify: true, typographer: true });
 // only link text that carries its scheme: a bare "app.modgrad.com" would become http://
 md.linkify.set({ fuzzyLink: false });
 
+// ```figure <name> fences become an interactive-figure slot: the fence body is the caption
+// (inline markdown), written into the static HTML; src/pages/Docs.tsx mounts the figure
+// component <name> into the slot when it scrolls near the viewport (lazy chunk).
+const defaultFence = md.renderer.rules.fence!;
+md.renderer.rules.fence = (tokens, idx, options, env, self) => {
+  const t = tokens[idx];
+  const m = t.info.trim().match(/^figure\s+([a-z0-9-]+)$/);
+  if (!m) return defaultFence(tokens, idx, options, env, self);
+  return (
+    `<figure class="note-fig" data-figure="${m[1]}">` +
+    `<div class="note-fig-slot" style="min-height:300px"></div>` +
+    `<figcaption>${md.renderInline(t.content.trim())}</figcaption></figure>\n`
+  );
+};
+
 export type TocItem = { level: number; text: string; id: string };
 export type DocPage = {
   slug: string;

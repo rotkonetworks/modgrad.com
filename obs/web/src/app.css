@@ -399,6 +399,8 @@ a.btnlink.pri { border-color: var(--frame); font-weight: 600; }
 .portal details.other { margin: 10px 0; }
 .portal details.other > summary { cursor: pointer; font: 12px var(--mono); color: var(--muted); padding: 2px 0; }
 .pbox.createlink, .pbox.nudge { border-color: var(--frame); margin: 8px 0; }
+/* a provider's display name: its own bidi run (the <bdi>), code-styled, wrapped anywhere, never wider than the box (review r23, R23-04) */
+.extname { font-family: var(--mono); overflow-wrap: anywhere; word-break: break-word; display: inline-block; max-width: 100%; vertical-align: bottom; }
 ul.notices { margin: 4px 0; padding-left: 18px; font-size: 12px; }
 .keepbanner { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; border: 1px solid var(--frame); background: var(--panel); padding: 6px 10px; margin: 6px 0; font-size: 12px; }
 .keepbanner button { font: 12px var(--mono); padding: 3px 8px; }

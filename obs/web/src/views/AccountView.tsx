@@ -1,7 +1,7 @@
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { api, ApiError, projectNameProblem, type Cred, type MintedToken } from '@/logic/account';
 import { webauthn } from '@/logic/account';
-import { me, meError, refreshMe, signOut, goLogin, heldAnonTokens, extPending, extLink, extCancel, extAge } from '@/stores/account';
+import { me, meError, refreshMe, signOut, goLogin, heldAnonTokens, extPending, extLink, extCancel, extAge, confirmNeeded } from '@/stores/account';
 import { showToast } from '@/stores/ui';
 import { EmailMethod, ExternalButton, externalMethod, externalMethods, PasskeyMethod, SshMethod, ZafuMethod } from '@/components/SignInMethods';
 import { ConfirmButton, CopyLine, Msg, When, useAction } from '@/components/PortalBits';
@@ -49,7 +49,7 @@ function AddLogin() {
   return (
     <Show when={extPending()}>{(p) => (
       <div class="pbox createlink" role="group" aria-label={`Add the ${p().title} login to this account`}>
-        <p><b>Add the {p().title} login <span class="mono">{p().display}</span> to this account?</b></p>
+        <p><b>Add the {p().title} login <bdi class="extname">{p().display}</bdi> to this account?</b></p>
         <p class="note">This {p().title} login was used in this browser {extAge(p())}. If that was not you (a shared computer), press Cancel.</p>
         <p class="note">After this, signing in with {p().title} opens this account. It needs a sign-in from the last 10 minutes; if you are asked to confirm, use a method under "Confirm it's you" below (this login keeps waiting), then press Add again.</p>
         <div class="prow">
@@ -150,13 +150,16 @@ function Credentials() {
         )}</For></tbody>
       </table></div>
       <Msg err={a.err()} />
-      <h3 class="psub">Confirm it's you</h3>
-      <p class="note">Adding or removing a sign-in method, creating a token that may spend credits and deleting the account need a sign-in from the last 10 minutes. Sign in again here with a method this account already has (an email link to one of its addresses works too).</p>
-      <div class="pgrid">
-        <For each={ownExternal()}>{(id) => <div class="pbox"><h3>{externalMethod(id)!.title}</h3><ExternalButton id={id} next="account" verb="Confirm" /><p class="note">Signs in again with this account's {externalMethod(id)!.title} login. A login waiting to be added stays.</p></div>}</For>
-        <Show when={webauthn().available()}><div class="pbox"><h3>Passkey</h3><PasskeyMethod mode="login" /></div></Show>
-        <div class="pbox"><h3>zafu wallet</h3><ZafuMethod mode="login" /></div>
-      </div>
+      {/* only when needed: the session is stale, or an action asked for it */}
+      <Show when={confirmNeeded()}>
+        <h3 class="psub">Confirm it's you</h3>
+        <p class="note">Adding or removing a sign-in method, creating a token that may spend credits and deleting the account need a sign-in from the last 10 minutes. Sign in again here with a method this account already has (an email link to one of its addresses works too).</p>
+        <div class="pgrid">
+          <For each={ownExternal()}>{(id) => <div class="pbox"><h3>{externalMethod(id)!.title}</h3><ExternalButton id={id} next="account" verb="Confirm" /><p class="note">Signs in again with this account's {externalMethod(id)!.title} login. A login waiting to be added stays.</p></div>}</For>
+          <Show when={webauthn().available()}><div class="pbox"><h3>Passkey</h3><PasskeyMethod mode="login" /></div></Show>
+          <div class="pbox"><h3>zafu wallet</h3><ZafuMethod mode="login" /></div>
+        </div>
+      </Show>
       <h3 class="psub">Add another</h3>
       <div class="pgrid">
         <For each={externalMethods()}>{(m) => <div class="pbox"><h3>{m.title}</h3><ExternalButton id={m.id} next="account" verb="Add" /><p class="note">You confirm it here before it is added.</p></div>}</For>

@@ -70,7 +70,8 @@ function CreateOrLink(props: { title: string; display: string; next: string }) {
   const [other, setOther] = createSignal(false);
   return (
     <div class="pbox createlink" role="group" aria-label={`No modgrad account uses this ${props.title} login`}>
-      <p><b>No modgrad account uses this {props.title} login</b> <span class="mono">({props.display})</span>.</p>
+      {/* the provider's name in its own bidi run, wrapped anywhere: it cannot reorder or overflow the sentence (review r23, R23-04) */}
+      <p><b>No modgrad account uses this {props.title} login</b> (<bdi class="extname">{props.display}</bdi>).</p>
       <Show when={!other()} fallback={<p class="note">Sign in below with a way this account already has. You will then be asked to add the {props.title} login to it.</p>}>
         <p class="note">Create an account for it, or sign in another way to add it to the account you already have.</p>
       </Show>
@@ -86,9 +87,10 @@ function CreateOrLink(props: { title: string; display: string; next: string }) {
           {/* a provider started from here continues this login: it comes back to this tab and asks to add it (review r22) */}
           <For each={externalMethods().filter((m) => m.title !== props.title)}>{(m) => <ExternalButton id={m.id} next={props.next} />}</For>
           <div class="pgrid">
-            <div class="pbox"><h3>Email</h3><EmailMethod /></div>
             <div class="pbox"><h3>zafu wallet</h3><ZafuMethod mode="login" /></div>
           </div>
+          {/* an email link opens in another tab, and a sign-in outside this tab ends the waiting login (review r23, R23-01) */}
+          <p class="note">With an email link: sign in with it, then add the {props.title} login from your account page.</p>
         </div>
       </Show>
     </div>

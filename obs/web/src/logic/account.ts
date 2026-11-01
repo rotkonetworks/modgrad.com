@@ -19,7 +19,7 @@ export interface Cred { kind: CredKind; id: string; label: string; added: number
 export interface Project { name: string; visibility: 'private' | 'public'; runs: number; last_unix: number | null; anon: boolean; expires?: number | null }
 export interface Session { id: string; created: number; last_seen: number; ua: string; current: boolean }
 export interface Token { id: string; project: string; label: string; created: number; expires: number | null; last_used: number | null; spend?: boolean }
-export interface Me { account: AccountSummary; creds: Cred[]; projects: Project[]; sessions: Session[]; tokens: Token[]; notices?: Notice[] }
+export interface Me { account: AccountSummary; creds: Cred[]; projects: Project[]; sessions: Session[]; tokens: Token[]; notices?: Notice[]; /** seconds this session may still change ways in without confirming it's you (absent: an older server) */ fresh_for?: number }
 export interface SignedIn { account: AccountSummary | string; linked?: boolean; created?: boolean; next?: string }
 export interface MintedToken { id: string; token: string }
 export interface ZafuChallenge { challenge_hex: string; statement: string; expires: number }
@@ -36,7 +36,7 @@ const FRIENDLY: Record<string, string> = {
   bad_name: 'Project names are 3 to 40 characters: lowercase letters, digits and hyphens, starting with a letter or digit.',
   last_cred: 'This is the only way into the account. Add another credential before removing it.',
   ext_expired: 'That sign-in took too long or was already used. Start again.',
-  ext_tab: 'That login is waiting in the tab that came back from the provider. Continue there, or start again.',
+  ext_tab: 'No login is waiting in this tab (it was finished, cancelled or replaced, or another sign-in here ended it). Start again.',
   signed_in: 'You are signed in. Add this login to your account, or sign out to make a new account.',
 };
 function friendly(status: number, code: string, server: string, retryAfter: string | null): string {
@@ -88,13 +88,23 @@ export const zafu = (): ZafuDriver => impl.zafu;
 /** listeners for 401 signed_out from any call (the account store clears its state) */
 const signedOutHooks: (() => void)[] = [];
 export const onSignedOut = (fn: () => void): void => { signedOutHooks.push(fn); };
+/** listeners for 403 reauth from any call (the account page then shows "Confirm it's you") */
+const reauthHooks: (() => void)[] = [];
+export const onReauth = (fn: () => void): void => { reauthHooks.push(fn); };
+/** the waiting login's tab nonce, if this tab holds one: sent with every call, so that a sign-in
+ *  from this tab (a passkey or zafu on the create-or-link screen) is that login's continuation and
+ *  does not end it (review r23, R23-01) */
+let tabNonce: () => string = () => '';
+export const useTabNonce = (f: () => string): void => { tabNonce = f; };
 
 async function call<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
-  const r = await impl.transport(method, path, body, headers);
+  const n = tabNonce();
+  const r = await impl.transport(method, path, body, n ? { [EXT_NONCE_HEADER]: n, ...(headers ?? {}) } : headers);
   if (r.status >= 200 && r.status < 300) return r.body as T;
   const b = (r.body && typeof r.body === 'object' ? r.body : {}) as { error?: string; code?: string };
   const code = b.code || (r.status === 401 ? 'signed_out' : r.status === 429 ? 'rate_limited' : '');
   if (r.status === 401) for (const f of signedOutHooks) f();
+  if (code === 'reauth') for (const f of reauthHooks) f();
   throw new ApiError(r.status, code, friendly(r.status, code, b.error || '', r.retryAfter), b as Record<string, unknown>);
 }
 
@@ -152,7 +162,8 @@ export const api = {
   deleteAccount: (confirm: string) => call<void>('DELETE', 'me', { confirm }),
   setHandle: (handle: string | null) => call<{ handle: string | null }>('PATCH', 'me', { handle }),
   // the waiting login is shown, created or added only by the tab the provider sent back, which holds
-  // its one-time nonce (review r22, R22-02)
+  // its nonce (review r22, R22-02); the tab gets it for the one-time ticket in its URL (review r23, R23-01)
+  extClaim: (ticket: string) => call<{ nonce: string }>('POST', 'auth/ext/pending/claim', undefined, { [EXT_NONCE_HEADER]: ticket }),
   extPending: (nonce: string) => call<ExtPending>('GET', 'auth/ext/pending', undefined, { [EXT_NONCE_HEADER]: nonce }),
   extCreate: (nonce: string) => call<SignedIn>('POST', 'auth/ext/create', undefined, { [EXT_NONCE_HEADER]: nonce }),
   extLink: (nonce: string) => call<SignedIn>('POST', 'auth/ext/link', undefined, { [EXT_NONCE_HEADER]: nonce }),

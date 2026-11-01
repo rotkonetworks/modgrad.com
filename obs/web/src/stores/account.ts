@@ -5,7 +5,7 @@
 // token in the fragment is taken into memory and removed from the URL and history before anything
 // else reads it.
 import { createSignal } from 'solid-js';
-import { api, onSignedOut, useLayers, ApiError, type ExtPending, type Me, type Methods, type SignedIn } from '@/logic/account';
+import { api, onReauth, onSignedOut, useLayers, useTabNonce, ApiError, type ExtPending, type Me, type Methods, type SignedIn } from '@/logic/account';
 import { hash, setHash } from '@/lib/hash';
 import { serverURL } from '@/lib/base';
 import { showToast } from '@/stores/ui';
@@ -34,7 +34,7 @@ export function takeEntry(): void {
 }
 
 // ------------------------------------------------------------------ Hugging Face / GitHub (design obs-external-identity)
-// The server's callback sends the browser back to #view=…&ext=pending&n=<nonce> (an identity no account has: choose)
+// The server's callback sends the browser back to #view=…&ext=pending&n=<ticket> (an identity no account has: choose)
 // or #view=login&ext_error=<code> (a closed set of codes, mapped to words here), or to a project board with
 // claim=1. These are read once and removed from the URL.
 export const EXT_ERRORS: Record<string, string> = {
@@ -49,13 +49,27 @@ export const EXT_ERRORS: Record<string, string> = {
 const [extError, setExtError] = createSignal('');
 const [extPending, setExtPending] = createSignal<ExtPending | null>(null);
 // "a login is waiting to be added" is asked only in the tab that came back from the provider: the server
-// gave that tab a one-time nonce in the fragment (kept across its reloads), and shows, adds or creates the
-// login only with it. A link to #…&ext=pending, or another tab's unrelated sign-in, has no nonce: on a
-// shared browser the waiting login may be someone else's (reviews r21 R21-02, r22 R22-01/02)
+// put a one-time claim ticket in that tab's fragment, which the page removes from the URL at once and trades
+// (claimExt) for the tab's nonce. The nonce is kept in this tab's sessionStorage (across its reloads), never
+// in a URL; the server shows, adds or creates the login only with it. A link to #…&ext=pending, a URL from
+// the browser's history (its ticket is spent) or another tab has no nonce: on a shared browser the waiting
+// login may be someone else's (reviews r21 R21-02, r22 R22-01/02, r23 R23-01)
 const EXT_TAB_KEY = 'obs-ext-pending';
-const extNonce = (): string => { const n = ssGet(EXT_TAB_KEY) || ''; return /^[A-Za-z0-9_-]{43}$/.test(n) ? n : ''; };
+const NONCE = /^[A-Za-z0-9_-]{43}$/;
+const extNonce = (): string => { const n = ssGet(EXT_TAB_KEY) || ''; return NONCE.test(n) ? n : ''; };
 const extInThisTab = (): boolean => !!extNonce();
 const forgetExtTab = (): void => ssSet(EXT_TAB_KEY, '');
+// every API call from this tab carries the nonce: a passkey or zafu sign-in here continues the waiting
+// login; a sign-in anywhere else in this browser ends it (review r23, R23-01)
+useTabNonce(extNonce);
+/** the ticket from this page load's fragment, in memory only until it is claimed */
+let extTicket = '';
+/** trade this load's ticket for the tab's nonce (once; a spent or expired ticket claims nothing) */
+async function claimExt(): Promise<void> {
+  const t = extTicket; extTicket = '';
+  if (!t) return;
+  try { ssSet(EXT_TAB_KEY, (await api.extClaim(t)).nonce); } catch { /* spent, expired or not ours: nothing waits for this tab */ }
+}
 const CLAIM_KEY = 'obs-claim-intent';
 /** the anonymous project the person is signing in to keep (survives the round trip to the provider in this tab) */
 export const claimIntent = (): string | null => ssGet(CLAIM_KEY);
@@ -66,8 +80,8 @@ function takeExt(): void {
   const project = p.get('project');
   if (!err && p.get('ext') !== 'pending' && !(p.get('claim') === '1' && project)) return;
   if (err && /^ext_[a-z_]+$/.test(err)) setExtError(EXT_ERRORS[err] ?? EXT_ERRORS.ext_failed);
-  const nonce = p.get('n') || '';
-  if (p.get('ext') === 'pending' && /^[A-Za-z0-9_-]{43}$/.test(nonce)) ssSet(EXT_TAB_KEY, nonce);
+  const ticket = p.get('n') || '';
+  if (p.get('ext') === 'pending' && NONCE.test(ticket)) extTicket = ticket;
   if (p.get('claim') === '1' && project && /^anon-[a-z0-9-]+$/.test(project)) setClaimIntent(project);
   p.delete('ext_error'); p.delete('ext'); p.delete('n'); p.delete('claim');
   const rest = p.toString();
@@ -145,9 +159,24 @@ onSignedOut(() => {
 });
 
 export async function refreshMe(): Promise<void> {
-  try { setMe(await api.me()); setMeError(''); }
+  try { const m = await api.me(); setMe(m); setMeError(''); setFresh(m.fresh_for); }
   catch (e) { setMe(null); if (!(e instanceof ApiError && e.status === 401)) setMeError((e as Error).message); }
 }
+
+// "Confirm it's you" is shown only when it is needed: the session proved no credential in the last 10 minutes
+// (the server's fresh_for runs out), or an action was refused with `reauth`
+const [stale, setStale] = createSignal(true);
+const [reauthAsked, setReauthAsked] = createSignal(false);
+let staleTimer: ReturnType<typeof setTimeout> | undefined;
+function setFresh(secs: number | undefined): void {
+  clearTimeout(staleTimer);
+  // an older server does not say: always offer it
+  if (secs === undefined) { setStale(true); return; }
+  setStale(secs <= 0);
+  if (secs > 0) { setReauthAsked(false); staleTimer = setTimeout(() => setStale(true), secs * 1000); }
+}
+onReauth(() => setReauthAsked(true));
+export const confirmNeeded = (): boolean => stale() || reauthAsked();
 async function refreshMethods(): Promise<void> {
   try {
     const m = await api.methods();
@@ -244,6 +273,7 @@ export async function initAccount(): Promise<void> {
   await maybeMock();
   await refreshMethods();
   if (!available()) return;
+  await claimExt();
   if (pendingToken) await consumePending();
   else if (methods()?.account) await refreshMe();
   await refreshExtPending();

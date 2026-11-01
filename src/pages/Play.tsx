@@ -913,7 +913,7 @@ export default function Play() {
           compiled to WebAssembly, on your device.
         </p>
         <div class="mt-4 flex flex-wrap gap-x-5 gap-y-1 text-sm">
-          <A href="/docs/brain-composition" class="text-accent">
+          <A href="/docs/continuous-thought-machine#the-region-graph-and-the-play-brain" class="text-accent">
             The 8-region brain →
           </A>
           <A href="/docs/continuous-thought-machine" class="text-accent">

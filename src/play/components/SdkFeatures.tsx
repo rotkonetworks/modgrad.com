@@ -48,7 +48,7 @@ const FEATURES: Feature[] = [
     key: "vision",
     name: "Visual retina / cortex",
     desc: "The maze image is seen through a retina → V1 → V2 → V4 pathway.",
-    docHref: "/docs/multimodal",
+    docHref: "/docs/crates#models-and-data",
     isActive: (s) => s.visionActive,
     liveValue: (s) => (s.visionActive ? "retina→V4 lit" : "no vision"),
     intensity: (s) => (s.visionActive ? 1 : 0),
@@ -58,7 +58,7 @@ const FEATURES: Feature[] = [
     key: "regions",
     name: "8-region brain",
     desc: "input · attention · output · motor · cerebellum · basal-ganglia · insula · hippocampus.",
-    docHref: "/docs/brain-composition",
+    docHref: "/docs/continuous-thought-machine#the-region-graph-and-the-play-brain",
     // The wired brain is the whole model; active whenever it ran (ticks > 0).
     isActive: (s) => s.ticksUsed > 0,
     liveValue: () => "8 regions wired",
@@ -69,7 +69,7 @@ const FEATURES: Feature[] = [
     key: "adaptive",
     name: "Adaptive compute",
     desc: "An exit gate decides when it has thought enough and stops early.",
-    docHref: "/docs/continuous-thought-machine",
+    docHref: "/docs/continuous-thought-machine#adaptive-early-exit",
     isActive: (s) => s.exitLambda != null,
     liveValue: (s) =>
       s.exitLambda != null ? `gate λ ${s.exitLambda.toFixed(3)}` : "off",

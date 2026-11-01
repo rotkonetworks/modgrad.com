@@ -17,15 +17,11 @@ export const site = {
 const APP = ((import.meta.env.VITE_APP_URL as string | undefined) || "/app").replace(/\/$/, "");
 export const appUrl = `${APP}/`;
 
-/** Primary header navigation. External links carry `ext: true`; `app: true`
- *  links go to modgrad-server at APP (a full page load, not a route here). */
+/** Primary header navigation. External links carry `ext: true`. "Open app" (and sign-in,
+ *  which lives inside the app) is the header's button, not a nav item. */
 export const nav: readonly { label: string; href: string; ext?: boolean; app?: boolean }[] = [
-  { label: "app", href: appUrl, app: true },
-  { label: "docs", href: "/docs" },
-  { label: "research", href: "/docs/continuous-thought-machine" },
-  { label: "sdk", href: "/docs/crates" },
-  { label: "play", href: "/play" },
-  { label: "community", href: "/contact" },
-  { label: "sign in", href: `${APP}/login`, app: true },
-  { label: "github", href: site.repo, ext: true },
+  { label: "Docs", href: "/docs" },
+  { label: "Research", href: "/research" },
+  { label: "Play", href: "/play" },
+  { label: "GitHub", href: site.repo, ext: true },
 ];

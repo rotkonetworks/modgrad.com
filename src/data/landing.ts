@@ -46,6 +46,7 @@ export const sections = {
       ["Plain HTTP", "A small JSON API. Log from curl, from Rust, from anything."],
       ["An SSH pipe", "python train.py 2>&1 | ssh ssh.modgrad.com. Your SSH key is your account."],
       ["MCP for agents", "An endpoint where an agent can read your runs and analyse them."],
+      ["The modgrad Rust SDK", "Our own training crates log here natively, and they are where the neuron summaries below come from."],
     ],
   },
   neurons: {
@@ -66,9 +67,9 @@ export const sections = {
   },
   research: {
     id: "research",
-    h2: "What we build with it.",
+    h2: "Built by people who needed it.",
     body: [
-      "modgrad started as a Rust library for Continuous Thought Machines: small recurrent networks that think over many internal ticks, wired together as a brain of regions. The tracker is what we built to watch those runs. The research goes on, and it is open.",
+      "modgrad is also a Rust SDK for Continuous Thought Machines: small recurrent networks that think over many internal ticks. We built the tracker to watch our own runs, and the neuron view because loss curves could not tell us why a run worked. Every result we publish was trained with the SDK and watched in the app: the board above is one of them.",
     ],
     links: [
       ["The Continuous Thought Machine", "/docs/continuous-thought-machine"],

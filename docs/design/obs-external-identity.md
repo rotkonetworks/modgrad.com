@@ -1,0 +1,98 @@
+# Sign in with Hugging Face / GitHub (external identity)
+
+Status: design, 2026-11-01. Ships disabled; enabled per provider once its OAuth app is registered.
+
+## 1. The job, and the UX that follows from it
+
+The user's job is "get my training run on a dashboard in 30 seconds, then keep or share it", not "make an
+account". So:
+
+1. **No account to start.** Unchanged: the SDK makes an anonymous project and prints its board link.
+2. **The account appears at the moment of value.** The anonymous board shows one banner: "Keep this project:
+   it expires in N days" -> sign-in.
+3. **One obvious button.** The sign-in page shows **Continue with Hugging Face** (primary) and **Use a passkey**
+   (secondary). Everything else (GitHub, email, zafu, SSH) is under **Other ways**. A provider that is not
+   configured on this server is not shown.
+4. **No silent decisions.** Signing in with an external identity no account knows does not create an account by
+   itself. One screen asks: "No modgrad account uses this Hugging Face login. **Create an account** or **sign in
+   another way** to add it to the account you have." Creating is an explicit act.
+5. **Least data.** Stored: issuer, subject, display name. Not the email, not tokens. Notices of added or removed
+   sign-in methods also go to an in-app notice list (accounts without email still see them).
+6. **Recovery.** An account with a single sign-in method sees, once, "Add a second way to sign in" on the
+   account page.
+
+## 2. Layers
+
+* **Authenticators** prove who you are: passkey, zafu, SSH key, email link, external identity.
+* **Accounts** are sets of authenticators.
+* **Authorisation** is project tokens, sessions, signed URLs.
+
+An external provider is only an authenticator. It grants nothing, and **no provider token is kept**: a database
+leak gives no power over anyone's Hugging Face or GitHub.
+
+## 3. Types
+
+```rust
+/// What a provider proved, and nothing else. Built only by the broker.
+pub struct VerifiedIdentity { pub issuer: Issuer, pub subject: String, pub display: Option<String> }
+pub enum Issuer { HuggingFace, GitHub }            // closed set; config enables each
+pub enum CredKind { ..., External { issuer: Issuer, subject: String } }
+```
+
+* The key is `(issuer, subject)`. Hugging Face is OIDC: the ID token is verified (issuer, audience, nonce,
+  expiry, signature against the provider's JWKS). GitHub is not OIDC: an adapter reads `GET /user` with the
+  just-issued token and takes the **numeric id** as subject (never the login, which can be renamed and reused).
+* Everything above the broker sees one shape; the account code never names a provider.
+
+## 4. Invariants (each a test)
+
+1. **Identity:** accounts are matched by `(issuer, subject)` only. Email is never used to match or merge.
+2. **Flow binding:** `state` and the PKCE verifier live in a `__Host-` cookie (Secure, Path=/, no Domain,
+   HttpOnly, SameSite=Lax, 10-minute life, single use); the ID token's `nonce` must match; the redirect URI is
+   exact and per provider (`/auth/ext/<provider>/callback`); the authorisation response's `iss` is checked when
+   the provider sends it (mix-up defence, RFC 9207); a callback for provider A never completes a flow started
+   for provider B.
+3. **Linking:** an external identity is added to an account only from a signed-in session that proved a
+   credential in the last 10 minutes (the r7 rule), on an explicit confirm, with a notice.
+4. **Creation:** only on the explicit "Create an account" choice; counts against the existing per-address and
+   per-/48 account limits; the pending identity is held server-side (by the single-use flow id), never in a
+   URL.
+5. **No retained authority:** the provider's access/refresh tokens are dropped as soon as the identity is read;
+   the requested scopes are the minimum (`openid profile` on Hugging Face; no scopes on GitHub, which still
+   allows `GET /user`).
+6. **No open redirect:** the post-sign-in destination is a same-origin path from a fixed allow-list, carried in
+   the flow, not a free URL parameter.
+
+## 5. The broker (egress lives in one small place)
+
+The app has no outbound network (r17: nft drops new connections from its UID range). OAuth needs outbound calls
+(token, JWKS, userinfo/`/user`). So a separate **`modgrad-idp-broker`**:
+
+* its own hardened unit (DynamicUser, no capabilities, same sandbox as the app), the only process whose egress is
+  allowed, and only to the providers' hosts on 443 (nft rule on its UID/cgroup);
+* holds the client secrets (systemd `LoadCredential=`, never in the app's environment);
+* listens on a unix socket; the app connects for two operations: `begin(provider) -> authorize URL + flow
+  secrets` and `finish(provider, code, flow secrets) -> VerifiedIdentity`;
+* the app checks the socket peer is the broker (`SO_PEERCRED`), the broker trusts only the app's UID;
+* never sees run data, sessions or tokens of ours.
+
+A broker bug cannot read anyone's runs; an app bug cannot reach the internet or the client secrets.
+
+## 6. CLI
+
+`modgrad login` uses our own device flow: the CLI shows a short code; the user approves it in a browser where
+they are signed in (by any method). The CLI never talks to a provider. (Slice 3.)
+
+## 7. E2E
+
+An external identity carries no key material, so it cannot unlock an E2E project. Turning E2E on says: "Encrypted
+projects need a passkey or zafu to unlock" with one button to add one.
+
+## 8. Slices
+
+1. Types, account rules (match, link, create, notices), the broker (HF OIDC + GitHub), the routes and the UX
+   (primary button, Other ways, create-or-link screen, keep-this-project banner, second-method nudge); disabled
+   unless configured. Tests for every invariant against a fake provider.
+2. A review round on the flow (state, PKCE, nonce, mix-up, open redirect, linking, broker boundary), then enable
+   per provider.
+3. The CLI device flow.

@@ -61,7 +61,8 @@ compounds over a walk.
 
 ## One block or a graph
 
-**Graph vs block (2026-10-10): no difference.** A task with two streams (parity of
+**Graph vs block (2026-10-10): no difference.** Pre-registration and result in one
+commit. A task with two streams (parity of
 fixed bits and recall of a delayed symbol), a graph of 3 CTM blocks against one
 block with at least its parameters, 3 seeds. Version 1: graph 96.5 ± 4.5, block
 99.8 ± 0.3. Version 2 (harder): graph 23.4 ± 2.9, block 20.5 ± 7.0. Decision: the
@@ -108,10 +109,14 @@ hashed chunks) beat simply keeping a few raw boards per game, at any of the four
 **M3c, a learned key (2026-11-01): YES.** A small MLP trained contrastively to map
 positions of the same game to nearby 64-bit codes beats the raw-board store on
 `far` cues by **+0.32 to +0.49** identity accuracy at every cell, and loses nothing
-on `near` cues. Part of that margin comes from keeping more boards per game (a
+on `near` cues. At 32 bytes per game, far-cue identity is 0.866 (10,000 stored
+games) and 0.745 (100,000) for the learned key, 0.595 and 0.484 for random 64-bit
+codes with the same anchors, and 0.379 and 0.278 for raw boards (chance 0.125).
+Part of that margin comes from keeping more boards per game (a
 random-code store with the same anchors gains +0.12 to +0.22 on its own); the effect
 of training alone is +0.20 to +0.27, still above the 0.05 bar at every cell. A
-second training seed gives the same verdict (seeds within 0.023).
+second training seed, run after the verdict (post hoc), gives the same result (seeds
+within 0.023).
 It is not better at telling real positions from shuffled ones, which strong human
 players do easily.
 

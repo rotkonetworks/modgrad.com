@@ -28,6 +28,9 @@ curl -s -X POST https://app.modgrad.com/api/v1/projects
 To name the project, send `-d '{"name": "coldstart"}'`; you get
 `anon-coldstart-<16 hex>`.
 
+Started with *Start tracking* on the site instead? The board shows the project name,
+and so does its address (`#project=anon-…`).
+
 ## 2. Run your wandb script
 
 ```bash
@@ -39,7 +42,8 @@ python train.py
 ```
 
 `<project>` is the `project` field of the reply. A token writes to one project, so
-set `WANDB_PROJECT` and don't pass a different `project=` to `wandb.init()`.
+set `WANDB_PROJECT` (inside a git checkout wandb otherwise names the project after
+the repository) and don't pass a different `project=` to `wandb.init()`.
 
 ## 3. Open the board
 
@@ -56,7 +60,7 @@ also show as a table and an image.
 The unmodified client passes all 25 of our compatibility tests: the basic loop,
 resume by id, `define_metric`, tables, images, histograms, artifacts, `wandb.watch`,
 the Hugging Face Trainer, Lightning's `WandbLogger`, offline and disabled modes,
-several runs in one process, and more.
+several runs in one process, and more (last run 2026-11-01).
 
 ## Not using wandb?
 

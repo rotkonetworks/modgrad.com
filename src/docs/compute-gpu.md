@@ -62,6 +62,9 @@ Eval results were bit-identical between CPU and ROCm in every row.
   the GPU's gain is taking work off the CPU.
 - **Single runs vary** up to about 1.5× with CPU clock capping: a repeat of the
   d_model 384 ROCm run took 594 s instead of 393 s.
+- **Not everything helped.** Routing the backward weight-gradient matvec
+  (`MatvecT`) through hipBLAS was 2.3× slower than the CPU at d_model 384, and was
+  reverted.
 - **The CUDA path has not been validated on NVIDIA hardware.** KFD is reliable only
   for single-workgroup matvec.
 

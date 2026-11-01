@@ -41,8 +41,11 @@ Most recent verdicts are NO, and we publish those too.
   at the same size (2.7%; 53.5% with a shared local encoder).
 - **One block or many.** A graph of CTM blocks did no better than one block at
   matched parameters, so new work uses one block.
-- **Do more ticks help?** Not shown. Eight ticks did not beat one at behaviour
-  cloning a chess teacher, and extra ticks did not pay in two-hop recall tests.
+- **Do more ticks help?** On mazes, yes: given more ticks at test time than it
+  trained with, the 11×11 maze CTM solves more of the larger mazes (21×21: 72.9% at
+  40 ticks, 96.3% at 160). Elsewhere mostly no: eight ticks did not beat one at
+  behaviour cloning a chess teacher, and extra ticks rarely paid in the two-hop
+  recall tests.
 - **Memory.** On recalling chess games from positions, a learned contrastive key
   beats raw-board and random-code stores on distant cues (by +0.20 to +0.27 over a
   random-code store with the same anchors). A CTM as that key beats designed codes

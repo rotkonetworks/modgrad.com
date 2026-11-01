@@ -26,8 +26,10 @@ yet. The crates use the Rust 2024 edition.
 
 ## It does not build from a clean clone yet
 
-`main` does not build from a clean clone: `modgrad-compute` depends on a `candle`
-checkout outside the repository.
+`main` (last updated 2026-07-01) does not build from a clean clone: `modgrad-compute`
+depends on a `candle` checkout outside the repository, the `penumbra_arena` example
+has absolute path dependencies, and the `isis/benchmarks/fusion-blossom` submodule
+has no URL.
 
 ## A first brain
 

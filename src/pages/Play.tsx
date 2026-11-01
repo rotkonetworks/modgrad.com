@@ -1498,7 +1498,8 @@ export default function Play() {
             </div>
             <div>
               <div class="eyebrow mb-1.5">How good it is</div>
-              On {MEASURED.n} random 9×9 mazes with the default (cortex 32) brain:
+              Measured during development (the script is not committed), on{" "}
+              {MEASURED.n} random 9×9 mazes with the default (cortex 32) brain:
               first step right in {MEASURED.firstStep}; on average{" "}
               {MEASURED.meanMatch} of about {MEASURED.meanLen} steps match the
               shortest route; {MEASURED.fullyCorrect} of {MEASURED.n} routes correct

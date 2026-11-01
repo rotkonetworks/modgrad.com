@@ -23,7 +23,7 @@
 - [Results](https://modgrad.com/research/results): dated log of pre-registered results with their verdicts
 
 ## Links
-- [Tracker source on GitHub](https://github.com/rotkonetworks/modgrad.com)
+- [Tracker repository on GitHub](https://github.com/rotkonetworks/modgrad.com) (the W&B-compatible server is not in it yet)
 - [Tracker issues](https://github.com/rotkonetworks/modgrad.com/issues)
 - [Rust SDK source on GitHub](https://github.com/rotkonetworks/modgrad)
 - [Discussions](https://github.com/rotkonetworks/modgrad/discussions)

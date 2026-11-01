@@ -19,6 +19,7 @@ import { draggable } from '@/board/dnd';
 import { layerHeatmap } from '@/charts/layerHeatmap';
 import { getStage, quote } from '@/logic/board';
 import { addToNew } from '@/stores/board';
+import { boardProject } from '@/stores/ui';
 
 export const MAX_POINTS = 1500;
 /** chart width for a box: its CSS width rounded down to 60 px, so the SVG scales by at most ~1.2
@@ -195,7 +196,10 @@ export function drawPanel(c: DrawCtx): DrawOut {
   }
   const nTr = traces.filter((t) => !hiddenTrace(p, t)).length;
   const metricsIn = (ts: Trace[]) => new Set(ts.map((t) => t.metric)).size;
-  const shortName = (t: Trace, ts: Trace[]) => (metricsIn(ts) === 1 && !t.metric.includes(' = ') ? t.label.replace(':' + t.metric, '') : t.label);
+  // on a project's board every run id starts with "<project>/" (the board's filter says so once): not repeated per line
+  const proj = boardProject();
+  const unproj = (s: string) => (proj && s.startsWith(proj + '/') ? s.slice(proj.length + 1) : s);
+  const shortName = (t: Trace, ts: Trace[]) => unproj(metricsIn(ts) === 1 && !t.metric.includes(' = ') ? t.label.replace(':' + t.metric, '') : t.label);
   const anyBand = traces.some((t) => t.band);
   const now = Date.now();
   for (const cell of cells) {

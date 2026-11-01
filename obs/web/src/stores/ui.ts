@@ -1,6 +1,7 @@
 // Transient UI: toasts, one menu/popover at a time, the command palette, the current tab.
 import { createSignal, type JSX } from 'solid-js';
 import { lsGet, lsSet } from '@/lib/storage';
+import { hash } from '@/lib/hash';
 
 export interface Toast { text: string; undo: boolean; id: number }
 const [toastSig, setToast] = createSignal<Toast | null>(null);
@@ -42,3 +43,13 @@ const modeSaved = lsGet('obs-viewonly');
 const [viewOnly, setViewOnlySig] = createSignal(new URLSearchParams(location.hash.replace(/^#/, '')).get('mode') === 'view' || modeSaved === '1');
 export { viewOnly };
 export function setViewOnly(v: boolean): void { setViewOnlySig(v); lsSet('obs-viewonly', v ? '1' : '0'); }
+
+// a project (or run) board opens simple: the project header, a runs table and one chart per metric,
+// read-only; "advanced" brings back the builder (rail, toolbar, inspector, panel controls). The
+// viewer's choice is remembered in this browser. Other pages (the store root, a shared board) are as before.
+const [advanced, setAdvancedSig] = createSignal(lsGet('obs-advanced') === '1');
+export { advanced };
+export function setAdvanced(v: boolean): void { setAdvancedSig(v); lsSet('obs-advanced', v ? '1' : '0'); }
+/** the project a run/project board shows (a run board's is its first segment) */
+export const boardProject = (): string | null => { const t = hash(); return t.project || (t.run ? t.run.split('/')[0] : null); };
+export const simpleMode = (): boolean => !advanced() && !!boardProject();

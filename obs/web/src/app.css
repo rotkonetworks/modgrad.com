@@ -300,6 +300,25 @@ body.bdragging, body.bdragging * { cursor: grabbing !important; }
   .btool select { width: 8.5em; }
 }
 @media (min-width: 601px) { .narrowonly { display: none !important; } }
+header.top.simple .wideonly { display: none !important; }
+header.top.simple .narrowonly { display: inline-block !important; }
+
+/* a project board's header and the simple view (components/ProjectBar) */
+.projbar { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; border: 1px solid var(--frame); background: var(--panel); padding: 6px 10px; margin: 6px 0 10px; font-size: 12px; }
+.projbar .pname { font: 13px var(--mono); }
+.projbar .dim { color: var(--muted); }
+.projbar .plink { flex: 0 1 58ch; min-width: 24ch; }
+.projbar .plink .copyline { margin: 0; }
+.projbar .plink code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.projbar .pclaim { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.projbar button { font: 12px var(--mono); padding: 3px 8px; }
+.projbar button.on { background: var(--hl); border-color: var(--frame); font-weight: 600; }
+.projbar .sp { flex: 1; }
+.simpleruns { margin: 0 0 12px; max-width: 900px; }
+.simpleruns table.runs { width: auto; min-width: 50%; }
+.simpleruns table.runs td { font-family: var(--mono); }
+.simpleruns .live-badge { margin-left: 0; }
+.simpleruns .dim { color: var(--muted); }
 
 /* board panels share the row: as many ~420px+ columns as fit, each stretching */
 .bcanvas .panel { max-width: none; }

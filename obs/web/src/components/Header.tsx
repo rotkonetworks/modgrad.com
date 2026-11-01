@@ -4,7 +4,7 @@ import { liveStatus } from '@/stores/live';
 import { localCount, ingest, forgetLocal } from '@/stores/drop';
 import { themeMode, cycleTheme } from '@/lib/theme';
 import { hash, setHash } from '@/lib/hash';
-import { TABS, openMenu, openPopover, setPaletteOpen, type Tab, type MenuItem } from '@/stores/ui';
+import { TABS, openMenu, openPopover, setPaletteOpen, simpleMode, boardProject, advanced, setAdvanced, type Tab, type MenuItem } from '@/stores/ui';
 import { resetDefault, exportBoard, inspector, setInspector } from '@/stores/board';
 import { openImport, SettingsPop } from '@/views/BoardView';
 import { anomaliesOpen, setAnomaliesOpen } from '@/components/Anomalies';
@@ -49,8 +49,9 @@ export default function Header() {
       ...(localCount() ? [{ label: `forget local runs (${localCount()})`, run: forgetLocal }] : []),
       { label: 'reload the index and data', run: () => reloadIndex(indexURL(hash().project, hash().run)) },
       { label: `theme: ${themeMode()} (cycle)`, run: cycleTheme },
+      ...(boardProject() ? [{ label: advanced() ? 'simple view' : 'advanced board tools', title: 'simple: one chart per metric, read-only; advanced: the board builder', run: () => setAdvanced(!advanced()) }] : []),
     ];
-    if (currentTab() === 'board') items.push(
+    if (currentTab() === 'board' && !simpleMode()) items.push(
       { label: 'board: reset to default', run: resetDefault },
       { label: 'board: export JSON', run: exportBoard },
       { label: 'board: import JSON…', run: openImport },
@@ -62,7 +63,8 @@ export default function Header() {
     openMenu(anchor, items, 'more actions');
   };
   return (
-    <header class="top">
+    // the simple view (stores/ui simpleMode): the secondary actions sit in "more" at every width
+    <header class="top" classList={{ simple: simpleMode() }}>
       <h1>modgrad</h1>
       <Show when={!portalView()}><span class="meta wideonly">{genMeta()}</span></Show>
       <Show when={liveStatus()}><span class="meta live-status">{liveStatus()}</span></Show>

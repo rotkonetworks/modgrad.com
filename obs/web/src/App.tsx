@@ -4,13 +4,13 @@ import { initTheme } from '@/lib/theme';
 import { hash, onHashChange, targetKey } from '@/lib/hash';
 import { S, loadIndex, indexURL, setSelection, errors, err, dismissErrors, upsertRuns, countRun } from '@/stores/runs';
 import { readerStats, readSeries } from '@/logic/runReader';
-import { prepareLive, attachLive } from '@/stores/live';
+import { prepareLive, attachLive, waitingFor } from '@/stores/live';
 import { restoreDropped } from '@/stores/drop';
 import {
   initBoard, focusId, settings, undo, findPanel, deletePanel, selPanel, setSelPanel, setStage, addTo, addToNew, toggleFollow, toggleEditing,
   openFocus, closeFocus, applyPreset, exportBoard, setInspector, setBoard, M,
 } from '@/stores/board';
-import { setPaletteOpen, paletteOpen, showToast } from '@/stores/ui';
+import { setPaletteOpen, paletteOpen, showToast, boardProject, simpleMode } from '@/stores/ui';
 import { metricCounts, fieldsOf } from '@/logic/data';
 import { parse } from '@/logic/board';
 import type { Action } from '@/logic/commands';
@@ -33,6 +33,7 @@ import EvalsView from '@/views/EvalsView';
 import { anomaliesOpen, setAnomaliesOpen } from '@/components/Anomalies';
 import { endExtOnLeavingPortal, initAccount, portalView } from '@/stores/account';
 import KeepBanner from '@/components/KeepBanner';
+import ProjectBar from '@/components/ProjectBar';
 import LoginView from '@/views/LoginView';
 import AccountView from '@/views/AccountView';
 import ProfileView from '@/views/ProfileView';
@@ -120,11 +121,17 @@ export default function App() {
           <button type="button" title="hide these messages" aria-label="dismiss errors" onClick={dismissErrors}>dismiss</button>
         </div>
       </Show>
-      <Show when={!portalView()}><KeepBanner /></Show>
+      {/* a project board: its header (name, link, keep it, advanced), not while the waiting panel says the
+          same; elsewhere the keep banner */}
+      <Show when={!portalView()}>
+        <Show when={boardProject()} fallback={<KeepBanner />}><Show when={!waitingFor()}><ProjectBar /></Show></Show>
+      </Show>
       <DropReport />
       <Waiting />
       <main>
         <Switch>
+          {/* the simple view of a project with nothing yet: the waiting panel is the page */}
+          <Match when={!portalView() && simpleMode() && waitingFor()}>{null}</Match>
           <Match when={portalView() === 'login'}><LoginView /></Match>
           <Match when={portalView() === 'account'}><AccountView /></Match>
           <Match when={portalView() === 'profile'}><ProfileView /></Match>

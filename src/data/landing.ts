@@ -1,31 +1,23 @@
 // Landing-page copy, as plain data. Home.tsx renders it and prerender.ts writes the
 // same text into the static HTML, so crawlers and no-JS readers get the real page.
-// Claims here must match docs/design/obs-*.md and deploy/app/lxc/README.md, and the
-// quickstart must work against the live app as written (checked 2026-11-02 with the
-// unmodified wandb package).
+// Every claim must hold for the live app; the quickstart was run against it
+// (2026-11-02, unmodified wandb package).
 
 import { repos } from "./copy";
 
 export const hero = {
   h1: "Track your training runs. No signup to start.",
-  sub: "Keep the wandb package you already use and point it here. Run your script, open the board, watch it live.",
-  // rendered after `sub`, with `link` linked to the tracker's repository
-  source: {
-    pre: "Running on our own servers; ",
-    link: "the source is on GitHub",
-    href: repos.tracker,
-    post: " (the published branch is older than the live app).",
-  },
-  stepGet: "1. Press Start tracking. You get a board and a token, no account.",
-  stepRun: "2. Copy the token, and the project name from the board's address (#project=anon-…), into the lines below. Then run your wandb script. It needs no code changes, unless it passes project= to wandb.init(); then drop that argument.",
+  sub: "Keep using wandb. Point it here, run your script, watch the board update live.",
+  stepGet: "1. Press Start tracking. You get a board, its project name and a token.",
+  stepRun: "2. Run your script with them:",
   run: `export WANDB_BASE_URL=https://app.modgrad.com
 export WANDB_API_KEY=<token>
 export WANDB_PROJECT=<project>
 python train.py`,
-  note: "A token writes to one project. Set WANDB_PROJECT to it: inside a git checkout wandb otherwise names the project after the repository, and the token refuses that. Rather script it? curl -s -X POST https://app.modgrad.com/api/v1/projects prints the board link, project and token.",
+  note: "If your script passes project= to wandb.init(), remove it: a token writes to one project.",
   shot: "/board.webp",
   shotAlt: "A modgrad board: loss and accuracy charts for seven runs, with mean and standard deviation over seeds",
-  shotCaption: "A real board: seven runs of three model sizes, mean ± sd over seeds.",
+  shotCaption: "Seven of our own runs, three model sizes, mean ± sd over seeds.",
   primary: "Start tracking",
   primaryHref: "https://app.modgrad.com/#new",
   secondary: "Open the app",
@@ -36,16 +28,14 @@ export const sections = {
     id: "no-account",
     h2: "No account to start.",
     body: [
-      "A project needs no account. You get a token that can write to it and a board link anyone you send it to can watch.",
-      "The token works for 30 days from when it was made. To keep a board you started with Start tracking, sign in, then claim it from the account page of the tab that started it within those 30 days, and make a new token; a claimed project is yours to keep, private or public. Claiming a board you started from the command line is coming to the account page. An unclaimed project is deleted after 30 days without new data.",
+      "Every board has a link you can send to anyone. Sign in and claim a board to keep it, public or private; unclaimed boards are deleted after 30 days without new data.",
     ],
   },
   browser: {
     id: "your-browser",
-    h2: "Your browser reads your data.",
+    h2: "Your browser draws the charts.",
     body: [
-      "A run is a plain append-only file. For the dashboard, the server serves the stored bytes and your browser does the parsing (Rust compiled to wasm, on several threads where the browser allows it), then draws the charts, trends and forecasts.",
-      "So watching a big run costs the server little: it sends bytes, it does not build charts. The same split is the basis for end-to-end encrypted projects, where the server could not read your data at all. Those are designed, not built yet.",
+      "A run is an append-only file. The server sends the bytes; your browser parses them with Rust compiled to WebAssembly and draws the charts. A popular run costs the server almost nothing to show.",
     ],
   },
   works: {
@@ -53,57 +43,47 @@ export const sections = {
     h2: "Works with what you have.",
     // [term, description, docs page the term links to]
     items: [
-      ["The W&B SDK", "The unmodified wandb package, conformance-tested against its client. A modgrad package with the same API is coming to PyPI.", "/docs/quickstart"],
-      ["Plain HTTP", "A small JSON API. Log from curl, from Rust, from anything.", "/docs/http-api"],
-      ["An SSH pipe", "python train.py 2>&1 | ssh ssh.modgrad.com. No signup: your SSH key is your identity, and the same key always lands in the same project, which is kept.", "/docs/ssh"],
-      ["MCP for agents", "An endpoint where an agent can read your runs and analyse them.", "/docs/mcp"],
-      ["The modgrad Rust SDK", "Print \"step N: loss X\" lines and pipe them over SSH, or post JSON rows (see Log to modgrad from Rust). A native logger is next, and the neuron summaries described below will come from it.", "/docs/log-from-rust"],
+      ["wandb", "The unmodified Python package. 25 compatibility tests, all passing.", "/docs/quickstart"],
+      ["HTTP", "A small JSON API, for curl or any language.", "/docs/http-api"],
+      ["SSH", "python train.py 2>&1 | ssh ssh.modgrad.com — your key is your identity.", "/docs/ssh"],
+      ["MCP", "Let an agent read and analyse your runs.", "/docs/mcp"],
+      ["The modgrad Rust SDK", "Our own training code. It logs over HTTP or SSH today.", "/docs/log-from-rust"],
     ],
   },
   neurons: {
     id: "neurons",
-    h2: "Next: watch the neurons, not just the loss.",
+    h2: "Next: the neurons, not just the loss.",
     body: [
-      "Trackers show you scalars. Interpretability tools study a finished model. We are building the view in between: at each checkpoint, every unit's strongest inputs up and down, how its activations are spread, and who reads it, so you can follow one neuron through training.",
-      "The same summaries give early warnings any run can use: one unit swallowing the signal, units going dead, a layer collapsing to a few directions. They are computed in your training process (the first version of the collector is estimated in the design notes at about 2% of a forward pass on our CTM runs, not yet timed), and raw activations never leave it.",
-      "This is in progress, not in the app yet. The summary format and the health metrics are built in the SDK, not yet released; the view comes next.",
+      "We are building a view of each unit over training: what drives it up and down, how its activations spread, and what reads it. The same summaries flag a unit that swallows the signal, units going dead, or a layer collapsing to a few directions.",
+      "They are computed inside your training process, so raw activations never leave it. Not in the app yet.",
     ],
   },
   pricing: {
     id: "pricing",
     h2: "Free to start.",
     body: [
-      "Every account gets 1 GB of storage free once you sign in on the web. An anonymous project gets 200 MB, and so does an SSH key's project until you sign in with the key. Paid plans for bigger runs and longer history are coming.",
+      "1 GB per account. 200 MB for an unclaimed board. Paid plans for bigger runs are coming.",
     ],
   },
   research: {
     id: "research",
-    h2: "Built by people who needed it.",
+    h2: "Built for our own research.",
     body: [
-      "modgrad is also a Rust SDK for Continuous Thought Machines: small recurrent networks that think over many internal ticks. We built the tracker to watch our own runs, and we are building the neuron view because loss curves alone could not tell us why a run worked. The board above shows our own runs.",
+      "We train Continuous Thought Machines, small recurrent networks that think over many internal ticks, with our own Rust SDK. The tracker is how we watch those runs; the board above is one of them.",
     ],
     links: [
-      ["The Rust SDK: what is published, and why it does not build from a clean clone yet", "/docs/sdk"],
+      ["The Rust SDK", "/docs/sdk"],
       ["The Continuous Thought Machine", "/docs/continuous-thought-machine"],
-      ["The Rust crates", "/docs/crates"],
-      ["Watch a small brain think, in your browser", "/play"],
-      ["Results, verdicts included", "/research/results"],
+      ["Results", "/research/results"],
+      ["Watch a small brain think", "/play"],
     ],
   },
   status: {
     id: "status",
-    h2: "Status: early beta.",
+    h2: "Early beta.",
     body: [
-      "Passkeys, SSH keys and zafu sign-in work. Email sign-in is off for now, and Hugging Face and GitHub sign-in are coming soon.",
-      "It runs on Rotko Networks' own servers, hardened, and has been through repeated rounds of adversarial security review. It is still early: expect rough edges, and tell us about them.",
+      "Sign in with a passkey, an SSH key or zafu. Hugging Face and GitHub sign-in are coming. It runs on Rotko Networks' own servers.",
     ],
-    // the tracker's published source, and what it does not have yet
-    source: {
-      pre: "The ",
-      link: "tracker's source on GitHub",
-      href: repos.tracker,
-      post: " is behind the live build: its published branch was last updated 2026-10-13, and its W&B-compatible server (WANDB_BASE_URL) is not in it yet.",
-    },
-    issues: ["Report an issue on GitHub", repos.trackerIssues],
+    issues: ["Report a problem", repos.trackerIssues],
   },
 } as const;

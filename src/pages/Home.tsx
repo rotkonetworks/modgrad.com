@@ -23,11 +23,7 @@ export default function Home() {
                 {hero.h1}
               </h1>
               <p class="mt-6 text-[1.14rem] text-dim max-w-[44ch] leading-relaxed">
-                {hero.sub} {hero.source.pre}
-                <a href={hero.source.href} target="_blank" rel="noopener" class="underline underline-offset-4">
-                  {hero.source.link}
-                </a>
-                {hero.source.post}
+                {hero.sub}
               </p>
               <div class="mt-8 flex flex-wrap gap-3">
                 <a href={hero.primaryHref} rel="external" class="btn btn-primary">{hero.primary} ↗</a>
@@ -132,13 +128,6 @@ export default function Home() {
           <h2 id={s.status.id} class="text-[1.3rem] tracking-[-0.02em]">{s.status.h2}</h2>
           <div class="mt-3 flex flex-col gap-3">
             <For each={s.status.body}>{(t) => <p class="text-dim leading-relaxed max-w-[70ch]">{t}</p>}</For>
-            <p class="text-dim leading-relaxed max-w-[70ch]">
-              {s.status.source.pre}
-              <a href={s.status.source.href} target="_blank" rel="noopener" class="underline underline-offset-4">
-                {s.status.source.link}
-              </a>
-              {s.status.source.post}
-            </p>
             <p>
               <a href={s.status.issues[1]} target="_blank" rel="noopener" class="text-accent underline underline-offset-4">
                 {s.status.issues[0]} ↗

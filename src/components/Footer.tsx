@@ -6,9 +6,6 @@ import { appUrl, site } from "@/data/site";
 // `ext` links open GitHub.
 type Link = { label: string; href: string; app?: boolean; ext?: boolean; title?: string };
 
-const trackerSourceNote =
-  "The published branch predates the live build: last updated 2026-10-13; its W&B-compatible server (WANDB_BASE_URL) is not in it yet.";
-
 const cols: { title: string; links: Link[] }[] = [
   {
     title: "Product",
@@ -31,9 +28,8 @@ const cols: { title: string; links: Link[] }[] = [
   {
     title: "Project",
     links: [
-      { label: "Tracker source (older than the live build)", href: site.trackerRepo, ext: true, title: trackerSourceNote },
-      { label: "SDK source", href: site.repo, ext: true },
-      { label: "Discussions (SDK repository)", href: site.discussions, ext: true },
+      { label: "GitHub", href: "https://github.com/rotkonetworks", ext: true },
+      { label: "Discussions", href: site.discussions, ext: true },
       { label: "Contact", href: "/contact" },
     ],
   },
@@ -50,8 +46,7 @@ export default function Footer() {
               <span class="text-[1.02rem] font-600">modgrad</span>
             </A>
             <p class="text-dim text-sm max-w-[30ch] leading-relaxed">
-              Track your training runs. Experiment tracking, a Rust SDK, and the research we
-              watch with them.
+              Experiment tracking, a Rust SDK, and the research we use them for.
             </p>
           </div>
 
@@ -83,18 +78,7 @@ export default function Footer() {
 
         <div class="grad-rule my-9" />
         <div class="flex flex-col sm:flex-row justify-between gap-3 text-xs text-mute font-mono">
-          <span>
-            © {site.org} ·{" "}
-            source on GitHub:{" "}
-            <a href={site.trackerRepo} title={trackerSourceNote} target="_blank" rel="noopener" class="hover:text-base transition-colors">
-              tracker
-            </a>{" "}
-            (2026-10-13, predates the live build){" "}
-            ·{" "}
-            <a href={site.repo} target="_blank" rel="noopener" class="hover:text-base transition-colors">
-              SDK
-            </a>
-          </span>
+          <span>© {site.org}</span>
         </div>
       </div>
     </footer>

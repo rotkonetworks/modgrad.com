@@ -15,7 +15,7 @@ Run (ports 19310-19313; everything stays on this machine):
     chromium --headless=new --disable-extensions --remote-debugging-port=19310 --user-data-dir=$D/profile about:blank &
     python3 scripts/obs_ext_browser.py all
     # or one scenario: legit, shared, planted, history, planted_own, reload, methods_down, restore,
-    # bfcache, denied, leave, othertab
+    # bfcache, denied, leave, othertab, claim
 
 Then stop the three processes (by their PIDs) and remove $D. Each run needs a fresh server root
 and browser profile: the fake provider has one Hugging Face identity ("alice", subject "hf-sub-1")
@@ -46,11 +46,18 @@ with a made-up token, and signs in with the account's own Hugging Face. It must 
 nonce, the waiting login must have ended, and nothing must be added. `legit` checks that the real
 continuation starts with a one-use token (`pending=<43 chars>`).
 
+`claim` claims a project made from the command line (POST /api/v1/projects from this script, as curl,
+wandb or `ssh … token` make them; the browser holds none of its tokens): the printed claim link opened in
+the browser lands on the app's claim page with the token out of the URL; the board says "Unclaimed";
+"Continue with Hugging Face" there signs in and the project is claimed; the board no longer says
+"Unclaimed". Then a signed-in board header's "Claim it" (the tab holds the token) and the account page's
+"Claim a project" field. Screenshots go to OBS_SHOTS (default tmp/ at the repo root) as claim-*.png.
+
 The tab nonce lives in the page's memory only (r24); the checks read it off the `X-Mg-Ext-Nonce`
 header of the app's own `/api/v1/auth/methods` call, which every page load makes.
 
 Env: OBS_CDP_PORT (19310), OBS_APP (http://localhost:19311), OBS_IDP (http://127.0.0.1:19312),
-OBS_CHROMIUM (chromium), OBS_RESTORE_CDP_PORT (19313).
+OBS_CHROMIUM (chromium), OBS_RESTORE_CDP_PORT (19313), OBS_SHOTS (tmp/ at the repo root).
 """
 import asyncio
 import base64
@@ -73,6 +80,7 @@ APP = os.environ.get("OBS_APP", "http://localhost:19311")
 IDP = os.environ.get("OBS_IDP", "http://127.0.0.1:19312")
 CHROMIUM = os.environ.get("OBS_CHROMIUM", "chromium")
 RESTORE_PORT = int(os.environ.get("OBS_RESTORE_CDP_PORT", "19313"))
+SHOTS = os.environ.get("OBS_SHOTS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tmp"))
 MARKER = "obs-ext-pending"  # sessionStorage: "a login waited in this tab" (no secret), obs/web/src/stores/account.ts
 NONCE_HEADER = "x-mg-ext-nonce"
 INTERRUPTED = "This sign-in was interrupted"
@@ -201,6 +209,13 @@ class Tab:
                 h = {k.lower(): v for k, v in m["params"]["request"].get("headers", {}).items()}
                 return h.get(NONCE_HEADER)
         return None
+
+    async def shot(self, name):
+        """A PNG of the page to SHOTS/<name>.png."""
+        os.makedirs(SHOTS, exist_ok=True)
+        r = await self.cmd("Page.captureScreenshot", format="png")
+        with open(os.path.join(SHOTS, name + ".png"), "wb") as f:
+            f.write(base64.b64decode(r["data"]))
 
     async def close(self):
         urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/close/{self.id}")
@@ -672,6 +687,122 @@ async def othertab_run():
         await m.close()
 
 
+def cli_project(address):
+    """A project made as curl makes one (POST /api/v1/projects), with one run that logged a row (so its board
+    shows the project header, not the waiting panel): {project, token, claim, …}. Not from the browser, so the
+    browser holds none of its tokens. `address`: X-Real-IP (believed from loopback), past the per-address
+    limit on new anonymous projects."""
+    req = urllib.request.Request(APP + "/api/v1/projects", data=b'{"name": "cli"}', method="POST",
+                                 headers={"Content-Type": "application/json", "X-Real-IP": address})
+    p = json.load(urllib.request.urlopen(req))
+    for path, body in (("log", b'{"step": 1, "loss": 0.5}'), ("finish", b"{}")):
+        urllib.request.urlopen(urllib.request.Request(APP + "/api/v1/runs/r1/" + path, data=body, method="POST",
+                                                      headers={"Content-Type": "application/json", "Authorization": "Bearer " + p["token"]}))
+    return p
+
+
+HEADER = "(() => { const b = document.querySelector('.projbar'); return b ? b.innerText : null })()"
+CLAIM_FIELD = ("(()=>{const i=document.querySelector('input[aria-label=\"claim link or project token\"]');if(!i)return false;"
+               "i.value=%s;i.dispatchEvent(new Event('input',{bubbles:true}));"
+               "document.querySelector('button[aria-label=\"claim the project\"]').click();return true})()")
+
+
+async def board_header(t, project):
+    """Open `project`'s board in `t` (a fresh document) and return its header's text (None: no header)."""
+    await t.nav(APP + "/#project=" + project, 1)
+    await t.js("location.reload()")
+    await t.pause(4)
+    return await t.js(HEADER)
+
+
+async def my_projects(t):
+    return await t.js("fetch('/api/v1/me').then(r=>r.ok?r.json():null).then(j=>j&&j.projects.map(p=>p.name))") or []
+
+
+async def claim():
+    """A command-line project claimed from the browser: the claim link, the board header, the account page."""
+    p = cli_project("10.40.0.1")
+    project, claim_url = p["project"], p["claim"]
+    secret = claim_url.rsplit("/", 1)[1]
+    t = await Tab.new()
+    await t.nav(APP + "/#view=login", 2)
+    await t.js("fetch('/api/v1/auth/logout',{method:'POST'})")
+    await t.nav(claim_url, 3)
+    url = await t.js("location.href") or ""
+    txt = await t.text()
+    check(url.endswith("/#view=claim") and secret not in url, f"claim: the claim link lands on the claim page, its token out of the URL ({url})")
+    check(project in txt and "claim a project" in txt.lower() and "becomes private" in txt, "claim: the page names the project and says what claiming does")
+    check("Continue with Hugging Face" in txt and "Claim this project" not in txt, "claim: signed out, it offers sign-in, not the claim button")
+    held = await t.js("Object.keys(sessionStorage).filter(k=>k.startsWith('obs-anon-token:')).length")
+    check(held == 0, "claim: the tab holds no project token (made from the command line)")
+    await t.shot("claim-1-page-signed-out")
+    hdr = await board_header(t, project)
+    check(bool(hdr) and "Unclaimed" in hdr, f"claim: the board header says Unclaimed ({hdr!r})")
+    await t.shot("claim-2-board-unclaimed")
+    await t.nav(APP + "/#view=claim", 1)
+    await t.js("location.reload()")
+    await t.pause(3)
+    t.events.clear()
+    check(await t.click("Continue with Hugging Face", 4), "claim: Continue with Hugging Face")
+    await t.drain()
+    reqs = [m["params"]["request"] for m in t.events if m["method"] == "Network.requestWillBeSent"]
+    starts = [r["url"] for r in reqs if "/auth/ext/hf/start" in r["url"]]
+    check(len(starts) == 1 and urllib.parse.parse_qs(urllib.parse.urlsplit(starts[0]).query).get("next") == ["board:" + project] and secret not in starts[0],
+          f"claim: the sign-in starts with the fixed next=board:<project>, no token ({starts})")
+    if "No modgrad account uses this Hugging Face login" in await t.text():
+        await t.click("Create an account", 3)
+        await t.drain()
+        reqs = [m["params"]["request"] for m in t.events if m["method"] == "Network.requestWillBeSent"]
+    mine = await my_projects(t)
+    check(project in mine, f"claim: signed in, the project is the account's ({mine})")
+    check(not any(secret in r["url"] for r in reqs), "claim: no request URL carried the claim token")
+    hdr = await board_header(t, project)
+    check(hdr is not None and "Unclaimed" not in hdr, f"claim: the board header no longer says Unclaimed ({hdr!r})")
+    await t.shot("claim-3-board-claimed")
+    st = await t.js("fetch('/api/v1/claim/peek',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:%s})}).then(r=>r.status)" % json.dumps(secret))
+    check(st == 404, f"claim: the claim link is spent ({st})")
+    check(await t.js("sessionStorage.getItem('obs-claim-link')") in ("", None), "claim: the tab forgot the spent claim link")
+
+    # signed in, the claim page's own button claims it and opens the board
+    c = cli_project("10.40.0.4")
+    await t.nav(c["claim"], 3)
+    txt = await t.text()
+    check(c["project"] in txt and "Claim this project" in txt and "Continue with Hugging Face" not in txt, "claim: signed in, the page offers Claim this project")
+    await t.shot("claim-6-page-signed-in")
+    await t.click("Claim this project", 4)
+    check(c["project"] in await my_projects(t), "claim: the page's button claimed it")
+    url = await t.js("location.href") or ""
+    hdr = await t.js(HEADER)
+    check(url.endswith("#project=" + c["project"]) and hdr is not None and "Unclaimed" not in hdr, f"claim: and opened its board, claimed ({url}, {hdr!r})")
+
+    # the board header claims at once for a signed-in viewer whose tab holds the project's token
+    q = cli_project("10.40.0.2")
+    await t.js("sessionStorage.setItem(%s, %s)" % (json.dumps("obs-anon-token:" + q["project"]), json.dumps(q["token"])))
+    hdr = await board_header(t, q["project"])
+    check(bool(hdr) and "Unclaimed" in hdr and "Claim it" in hdr and "Sign in" not in hdr, f"claim: signed in, the header offers Claim it ({hdr!r})")
+    await t.shot("claim-4-header-claim-it")
+    await t.click("Claim it", 2)
+    check(q["project"] in await my_projects(t), "claim: the header's Claim it claimed it")
+    hdr = await t.js(HEADER)
+    check(hdr is not None and "Unclaimed" not in hdr, f"claim: and the header no longer says Unclaimed ({hdr!r})")
+
+    # the account page's field takes the claim link (or the token)
+    r = cli_project("10.40.0.3")
+    await t.nav(APP + "/#view=account", 1)
+    await t.js("location.reload()")
+    await t.pause(3)
+    ok = await t.js(CLAIM_FIELD % json.dumps(r["claim"]))
+    await t.pause(2)
+    check(bool(ok) and r["project"] in await my_projects(t), "claim: the account page's field claimed it by its claim link")
+    check(r["claim"].rsplit("/", 1)[1] not in (await t.js("location.href") or ""), "claim: the token never reached the URL")
+    await t.shot("claim-5-account-claimed")
+    ok = await t.js(CLAIM_FIELD % json.dumps("obsp_" + "0" * 48))
+    await t.pause(2)
+    check(bool(ok) and "not a live claim link or token" in await t.text(), "claim: a wrong token is refused with one message")
+    await t.js("fetch('/api/v1/auth/logout',{method:'POST'})")
+    await t.close()
+
+
 def start_chromium(profile, *extra):
     p = subprocess.Popen([CHROMIUM, "--headless=new", "--disable-extensions", f"--remote-debugging-port={RESTORE_PORT}",
                           f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", *extra],
@@ -745,12 +876,13 @@ async def all_():
     await denied()
     await leave()
     await othertab()
+    await claim()
 
 
 if __name__ == "__main__":
     name = sys.argv[1] if len(sys.argv) > 1 else "all"
     asyncio.run({"legit": legit, "shared": shared, "planted": planted, "history": history, "planted_own": planted_own,
-                 "reload": reload, "methods_down": methods_down, "restore": restore, "bfcache": bfcache, "denied": denied, "leave": leave, "othertab": othertab,
+                 "reload": reload, "methods_down": methods_down, "restore": restore, "bfcache": bfcache, "denied": denied, "leave": leave, "othertab": othertab, "claim": claim,
                  "all": all_}[name]())
     print(f"{len(failures)} failed" if failures else "all checks passed")
     sys.exit(1 if failures else 0)

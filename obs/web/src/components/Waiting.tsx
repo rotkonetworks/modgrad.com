@@ -5,6 +5,8 @@ import { hash } from '@/lib/hash';
 import { serverURL } from '@/lib/base';
 import { CopyLine } from '@/components/PortalBits';
 import { claimable, claimAndSignIn, expiresText } from '@/components/KeepBanner';
+import { accountId, claimProject, claimTokenFor } from '@/stores/account';
+import { showToast } from '@/stores/ui';
 
 /** a run/project board with no data yet: how to send some (server mode). An unchanged wandb script
  *  first (the W&B door, crate modgrad-obs-server::wandb), then the other ways, folded */
@@ -45,7 +47,16 @@ export default function Waiting() {
           <div class="wboard"><b>This board</b> (anyone with the link can read it):</div>
           <CopyLine text={board} what="the board link" />
           <Show when={claimable()}>{(p) => (
-            <div>Claim this project by <a href="#view=login" onClick={(e) => { e.preventDefault(); claimAndSignIn(p()); }}>signing in</a>; unclaimed, it {expiresText(p())}.</div>
+            <Show when={accountId()} fallback={
+              <div>Claim this project by <a href="#view=login" onClick={(e) => { e.preventDefault(); claimAndSignIn(p()); }}>signing in</a>; unclaimed, it {expiresText(p())}.</div>
+            }>
+              {/* signed in, and this tab holds its token: claim it at once */}
+              <div>Unclaimed, it {expiresText(p())}. <a href="#view=account" onClick={(e) => {
+                e.preventDefault();
+                const t = claimTokenFor(p());
+                if (t) claimProject(p(), t).then(() => showToast(`${p()} is now yours and no longer expires`), (er) => showToast('could not claim ' + p() + ': ' + ((er as Error).message || er)));
+              }}>Claim it</a> for your account.</div>
+            </Show>
           )}</Show>
           <div class="dim">{token ? 'This token writes to this board; keep it to yourself.' : dev ? 'Dev server: writes need no token (the wandb settings still need one: open #new for a project and its token).' : 'Use the token that came with this board (POST /api/v1/projects issues one).'} The CLI: cargo install --locked --git https://github.com/rotkonetworks/modgrad.com modgrad-obs. Quickstart: <a href={`${origin}/docs`}>docs</a>.</div>
         </div>

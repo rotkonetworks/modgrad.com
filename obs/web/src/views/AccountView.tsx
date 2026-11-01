@@ -1,7 +1,7 @@
 import { createMemo, createSignal, For, Show } from 'solid-js';
-import { api, ApiError, projectNameProblem, type Cred, type MintedToken } from '@/logic/account';
+import { api, ApiError, claimTokenIn, projectNameProblem, type Cred, type MintedToken } from '@/logic/account';
 import { webauthn } from '@/logic/account';
-import { me, meError, refreshMe, signOut, goLogin, heldAnonTokens, extPending, extLink, extCancel, extError, dismissExtError, confirmNeeded } from '@/stores/account';
+import { me, meError, refreshMe, signOut, goLogin, heldAnonTokens, claimProject, extPending, extLink, extCancel, extError, dismissExtError, confirmNeeded } from '@/stores/account';
 import { showToast } from '@/stores/ui';
 import { EmailMethod, ExternalButton, externalMethod, externalMethods, PasskeyMethod, SshMethod, ZafuMethod } from '@/components/SignInMethods';
 import { ConfirmButton, CopyLine, ExtUsed, Msg, When, useAction } from '@/components/PortalBits';
@@ -253,6 +253,43 @@ function Projects() {
         )}</For>
         <Msg err={claim.err()} />
       </Show>
+      <ClaimByToken />
+    </>
+  );
+}
+
+/** "Claim a project": paste the claim link a command printed (POST /api/v1/projects: curl, wandb, `ssh … token`)
+ *  or the project's token. The server names the project (POST /api/v1/claim/peek), then it is claimed. The
+ *  token stays in the page: the form is never submitted as a URL, and the field is cleared once used. */
+function ClaimByToken() {
+  const [text, setText] = createSignal('');
+  const a = useAction();
+  const submit = (e: Event) => {
+    e.preventDefault();
+    const token = claimTokenIn(text());
+    if (!token) { a.setErr('Paste the claim link (…/api/v1/claim/obsc_…) or the project token (obsp_…) the command printed.'); return; }
+    void a.run(async () => {
+      let project: string, claimed: boolean;
+      try { ({ project, claimed } = await api.claimPeek(token)); }
+      catch (err) {
+        if (err instanceof ApiError && err.status === 404) throw new Error('That is not a live claim link or token of an anonymous project: it was already claimed with it, or it expired, was revoked or deleted.');
+        throw err;
+      }
+      if (claimed && me()?.projects.some((x) => x.name === project)) { setText(''); showToast(`${project} is already yours`); return; }
+      await claimProject(project, token);
+      setText('');
+      showToast(`${project} is now yours and no longer expires`);
+    });
+  };
+  return (
+    <>
+      <h3 class="psub">Claim a project</h3>
+      <p class="note">Started a project from the command line (curl, wandb or <span class="mono">ssh … token</span>)? Paste the claim link it printed, or its token, to make it yours: it stops expiring and becomes private.</p>
+      <form class="prow" onSubmit={submit} autocomplete="off">
+        <input type="password" class="mono" placeholder="claim link or token" name="claim-token" aria-label="claim link or project token" spellcheck={false} autocomplete="off" value={text()} onInput={(e) => { setText(e.currentTarget.value); a.setErr(''); }} />
+        <button type="submit" class="pri" disabled={a.busy() || !text().trim()} title="make that project one of this account's" aria-label="claim the project">{a.busy() ? 'claiming…' : 'Claim'}</button>
+      </form>
+      <Msg err={a.err()} />
     </>
   );
 }

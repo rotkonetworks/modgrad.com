@@ -1,22 +1,40 @@
 // Account state for the header and the sign-in / account views. The portal lives in the same hash
-// scheme as the rest of the app: #view=login and #view=account. The paths /login and /account (the
-// sign-in mail link is <public>/login#email=<token>, `ssh … login` prints <public>/login#ssh=<token>)
-// are entry aliases only: on load they are rewritten to the parent path + #view=…, and a one-time
+// scheme as the rest of the app: #view=login, #view=account and #view=claim. The paths /login, /account
+// and /claim (the sign-in mail link is <public>/login#email=<token>, `ssh … login` prints
+// <public>/login#ssh=<token>, a claim link /api/v1/claim/<obsc_…> opened in a browser is sent to
+// <public>/claim#<obsc_…>) are entry aliases only: on load they are rewritten to the parent path + #view=…, and a one-time
 // token in the fragment is taken into memory and removed from the URL and history before anything
 // else reads it.
 import { createEffect, createSignal, on } from 'solid-js';
-import { api, onReauth, onSignedOut, useLayers, useTabNonce, ApiError, type ExtPending, type Me, type Methods, type SignedIn } from '@/logic/account';
+import { api, onReauth, onSignedOut, useLayers, useTabNonce, ApiError, CLAIM_TOKEN, type ExtPending, type Me, type Methods, type SignedIn } from '@/logic/account';
 import { hash, parseHash, setHash } from '@/lib/hash';
 import { serverURL } from '@/lib/base';
 import { showToast } from '@/stores/ui';
 import { ssGet, ssSet } from '@/lib/storage';
 import { recallToken } from '@/stores/live';
 
-export type PortalView = 'login' | 'account' | 'profile';
-export const portalView = (): PortalView | null => { const v = hash().view; return v === 'login' || v === 'account' || (v === 'profile' && hash().user) ? (v as PortalView) : null; };
+export type PortalView = 'login' | 'account' | 'profile' | 'claim';
+export const portalView = (): PortalView | null => { const v = hash().view; return v === 'login' || v === 'account' || v === 'claim' || (v === 'profile' && hash().user) ? (v as PortalView) : null; };
 export const goProfile = (handle: string): void => setHash({ view: 'profile', user: handle, panel: null, project: null, run: null });
 export const goLogin = (): void => setHash({ view: 'login', panel: null });
 export const goAccount = (): void => setHash({ view: 'account', panel: null });
+export const goBoard = (project: string): void => setHash({ view: null, panel: null, run: null, board: null, user: null, project });
+
+// ------------------------------------------------------------------ a claim link opened in this tab (/claim#obsc_…)
+// The token is taken out of the URL and its history entry as the page loads, like a sign-in link's, and kept
+// in this tab's sessionStorage (as the tab's anonymous project tokens are) so that it survives the round trip
+// to a provider; it is dropped once the project is claimed or the server no longer knows it. Never in a URL
+// the app requests: the page names the project with POST /api/v1/claim/peek.
+const CLAIM_LINK = 'obs-claim-link', CLAIM_LINK_PROJECT = 'obs-claim-link-project';
+/** the claim token this tab was opened with, if any */
+export const claimLink = (): string | null => { const t = ssGet(CLAIM_LINK); return t && CLAIM_TOKEN.test(t) ? t : null; };
+/** the project the claim link names, once the server said (set by the claim page) */
+export const setClaimLinkProject = (project: string): void => ssSet(CLAIM_LINK_PROJECT, project);
+/** the claim token this tab holds for `project` */
+export const recallClaimToken = (project: string): string | null => (ssGet(CLAIM_LINK_PROJECT) === project ? claimLink() : null);
+export const forgetClaimLink = (): void => { ssSet(CLAIM_LINK, ''); ssSet(CLAIM_LINK_PROJECT, ''); };
+/** a token that claims `project` held by this tab: the one it made the project with, else its claim link */
+export const claimTokenFor = (project: string): string | null => recallToken(project) || recallClaimToken(project);
 
 // ------------------------------------------------------------------ entry: /login, /account, #email=, #ssh=
 let pendingToken: { kind: 'email' | 'ssh'; token: string } | null = null;
@@ -26,8 +44,13 @@ export function takeEntry(): void {
   extLoadedAt = place();
   const m = location.hash.match(/^#(email|ssh)=([A-Za-z0-9_-]{8,200})$/);
   if (m) pendingToken = { kind: m[1] as 'email' | 'ssh', token: m[2] };
-  const p = location.pathname.match(/^(.*\/)(login|account)\/?$/);
+  const p = location.pathname.match(/^(.*\/)(login|account|claim)\/?$/);
   if (!m && !p) return;
+  if (p && p[2] === 'claim') {
+    // whatever the fragment held, it leaves the URL; a claim token is kept for the claim page
+    const c = location.hash.replace(/^#/, '');
+    if (CLAIM_TOKEN.test(c) && c !== claimLink()) { ssSet(CLAIM_LINK, c); ssSet(CLAIM_LINK_PROJECT, ''); }
+  }
   const view: PortalView = m ? 'login' : (p![2] as PortalView);
   const path = p ? p[1] : location.pathname;
   history.replaceState(null, '', path + location.search + '#view=' + view);
@@ -217,11 +240,22 @@ export async function extContinueTo(provider: string, next: string): Promise<voi
 export async function runClaimIntent(): Promise<void> {
   const project = claimIntent();
   if (!project || !accountId()) return;
-  const token = recallToken(project);
+  const token = claimTokenFor(project);
   ssSet(CLAIM_KEY, '');
   if (!token) return;
-  try { await api.claim(project, token); await refreshMe(); showToast(`${project} is now yours and no longer expires`); }
+  try { await claimProject(project, token); showToast(`${project} is now yours and no longer expires`); }
   catch (e) { showToast('could not keep ' + project + ': ' + ((e as Error).message || e)); }
+}
+/** claim `project` with `token` for the signed-in account; a claim link held for it is spent */
+export async function claimProject(project: string, token: string): Promise<void> {
+  await api.claim(project, token);
+  if (recallClaimToken(project)) forgetClaimLink();
+  await refreshMe();
+}
+/** signed in since (in another tab, by an email link): look again */
+export async function recheckSignIn(): Promise<void> {
+  await refreshMethods();
+  if (methods()?.account) await refreshMe();
 }
 
 // ------------------------------------------------------------------ state

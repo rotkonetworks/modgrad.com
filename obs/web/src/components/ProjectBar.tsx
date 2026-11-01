@@ -4,17 +4,27 @@ import { fmtTime } from '@/lib/fmt';
 import { hash } from '@/lib/hash';
 import { S, runsVersion } from '@/stores/runs';
 import { liveBadge, wanted } from '@/stores/live';
-import { accountId, goAccount } from '@/stores/account';
+import { accountId, claimProject, claimTokenFor, goAccount, setClaimIntent } from '@/stores/account';
 import { advanced, setAdvanced, boardProject } from '@/stores/ui';
-import { CopyLine } from '@/components/PortalBits';
+import { CopyLine, Msg, useAction } from '@/components/PortalBits';
+import { showToast } from '@/stores/ui';
+import { recallExpiry } from '@/stores/live';
 import { claimable, claimAndSignIn, expiresText } from '@/components/KeepBanner';
 import { ExternalButton } from '@/components/SignInMethods';
 import type { Run } from '@/logic/types';
 
-/** A project board's header: its name, the link to share (copy), "keep it" (sign in, and it is
- *  claimed) while it is an unclaimed anonymous project this browser made, else the account's
- *  projects; and the simple / advanced switch. Replaces the keep banner on project boards. */
+/** A project board's header: its name, the link to share (copy), "Unclaimed" while it is an unclaimed
+ *  anonymous project this tab holds a token for (it made it, or was opened with its claim link): signed
+ *  in, "Claim it" claims it at once; signed out, sign in and it is claimed; else the account's projects;
+ *  and the simple / advanced switch. Replaces the keep banner on project boards. */
 export default function ProjectBar() {
+  const a = useAction();
+  const claimNow = (p: string) => a.run(async () => {
+    const t = claimTokenFor(p);
+    if (!t) throw new Error('this tab no longer holds a token for ' + p);
+    await claimProject(p, t);
+    showToast(`${p} is now yours and no longer expires`);
+  });
   const link = () => { const t = hash(); return serverURL() + '/#' + (t.project ? 'project=' + t.project : 'run=' + t.run); };
   return (
     <Show when={boardProject()}>{(p) => (
@@ -25,9 +35,15 @@ export default function ProjectBar() {
           <Show when={accountId()}><button type="button" title="your projects, tokens and sign-in methods" aria-label="your projects" onClick={goAccount}>your projects</button></Show>
         }>{(c) => (
           <span class="pclaim">
-            <span>Unclaimed: it {expiresText(c())}.</span>
-            <ExternalButton id="hf" next={'board:' + c()} primary />
-            <button type="button" title="sign in or make an account, and this project becomes yours" aria-label="sign in to keep this project" onClick={() => claimAndSignIn(c())}>Sign in to keep it</button>
+            {/* the expiry is known only for a project this tab made */}
+            <span>Unclaimed{recallExpiry(c()) ? <>: it {expiresText(c())}</> : null}.</span>
+            <Show when={accountId()} fallback={<>
+              <span onClick={() => setClaimIntent(c())}><ExternalButton id="hf" next={'board:' + c()} primary /></span>
+              <button type="button" title="sign in or make an account, and this project becomes yours" aria-label="sign in to keep this project" onClick={() => claimAndSignIn(c())}>Sign in to keep it</button>
+            </>}>
+              <button type="button" class="pri" disabled={a.busy()} title="make this project one of your account's: it stops expiring and becomes private" aria-label="claim this project" onClick={() => void claimNow(c())}>{a.busy() ? 'claiming…' : 'Claim it'}</button>
+            </Show>
+            <Msg err={a.err()} />
           </span>
         )}</Show>
         <span class="sp" />

@@ -127,7 +127,7 @@ export function bufToB64url(buf: ArrayBuffer | ArrayBufferView): string {
 
 // ------------------------------------------------------------------ project names (mirror of the server rule)
 export const PROJECT_NAME = /^[a-z0-9][a-z0-9-]{2,39}$/;
-export const RESERVED_NAMES = ['api', 'login', 'account', 'admin', 'lab', 'docs', 'new', 'me', 'static', 'assets'];
+export const RESERVED_NAMES = ['api', 'login', 'account', 'claim', 'admin', 'lab', 'docs', 'new', 'me', 'static', 'assets'];
 /** null when the name is acceptable, else why not */
 export function projectNameProblem(n: string): string | null {
   if (!n) return 'Enter a name.';
@@ -135,6 +135,16 @@ export function projectNameProblem(n: string): string | null {
   if (n.startsWith('anon-')) return 'The anon- prefix is reserved for anonymous projects.';
   if (RESERVED_NAMES.includes(n)) return `"${n}" is reserved.`;
   return null;
+}
+
+// ------------------------------------------------------------------ claim links and tokens
+/** a claim link's token (`obsc_` + 48 hex, what POST /api/v1/projects issues) */
+export const CLAIM_TOKEN = /^obsc_[0-9a-f]{48}$/;
+/** the token in what was pasted to claim a project: a claim link (…/api/v1/claim/obsc_…, …/claim#obsc_…),
+ *  a bare claim token, or a project token (`obsp_…`: the curl / wandb / `ssh … token` one); null if none */
+export function claimTokenIn(text: string): string | null {
+  const m = text.trim().match(/(?:^|[^A-Za-z0-9_])(obs[cp]_[0-9a-f]{48})(?![0-9A-Za-z_])/);
+  return m ? m[1] : null;
 }
 
 // ------------------------------------------------------------------ endpoints
@@ -157,6 +167,8 @@ export const api = {
   createProject: (name: string, visibility: 'private' | 'public') => call<Project>('POST', 'me/projects', { name, visibility }),
   setVisibility: (name: string, visibility: 'private' | 'public') => call<unknown>('PATCH', 'me/projects/' + encodeURIComponent(name), { visibility }),
   claim: (project: string, token: string) => call<unknown>('POST', 'me/claim', { project, token }),
+  // the token in the body, never in a URL the app requests: the claim page and the account page's field
+  claimPeek: (token: string) => call<{ project: string; claimed: boolean }>('POST', 'claim/peek', { token }),
   mintToken: (project: string, label: string, expires_days?: number, spend = false) => call<MintedToken>('POST', 'me/tokens', { project, label, ...(expires_days ? { expires_days } : {}), ...(spend ? { spend } : {}) }),
   revokeToken: (id: string) => call<void>('DELETE', 'me/tokens/' + encodeURIComponent(id)),
   addSshKey: (public_key: string) => call<unknown>('POST', 'me/creds/ssh', { public_key }),

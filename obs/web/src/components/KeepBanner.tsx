@@ -1,14 +1,15 @@
 import { createMemo, createSignal, Show } from 'solid-js';
 import { hash } from '@/lib/hash';
-import { available, goLogin, me, setClaimIntent } from '@/stores/account';
+import { available, claimTokenFor, goLogin, me, setClaimIntent } from '@/stores/account';
 import { recallExpiry, recallToken } from '@/stores/live';
 import { ExternalButton } from '@/components/SignInMethods';
 
-/** the anonymous project open on this page, when this browser made it (holds its token), the server
- *  has accounts and no account owns it yet: it can be claimed by signing in */
+/** the anonymous project open on this page, when this tab holds a token that claims it (it made the
+ *  project, or was opened with its claim link), the server has accounts and the account does not own it
+ *  yet: it can be claimed (signed in, at once; else by signing in) */
 export const claimable = (): string | null => {
   const p = hash().project;
-  return p && p.startsWith('anon-') && available() && recallToken(p) && !me()?.projects.some((x) => x.name === p) ? p : null;
+  return p && p.startsWith('anon-') && available() && claimTokenFor(p) && !me()?.projects.some((x) => x.name === p) ? p : null;
 };
 /** "expires in N days" (or soon/today) for a project this tab made */
 export function expiresText(project: string): string {

@@ -40,6 +40,21 @@ export default function Home() {
         </div>
       </section>
 
+      {/* the product, as it looks */}
+      <section class="container-page pt-12" aria-label="screenshot">
+        <figure>
+          <img
+            src={hero.shot}
+            alt={hero.shotAlt}
+            width="1400"
+            height="860"
+            loading="lazy"
+            class="w-full h-auto rounded border border-line shadow-sm"
+          />
+          <figcaption class="mt-3 text-[.86rem] text-mute">{hero.shotCaption}</figcaption>
+        </figure>
+      </section>
+
       {/* 1 no account */}
       <section class="container-page pt-20" aria-labelledby={s.noAccount.id}>
         <h2 id={s.noAccount.id} class={h2}>{s.noAccount.h2}</h2>

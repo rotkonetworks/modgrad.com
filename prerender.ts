@@ -53,6 +53,7 @@ const homeBody =
   `<main data-prerender><h1>${h(hero.h1)}</h1><p>${h(hero.sub)}</p>` +
   `<p>${h(hero.stepGet)}</p><pre><code>${h(hero.get)}</code></pre>` +
   `<p>${h(hero.stepRun)}</p><pre><code>${h(hero.run)}</code></pre><p>${h(hero.note)}</p>` +
+  `<figure><img src="${hero.shot}" alt="${h(hero.shotAlt)}" width="1400" height="860"><figcaption>${h(hero.shotCaption)}</figcaption></figure>` +
   `<p><a href="${process.env.VITE_APP_URL || "https://app.modgrad.com"}/">${h(hero.secondary)}</a></p>` +
   `<h2>${h(sec.noAccount.h2)}</h2>${sec.noAccount.body.map(p).join("")}` +
   `<h2>${h(sec.browser.h2)}</h2>${sec.browser.body.map(p).join("")}` +

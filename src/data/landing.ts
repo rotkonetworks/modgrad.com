@@ -6,7 +6,7 @@
 
 export const hero = {
   h1: "Track your training runs. No signup to start.",
-  sub: "Keep the wandb package you already use and point it here. Run your script, open the board, watch it live. Open source, on our own servers.",
+  sub: "Keep the wandb package you already use and point it here. Run your script, open the board, watch it live. Source on GitHub, running on our own servers.",
   stepGet: "1. Press Start tracking. You get a board and a token, no account.",
   stepRun: "2. Run your wandb script unchanged, with that token.",
   run: `export WANDB_BASE_URL=https://app.modgrad.com
@@ -27,15 +27,15 @@ export const sections = {
     h2: "No account to start.",
     body: [
       "A project needs no account. You get a token that can write to it and a board link anyone you send it to can watch.",
-      "The project is kept for 30 days. Sign in any time before then and claim it, and it is yours to keep, private or public.",
+      "An unclaimed project is deleted after 30 days without new data. Sign in and claim it before then, and it is yours to keep, private or public.",
     ],
   },
   browser: {
     id: "your-browser",
     h2: "Your browser reads your data.",
     body: [
-      "A run is a plain append-only file. The server stores it and serves the bytes, nothing more. Your browser parses it (Rust compiled to wasm, on several threads) and draws the charts, trends and forecasts.",
-      "That is why the server stays fast when many people watch live runs. It is also why private projects are simple: the server never has to understand your data. End-to-end encrypted projects build on the same split. They are designed, not built yet.",
+      "A run is a plain append-only file. For the dashboard, the server serves the stored bytes and your browser does the parsing (Rust compiled to wasm, on several threads where the browser allows it), then draws the charts, trends and forecasts.",
+      "So watching a big run costs the server little: it sends bytes, it does not build charts. The same split is the basis for end-to-end encrypted projects, where the server could not read your data at all. Those are designed, not built yet.",
     ],
   },
   works: {
@@ -44,9 +44,9 @@ export const sections = {
     items: [
       ["The W&B SDK", "The unmodified wandb package, conformance-tested against its client. A modgrad package with the same API is coming to PyPI."],
       ["Plain HTTP", "A small JSON API. Log from curl, from Rust, from anything."],
-      ["An SSH pipe", "python train.py 2>&1 | ssh ssh.modgrad.com. Your SSH key is your account."],
+      ["An SSH pipe", "python train.py 2>&1 | ssh ssh.modgrad.com. No signup: your SSH key is your identity, and the same key always lands in the same project."],
       ["MCP for agents", "An endpoint where an agent can read your runs and analyse them."],
-      ["The modgrad Rust SDK", "Our own Rust training runs feed into it (today through a small log feeder; a native logger is next). The SDK also computes the neuron summaries described below."],
+      ["The modgrad Rust SDK", "Our own Rust training runs feed into it, today through a small log feeder; a native logger is next. The neuron summaries described below come from the SDK."],
     ],
   },
   neurons: {
@@ -54,8 +54,8 @@ export const sections = {
     h2: "Next: watch the neurons, not just the loss.",
     body: [
       "Trackers show you scalars. Interpretability tools study a finished model. We are building the view in between: at each checkpoint, every unit's strongest inputs up and down, how its activations are spread, and who reads it, so you can follow one neuron through training.",
-      "The same summaries give early warnings any run can use: one unit swallowing the signal, units going dead, a layer collapsing to a few directions. The summaries are computed in your training process, at about 3% of a forward pass. Raw activations never leave it.",
-      "This is in progress, not in the app yet. The format and the health metrics are built; the view comes next.",
+      "The same summaries give early warnings any run can use: one unit swallowing the signal, units going dead, a layer collapsing to a few directions. They are computed in your training process (about 3% of a forward pass on our CTM runs), and raw activations never leave it.",
+      "This is in progress, not in the app yet. The summary format and the health metrics are built in the SDK, not yet released; the view comes next.",
     ],
   },
   pricing: {
@@ -69,7 +69,7 @@ export const sections = {
     id: "research",
     h2: "Built by people who needed it.",
     body: [
-      "modgrad is also a Rust SDK for Continuous Thought Machines: small recurrent networks that think over many internal ticks. We built the tracker to watch our own runs, and the neuron view because loss curves could not tell us why a run worked. Every result we publish was trained with the SDK and watched in the app: the board above is one of them.",
+      "modgrad is also a Rust SDK for Continuous Thought Machines: small recurrent networks that think over many internal ticks. We built the tracker to watch our own runs, and we are building the neuron view because loss curves alone could not tell us why a run worked. The board above is one of our own runs.",
     ],
     links: [
       ["The Continuous Thought Machine", "/docs/continuous-thought-machine"],

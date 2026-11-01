@@ -4,5 +4,5 @@ export const siteCopy = {
   title: "modgrad — track your training runs",
   tagline: "track your training runs, no signup to start",
   description:
-    "Experiment tracking for training runs. A drop-in for the W&B SDK, no signup to start: install it, run your script, get a live dashboard link. Open source, early beta, plus the research behind it.",
+    "Experiment tracking for training runs. Works with the wandb package you already use, no signup to start: get a board and a token, run your script, watch it live. Early beta, plus the Rust SDK and research behind it.",
 } as const;

@@ -392,6 +392,17 @@ button.acctbtn.on { border-color: var(--frame); background: var(--hl); }
 a.btnlink { font: 12px var(--mono); border: 1px solid var(--muted); padding: 3px 8px; text-decoration: none; display: inline-block; }
 a.btnlink:hover { background: var(--hl); }
 .portal .err { margin: 4px 0; }
+.portal .signin { margin: 8px 0; }
+.portal .signin > .prow, .portal .signin > a.ext { margin: 6px 0; }
+a.btnlink.big, .portal button.big { font-size: 14px; padding: 8px 16px; }
+a.btnlink.pri { border-color: var(--frame); font-weight: 600; }
+.portal details.other { margin: 10px 0; }
+.portal details.other > summary { cursor: pointer; font: 12px var(--mono); color: var(--muted); padding: 2px 0; }
+.pbox.createlink, .pbox.nudge { border-color: var(--frame); margin: 8px 0; }
+ul.notices { margin: 4px 0; padding-left: 18px; font-size: 12px; }
+.keepbanner { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; border: 1px solid var(--frame); background: var(--panel); padding: 6px 10px; margin: 6px 0; font-size: 12px; }
+.keepbanner button { font: 12px var(--mono); padding: 3px 8px; }
+.keepbanner button.x { margin-left: auto; border: 0; background: none; font-size: 16px; padding: 0 6px; }
 .pok { border: 1px solid var(--frame); padding: 6px 8px; margin: 4px 0; font-size: 12px; }
 .copyline { display: flex; align-items: stretch; border: 1px dashed var(--muted); margin: 4px 0; min-width: 0; }
 .copyline code { flex: 1; min-width: 0; font: 12px var(--mono); padding: 4px 8px; overflow-wrap: anywhere; user-select: all; }

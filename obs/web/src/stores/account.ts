@@ -5,9 +5,12 @@
 // token in the fragment is taken into memory and removed from the URL and history before anything
 // else reads it.
 import { createSignal } from 'solid-js';
-import { api, onSignedOut, useLayers, ApiError, type Me, type Methods, type SignedIn } from '@/logic/account';
+import { api, onSignedOut, useLayers, ApiError, type ExtPending, type Me, type Methods, type SignedIn } from '@/logic/account';
 import { hash, setHash } from '@/lib/hash';
+import { serverURL } from '@/lib/base';
 import { showToast } from '@/stores/ui';
+import { ssGet, ssSet } from '@/lib/storage';
+import { recallToken } from '@/stores/live';
 
 export type PortalView = 'login' | 'account' | 'profile';
 export const portalView = (): PortalView | null => { const v = hash().view; return v === 'login' || v === 'account' || (v === 'profile' && hash().user) ? (v as PortalView) : null; };
@@ -19,6 +22,7 @@ export const goAccount = (): void => setHash({ view: 'account', panel: null });
 let pendingToken: { kind: 'email' | 'ssh'; token: string } | null = null;
 /** run once, synchronously, before the app reads the URL */
 export function takeEntry(): void {
+  takeExt();
   const m = location.hash.match(/^#(email|ssh)=([A-Za-z0-9_-]{8,200})$/);
   if (m) pendingToken = { kind: m[1] as 'email' | 'ssh', token: m[2] };
   const p = location.pathname.match(/^(.*\/)(login|account)\/?$/);
@@ -27,6 +31,71 @@ export function takeEntry(): void {
   const path = p ? p[1] : location.pathname;
   history.replaceState(null, '', path + location.search + '#view=' + view);
   setHash({ run: null, project: null, board: null, panel: null, view });
+}
+
+// ------------------------------------------------------------------ Hugging Face / GitHub (design obs-external-identity)
+// The server's callback sends the browser back to #view=…&ext=pending (an identity no account has: choose)
+// or #view=login&ext_error=<code> (a closed set of codes, mapped to words here), or to a project board with
+// claim=1. These are read once and removed from the URL.
+export const EXT_ERRORS: Record<string, string> = {
+  ext_denied: 'You chose not to continue, so nothing was changed.',
+  ext_failed: 'That sign-in did not work. Nothing was changed; try again, or use another way.',
+  ext_expired: 'That sign-in took too long or was already used. Start it again.',
+  ext_taken: 'That login already belongs to a different modgrad account. Sign out, then sign in with it there.',
+  ext_reauth: 'Confirm it is you first: sign in again with a method this account already has, then add the login.',
+  ext_limit: 'Too many new accounts from this network just now. Try again later.',
+  ext_other_session: 'You signed in or out while that was going on. Start it again.',
+};
+const [extError, setExtError] = createSignal('');
+const [extPending, setExtPending] = createSignal<ExtPending | null>(null);
+let extHint = false;
+const CLAIM_KEY = 'obs-claim-intent';
+/** the anonymous project the person is signing in to keep (survives the round trip to the provider in this tab) */
+export const claimIntent = (): string | null => ssGet(CLAIM_KEY);
+export const setClaimIntent = (project: string): void => ssSet(CLAIM_KEY, project);
+function takeExt(): void {
+  const p = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const err = p.get('ext_error');
+  const project = p.get('project');
+  if (!err && p.get('ext') !== 'pending' && !(p.get('claim') === '1' && project)) return;
+  if (err && /^ext_[a-z_]+$/.test(err)) setExtError(EXT_ERRORS[err] ?? EXT_ERRORS.ext_failed);
+  if (p.get('ext') === 'pending') extHint = true;
+  if (p.get('claim') === '1' && project && /^anon-[a-z0-9-]+$/.test(project)) setClaimIntent(project);
+  p.delete('ext_error'); p.delete('ext'); p.delete('claim');
+  const rest = p.toString();
+  history.replaceState(null, '', location.pathname + location.search + (rest ? '#' + rest : ''));
+}
+export { extError, extPending };
+export const dismissExtError = (): void => { setExtError(''); };
+export async function refreshExtPending(): Promise<void> {
+  try { setExtPending(await api.extPending()); } catch { setExtPending(null); }
+}
+/** the explicit choices of the create-or-link screen */
+export async function extCreate(): Promise<void> {
+  const r = await api.extCreate();
+  setExtPending(null);
+  await signedIn(r, 'login');
+}
+export async function extLink(what: string): Promise<void> {
+  const r = await api.extLink();
+  setExtPending(null);
+  await signedIn(r, what);
+}
+export async function extCancel(): Promise<void> {
+  try { await api.extCancel(); } catch { /* already gone */ }
+  setExtPending(null);
+}
+/** the start link for a provider; `next` is one of the server's fixed names (account, login, board:<anon project>) */
+export const extStartURL = (provider: string, next: string): string => serverURL() + '/auth/ext/' + provider + '/start?next=' + encodeURIComponent(next);
+/** claim the anonymous project the person signed in to keep, if this tab holds its token */
+export async function runClaimIntent(): Promise<void> {
+  const project = claimIntent();
+  if (!project || !accountId()) return;
+  const token = recallToken(project);
+  ssSet(CLAIM_KEY, '');
+  if (!token) return;
+  try { await api.claim(project, token); await refreshMe(); showToast(`${project} is now yours and no longer expires`); }
+  catch (e) { showToast('could not keep ' + project + ': ' + ((e as Error).message || e)); }
 }
 
 // ------------------------------------------------------------------ state
@@ -65,6 +134,8 @@ export async function signedIn(r: SignedIn, what: string): Promise<void> {
   showToast(r.linked ? `${what} added to this account` : r.created ? 'new account created' : 'signed in');
   await refreshMethods();
   await refreshMe();
+  await refreshExtPending();
+  await runClaimIntent();
   goAccount();
 }
 
@@ -146,6 +217,8 @@ export async function initAccount(): Promise<void> {
   if (!available()) return;
   if (pendingToken) await consumePending();
   else if (methods()?.account) await refreshMe();
+  if (extHint) await refreshExtPending();
+  await runClaimIntent();
   if (!me() && portalView() === 'account' && !consuming()) goLogin();
 }
 

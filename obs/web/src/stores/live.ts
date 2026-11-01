@@ -15,6 +15,8 @@ import { readerCommitted, readerRefresh, readerUsable } from '@/logic/runReader'
 
 const tokenKey = (p: string) => 'obs-anon-token:' + p;
 export const recallToken = (project: string): string | null => ssGet(tokenKey(project));
+/** when an anonymous project made in this tab expires (unix seconds), if the server said */
+export const recallExpiry = (project: string): number | null => { const v = Number(ssGet('obs-anon-expires:' + project)); return Number.isFinite(v) && v > 0 ? v : null; };
 
 /** #new: create an anonymous project and turn the URL into its board */
 export async function prepareLive(): Promise<void> {
@@ -22,8 +24,9 @@ export async function prepareLive(): Promise<void> {
   try {
     const r = await fetch(dataURL('api/v1/projects'), { method: 'POST' });
     if (!r.ok) return;
-    const j = await r.json() as { project: string; token: string };
+    const j = await r.json() as { project: string; token: string; expires_unix?: number | null };
     ssSet(tokenKey(j.project), j.token);
+    if (j.expires_unix) ssSet('obs-anon-expires:' + j.project, String(j.expires_unix));
     setHash({ project: j.project, run: null });
   } catch { /* static mode or server away */ }
 }

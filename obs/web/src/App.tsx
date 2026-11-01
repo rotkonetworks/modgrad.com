@@ -32,6 +32,7 @@ import SamplesView from '@/views/SamplesView';
 import EvalsView from '@/views/EvalsView';
 import { anomaliesOpen, setAnomaliesOpen } from '@/components/Anomalies';
 import { initAccount, portalView } from '@/stores/account';
+import KeepBanner from '@/components/KeepBanner';
 import LoginView from '@/views/LoginView';
 import AccountView from '@/views/AccountView';
 import ProfileView from '@/views/ProfileView';
@@ -117,6 +118,7 @@ export default function App() {
           <button type="button" title="hide these messages" aria-label="dismiss errors" onClick={dismissErrors}>dismiss</button>
         </div>
       </Show>
+      <Show when={!portalView()}><KeepBanner /></Show>
       <DropReport />
       <Waiting />
       <main>

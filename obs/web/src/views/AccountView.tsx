@@ -1,12 +1,12 @@
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { api, ApiError, projectNameProblem, type Cred, type MintedToken } from '@/logic/account';
 import { webauthn } from '@/logic/account';
-import { me, meError, refreshMe, signOut, goLogin, heldAnonTokens } from '@/stores/account';
+import { me, meError, refreshMe, signOut, goLogin, heldAnonTokens, extPending, extLink, extCancel } from '@/stores/account';
 import { showToast } from '@/stores/ui';
-import { EmailMethod, PasskeyMethod, SshMethod, ZafuMethod } from '@/components/SignInMethods';
+import { EmailMethod, ExternalButton, externalMethods, PasskeyMethod, SshMethod, ZafuMethod } from '@/components/SignInMethods';
 import { ConfirmButton, CopyLine, Msg, When, useAction } from '@/components/PortalBits';
 
-const KIND: Record<string, string> = { ssh: 'SSH key', email: 'email', zafu: 'zafu', passkey: 'passkey' };
+const KIND: Record<string, string> = { ssh: 'SSH key', email: 'email', zafu: 'zafu', passkey: 'passkey', huggingface: 'Hugging Face', github: 'GitHub' };
 const boardHref = (project: string) => location.pathname + location.search + '#project=' + encodeURIComponent(project);
 
 /** #view=account: credentials, projects, API tokens, sessions, account deletion */
@@ -26,7 +26,10 @@ export default function AccountView() {
         <>
           <h2>Account</h2>
           <p class="note"><span class="mono acct">{m().account.id}</span> created <When unix={m().account.created} /></p>
+          <AddLogin />
+          <SecondWayNudge />
           <Credentials />
+          <Notices />
           <PublicProfile />
           <Projects />
           <Tokens />
@@ -35,6 +38,54 @@ export default function AccountView() {
         </>
       )}</Show>
     </section>
+  );
+}
+
+/** a Hugging Face / GitHub login the provider vouched for, waiting to be added to this account (explicit confirm, fresh session) */
+function AddLogin() {
+  const a = useAction();
+  return (
+    <Show when={extPending()}>{(p) => (
+      <div class="pbox createlink" role="group" aria-label={`Add the ${p().title} login to this account`}>
+        <p><b>Add the {p().title} login <span class="mono">{p().display}</span> to this account?</b></p>
+        <p class="note">After this, signing in with {p().title} opens this account. It needs a sign-in from the last 10 minutes; if you are asked to confirm, use a method below, then press Add again.</p>
+        <div class="prow">
+          <button type="button" class="pri" disabled={a.busy()} title={`add the ${p().title} login to this account`} aria-label={`add the ${p().title} login`} onClick={() => a.run(() => extLink(p().title + ' login'))}>{a.busy() ? 'adding…' : 'Add it'}</button>
+          <button type="button" disabled={a.busy()} title="do not add it" aria-label="cancel" onClick={() => void extCancel()}>Cancel</button>
+        </div>
+        <Msg err={a.err()} />
+      </div>
+    )}</Show>
+  );
+}
+
+// "Add a second way to sign in", once per account in this browser (design section 1.6)
+const NUDGE = 'obs-second-way:';
+const [nudgeFor, setNudgeFor] = createSignal('');
+function SecondWayNudge() {
+  const id = () => me()!.account.id;
+  const only = () => me()!.creds.filter((c) => !(c.kind === 'ssh' && (c as { verified?: boolean }).verified === false)).length === 1;
+  const seen = () => { try { return localStorage.getItem(NUDGE + id()) === '1'; } catch { return true; } };
+  // first time this browser sees the account with a single way in: show it, remember that it was shown
+  if (only() && !seen() && !nudgeFor()) { setNudgeFor(id()); try { localStorage.setItem(NUDGE + id(), '1'); } catch { /* page-only */ } }
+  return (
+    <Show when={nudgeFor() === id() && only()}>
+      <div class="pbox nudge" role="note" aria-label="add a second way to sign in">
+        <p><b>Add a second way to sign in</b></p>
+        <p class="note">This account has one way in. If you lose it you lose the account, and your projects with it. Add a passkey, an email address or another login under "Add another" below.</p>
+        <div class="prow"><button type="button" title="hide this reminder" aria-label="got it" onClick={() => setNudgeFor('')}>Got it</button></div>
+      </div>
+    </Show>
+  );
+}
+
+/** the last changes to the account's sign-in methods (kept for accounts without an email address) */
+function Notices() {
+  return (
+    <Show when={me()!.notices?.length}>
+      <h3 class="psub">Recent changes to your sign-in methods</h3>
+      <ul class="notices"><For each={me()!.notices}>{(n) => <li><When unix={n.at} /> {n.text}</li>}</For></ul>
+    </Show>
   );
 }
 
@@ -102,6 +153,7 @@ function Credentials() {
       </div>
       <h3 class="psub">Add another</h3>
       <div class="pgrid">
+        <For each={externalMethods()}>{(m) => <div class="pbox"><h3>{m.title}</h3><ExternalButton id={m.id} next="account" verb="Add" /><p class="note">You confirm it here before it is added.</p></div>}</For>
         <div class="pbox"><h3>Email</h3><EmailMethod /></div>
         <Show when={webauthn().available()}><div class="pbox"><h3>Passkey</h3><PasskeyMethod mode="add" /></div></Show>
         <div class="pbox"><h3>zafu wallet</h3><ZafuMethod mode="add" /></div>

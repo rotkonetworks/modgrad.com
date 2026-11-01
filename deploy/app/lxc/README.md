@@ -62,3 +62,55 @@ sha256, `systemctl restart modgrad-app`.
 * Backups of `/var/lib/modgrad`: target not chosen yet.
 * IPv6 (AAAA), and the cut-over of `modgrad.com` (static) and `/app` → 308 to `app.modgrad.com`
   (`deploy/app/nginx/modgrad.com-cutover.conf`).
+
+## Sign in with Hugging Face / GitHub (slice 1 of `docs/design/obs-external-identity.md`; off until you do this)
+
+Two processes, so the app keeps no outbound network and no client secret: `modgrad-app` (nothing new on
+the wire) and **`modgrad-idp-broker`**, which alone may reach the providers (nftables: uid 990, TCP 443)
+and alone holds the client secrets. They talk over `/run/modgrad-idp-broker/sock`; each checks the other's
+uid (`SO_PEERCRED`). A provider whose secret is missing is simply not offered (no button, its routes 404).
+Nothing here is applied by the repo: the files are `modgrad-idp-broker.service`, `modgrad-app.service`
+(now with `--idp-broker-socket`) and `nftables.conf` (the uid-990 output rules).
+
+### What you run, once the OAuth apps exist
+
+1. Register the apps (do not enable "email" or any other scope; the server asks `openid profile` on Hugging
+   Face and nothing on GitHub). Callback URLs, exactly:
+   * Hugging Face (huggingface.co/settings/applications/new): `https://app.modgrad.com/auth/ext/hf/callback`
+   * GitHub (OAuth App, not a GitHub App): `https://app.modgrad.com/auth/ext/github/callback`
+2. Build both binaries as for the app (same zig glibc-2.36 wrappers): the broker is
+   `cargo build --release -p modgrad-obs-server --bin modgrad-idp-broker`. Copy it to `/opt/modgrad/bin/`
+   with the app, and check sha256.
+3. In CT 7470, once:
+   ```
+   useradd --system --uid 990 --no-create-home --shell /usr/sbin/nologin modgrad-idp-broker
+   install -d -m 0700 /etc/modgrad/idp
+   umask 077
+   printf %s '<hf client id>'      > /etc/modgrad/idp/hf-client-id
+   printf %s '<hf client secret>'  > /etc/modgrad/idp/hf-client-secret
+   printf %s '<github client id>'  > /etc/modgrad/idp/github-client-id
+   printf %s '<github client secret>' > /etc/modgrad/idp/github-client-secret
+   chown -R root:root /etc/modgrad/idp
+   ```
+   (Only one provider? Create its two files, and delete the other provider's `LoadCredential` lines and
+   flags from the broker unit.)
+4. Install the units and the firewall, then start the broker before restarting the app:
+   ```
+   pct push 7470 deploy/app/lxc/modgrad-idp-broker.service /etc/systemd/system/modgrad-idp-broker.service
+   pct push 7470 deploy/app/lxc/modgrad-app.service        /etc/systemd/system/modgrad-app.service
+   pct push 7470 deploy/app/lxc/nftables.conf              /etc/nftables.conf
+   # in the CT:
+   systemctl daemon-reload
+   nft -c -f /etc/nftables.conf && systemctl restart nftables
+   systemctl enable --now modgrad-idp-broker
+   systemctl restart modgrad-app
+   ```
+5. Check: `systemctl status modgrad-idp-broker`; `systemd-analyze security modgrad-idp-broker`;
+   `curl -s https://app.modgrad.com/api/v1/auth/methods` lists `"external":[{"id":"hf",…},{"id":"github",…}]`;
+   `nft list chain inet filter output` shows the uid-990 lines (the counter on the last one stays 0 in normal
+   use); then one real sign-in in a browser. Slice 2 (the review round) comes before telling anyone.
+
+Notes: the broker serves uids 61184-65519, the DynamicUser range the app lives in (the app's uid is not
+fixed); every other process is refused unread. A broker that is down reads as "no external providers" for
+10 seconds at a time, and the buttons appear when it answers. The flow's state is in the app's memory (like
+passkey challenges), so an app restart drops sign-ins in flight.

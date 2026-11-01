@@ -6,16 +6,21 @@ import { dataURL } from '@/lib/base';
 import { detectZafu, zafuSign, type ZafuHandle } from '@/logic/zafu';
 
 // ------------------------------------------------------------------ wire types
-export type CredKind = 'ssh' | 'email' | 'zafu' | 'passkey' | (string & {});
+export type CredKind = 'ssh' | 'email' | 'zafu' | 'passkey' | 'huggingface' | 'github' | (string & {});
 export interface AccountSummary { id: string; created: number; /** the email, else the first credential's label */ label?: string | null; handle?: string | null }
 export interface Profile { handle: string; since: number; projects: { name: string; runs: number; last_unix: number | null; created: number }[] }
-export interface Methods { email: boolean; zafu: boolean; passkey: boolean; ssh: { command: string } | null; account: AccountSummary | null }
+/** a provider the server can sign in with (id is the path segment: hf, github); absent = not configured */
+export interface ExternalMethod { id: string; title: string }
+export interface Methods { email: boolean; zafu: boolean; passkey: boolean; ssh: { command: string } | null; external?: ExternalMethod[]; account: AccountSummary | null }
+/** a login the provider vouched for that no account has yet: waiting for "create" or "add" */
+export interface ExtPending { issuer: string; title: string; display: string; signed_in: boolean }
+export interface Notice { at: number; text: string }
 export interface Cred { kind: CredKind; id: string; label: string; added: number; last_used: number | null }
 export interface Project { name: string; visibility: 'private' | 'public'; runs: number; last_unix: number | null; anon: boolean; expires?: number | null }
 export interface Session { id: string; created: number; last_seen: number; ua: string; current: boolean }
 export interface Token { id: string; project: string; label: string; created: number; expires: number | null; last_used: number | null; spend?: boolean }
-export interface Me { account: AccountSummary; creds: Cred[]; projects: Project[]; sessions: Session[]; tokens: Token[] }
-export interface SignedIn { account: AccountSummary | string; linked?: boolean; created?: boolean }
+export interface Me { account: AccountSummary; creds: Cred[]; projects: Project[]; sessions: Session[]; tokens: Token[]; notices?: Notice[] }
+export interface SignedIn { account: AccountSummary | string; linked?: boolean; created?: boolean; next?: string }
 export interface MintedToken { id: string; token: string }
 export interface ZafuChallenge { challenge_hex: string; statement: string; expires: number }
 
@@ -30,6 +35,8 @@ const FRIENDLY: Record<string, string> = {
   name_taken: 'That project name is taken.',
   bad_name: 'Project names are 3 to 40 characters: lowercase letters, digits and hyphens, starting with a letter or digit.',
   last_cred: 'This is the only way into the account. Add another credential before removing it.',
+  ext_expired: 'That sign-in took too long or was already used. Start again.',
+  signed_in: 'You are signed in. Add this login to your account, or sign out to make a new account.',
 };
 function friendly(status: number, code: string, server: string, retryAfter: string | null): string {
   if (status === 429) {
@@ -140,6 +147,10 @@ export const api = {
   revokeSession: (id: string) => call<void>('DELETE', 'me/sessions/' + encodeURIComponent(id)),
   deleteAccount: (confirm: string) => call<void>('DELETE', 'me', { confirm }),
   setHandle: (handle: string | null) => call<{ handle: string | null }>('PATCH', 'me', { handle }),
+  extPending: () => call<ExtPending>('GET', 'auth/ext/pending'),
+  extCreate: () => call<SignedIn>('POST', 'auth/ext/create'),
+  extLink: () => call<SignedIn>('POST', 'auth/ext/link'),
+  extCancel: () => call<void>('DELETE', 'auth/ext/pending'),
   profile: (handle: string) => call<Profile>('GET', 'u/' + encodeURIComponent(handle)),
 };
 

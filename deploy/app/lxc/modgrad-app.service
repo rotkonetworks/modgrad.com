@@ -1,8 +1,9 @@
 [Unit]
 Description=modgrad obs app (app.modgrad.com)
 Documentation=https://modgrad.com
-After=network-online.target
-Wants=network-online.target
+After=network-online.target modgrad-idp-broker.service
+# sign-in with Hugging Face / GitHub needs the broker; the app starts without it (no such buttons until it answers)
+Wants=network-online.target modgrad-idp-broker.service
 
 [Service]
 Type=simple
@@ -17,6 +18,7 @@ ExecStart=/opt/modgrad/bin/modgrad-server \
   --mail log \
   --ssh 0.0.0.0:2222 --ssh-host ssh.modgrad.com \
   --mcp \
+  --idp-broker-socket /run/modgrad-idp-broker/sock --idp-broker-uid 990 \
   --quota-account-mb 5120 --quota-anon-mb 200 --quota-runs-per-project 100 \
   --anon-retention-days 30 \
   --min-free-gb 4
@@ -45,6 +47,8 @@ ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
 ProcSubset=pid
+# AF_UNIX: the broker's socket (external sign-in, docs/design/obs-external-identity.md section 5). The app
+# connects to /run/modgrad-idp-broker/sock only if that socket answers from uid 990, the broker's.
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 # review r17 (R17-08): the app listens on 8790 (nginx) and 2222 (the SSH door) and binds nothing else
 SocketBindAllow=tcp:8790

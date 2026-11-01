@@ -4,6 +4,7 @@
 //! ([`crate::broker`]), the only process with network egress.
 
 use crate::auth::{Issuer, VerifiedIdentity};
+use std::time::Instant;
 
 /// A flow, and a pending identity, live this long (design §4.2 and §4.4), seconds.
 pub const FLOW_TTL: f64 = 600.0;
@@ -60,10 +61,12 @@ pub struct ExtFlow {
     pub dest: Dest,
     /// The session's account when it started: only that session completes it.
     pub account: Option<String>,
-    /// The pending identity this flow continues: started from the create-or-link screen or the
-    /// account page while that identity waited (`?pending=1`, from this site's own page). Only
-    /// then does a sign-in that ends in an account say a login is waiting (review r22, R22-01).
-    pub continues: Option<String>,
+    /// The pending identity this flow continues, (its id, the hash of the continuation token the
+    /// start spent): started from the create-or-link screen or the account page while that identity
+    /// waited, with a token only its tab could get for its nonce (`?pending=<token>`, review r27,
+    /// R27-01; before, `?pending=1` from any page of the site). Only then does a sign-in that ends in
+    /// an account say a login is waiting (review r22, R22-01).
+    pub continues: Option<(String, String)>,
 }
 
 /// An identity a provider proved that no account holds yet, waiting for the explicit choice.
@@ -75,12 +78,12 @@ pub struct ExtPending {
     /// it; one started signed out may be created, or added by an account signed in here next
     /// (review r21, R21-02).
     pub account: Option<String>,
-    /// When the provider's answer came back (unix seconds), for "used in this browser N minutes ago".
-    pub started: f64,
-    /// When the person last acted for it in its tab (unix seconds): the callback, then a continuation
-    /// sign-in from that tab while it was still live. Create and link need it within
-    /// [`ACT_TTL`] (review r26).
-    pub fresh: f64,
+    /// When the provider's answer came back, for "used in this browser N minutes ago". The pending
+    /// identity is memory only, so its times are on the monotonic clock (review r27, R27-02).
+    pub started: Instant,
+    /// When the person last acted for it in its tab: the callback, then a continuation sign-in from
+    /// that tab while it was still live. Create and link need it within [`ACT_TTL`] (review r26).
+    pub fresh: Instant,
     /// The hash of the tab nonce: showing, adding and creating need it (review r22, R22-02). It is
     /// never in a URL: the tab that came back from the provider gets it in exchange for [`Self::ticket`]
     /// (review r23, R23-01). Empty until then.
@@ -88,12 +91,24 @@ pub struct ExtPending {
     /// The one-time claim ticket the callback (or a continuation) put in the fragment it sent the tab
     /// back to: (its hash, until when). The first claim spends it and sets [`Self::tab`]; a URL in the
     /// browser's history, copied or planted, carries a spent or expired ticket (review r23, R23-01).
-    pub ticket: Option<(String, f64)>,
+    pub ticket: Option<(String, Instant)>,
+    /// A provider continuation's token, (its hash, until when): the tab exchanged its nonce for it
+    /// (`POST /api/v1/auth/ext/pending/continue`) just before it navigates to `start?pending=<token>`.
+    /// One use, [`CONT_TTL`]; a newer one replaces it (review r27, R27-01).
+    pub cont: Option<(String, Instant)>,
+    /// The hash of the token a started provider flow spent ([`ExtFlow::continues`]); empty if none.
+    /// Only the callback of that flow renews the pending identity for its tab, once.
+    pub bound: String,
 }
 
 /// A claim ticket lives this long by default (seconds; [`crate::auth::PortalConfig::ext_ticket_ttl`]):
 /// the page claims it as it loads.
 pub const TICKET_TTL: f64 = 120.0;
+
+/// A provider continuation's token lives this long by default (seconds;
+/// [`crate::auth::PortalConfig::ext_cont_ttl`]): the page spends it on the navigation that follows
+/// at once (review r27, R27-01).
+pub const CONT_TTL: f64 = 60.0;
 
 /// Why a callback failed, as a closed set of codes for the fragment (never free text).
 pub const ERR_CODES: &[&str] = &["ext_denied", "ext_failed", "ext_expired", "ext_taken", "ext_reauth", "ext_limit", "ext_other_session", "ext_stale"];

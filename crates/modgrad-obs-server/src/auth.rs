@@ -131,6 +131,9 @@ pub struct PortalConfig {
     /// A pending identity is created or added within this long of the callback (or of a
     /// continuation sign-in from its tab), else it ends (review r26; 3 minutes, [`crate::extid::ACT_TTL`]).
     pub ext_act_ttl: f64,
+    /// A provider continuation's one-use token lives this long: the page spends it on the start it
+    /// navigates to at once (review r27, R27-01; 1 minute, [`crate::extid::CONT_TTL`]).
+    pub ext_cont_ttl: f64,
     /// Outstanding challenges kept in memory; beyond this new ones are refused.
     pub max_challenges: usize,
     /// `GET /api/v1/me` sends the browser its current session cookie again (a new `Max-Age`) at
@@ -140,7 +143,7 @@ pub struct PortalConfig {
 
 impl Default for PortalConfig {
     fn default() -> Self {
-        PortalConfig { session_days: 30.0, session_max_days: 90.0, seen_every: 600.0, email_ttl: 900.0, ssh_ttl: 600.0, challenge_ttl: 300.0, email_per_address: (3, 900.0), email_per_ip: (10, 3600.0), ext_ttl: crate::extid::FLOW_TTL, ext_ticket_ttl: crate::extid::TICKET_TTL, ext_act_ttl: crate::extid::ACT_TTL, max_challenges: 100_000, cookie_refresh: 86400.0 }
+        PortalConfig { session_days: 30.0, session_max_days: 90.0, seen_every: 600.0, email_ttl: 900.0, ssh_ttl: 600.0, challenge_ttl: 300.0, email_per_address: (3, 900.0), email_per_ip: (10, 3600.0), ext_ttl: crate::extid::FLOW_TTL, ext_ticket_ttl: crate::extid::TICKET_TTL, ext_act_ttl: crate::extid::ACT_TTL, ext_cont_ttl: crate::extid::CONT_TTL, max_challenges: 100_000, cookie_refresh: 86400.0 }
     }
 }
 
@@ -541,8 +544,9 @@ pub(crate) struct Db {
     pub ssh_tokens: BTreeMap<String, SshTok>,
     /// handle -> (account that let it go, until when others may not take it)
     pub released_handles: BTreeMap<String, (String, f64)>,
-    /// challenge hash -> (what for, expires); never written to disk
-    pub challenges: HashMap<String, (Challenge, f64)>,
+    /// challenge hash -> (what for, expires); never written to disk, so it expires on the monotonic
+    /// clock: a step of the host's wall clock neither reopens nor ends one (review r27, R27-02)
+    pub challenges: HashMap<String, (Challenge, std::time::Instant)>,
     /// retired session-cookie hash -> its family, for a sign-out still in flight; never written to disk
     pub retired: HashMap<String, Retired>,
 }
@@ -554,7 +558,8 @@ impl Db {
         self.email_tokens.retain(|_, t| t.expires > now);
         self.ssh_tokens.retain(|_, t| t.expires > now);
         self.released_handles.retain(|_, (_, until)| *until > now);
-        self.challenges.retain(|_, (_, e)| *e > now);
+        let mono = std::time::Instant::now();
+        self.challenges.retain(|_, (_, e)| *e > mono);
         self.retired.retain(|_, r| r.expires > now);
     }
 

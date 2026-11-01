@@ -171,6 +171,18 @@ async fn claim(t: &T, cookie: &str, ticket: &str) -> Result<String, (StatusCode,
     }
 }
 
+/// `POST /api/v1/auth/ext/pending/continue` from the tab holding pending identity `p` (signed in as
+/// `session`, if any): the one-use token its provider continuation starts with, `?pending=<token>`
+/// (review r27, R27-01).
+async fn cont(t: &T, p: &str, session: Option<&str>) -> String {
+    let r = call(t, "POST", "/api/v1/auth/ext/pending/continue", R { pending: Some(p), session, ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.h.get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+    let token = r.json()["token"].as_str().expect("a token").to_string();
+    assert_eq!(token.len(), 43);
+    token
+}
+
 /// The same pending identity seen from a tab that never came back from the provider: the cookie only.
 fn cookie_only(p: &str) -> &str {
     p.split('|').next().unwrap()
@@ -670,7 +682,8 @@ async fn a_stale_cookie_and_a_cross_site_start_cannot_become_fresh() {
     assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("reauth")));
     // the owner, from the app's own page (the account page's Confirm, a continuation of the login
     // waiting in this tab): an external login still makes the session fresh
-    let (f, query) = flow(&t, "hf", "?next=account&pending=1", R { session: Some(&s), pending: Some(&pf), ..Default::default() }).await;
+    let k = cont(&t, &pf, Some(&s)).await;
+    let (f, query) = flow(&t, "hf", &format!("?next=account&pending={k}"), R { session: Some(&s), pending: Some(&pf), ..Default::default() }).await;
     let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&s), pending: Some(&pf), ..Default::default() }).await;
     assert!(c.location().starts_with("https://app.example.test/#view=account"), "{}", c.location());
     // in a new session (review r21, R21-01): the old cookie ended
@@ -756,8 +769,9 @@ async fn confirming_with_the_accounts_own_login_keeps_the_pending_identity() {
     let r = call(&t, "POST", "/api/v1/auth/ext/link", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
     assert_eq!(r.json()["code"], json!("reauth"));
     // "Confirm with Hugging Face": a new flow while the GitHub identity waits in its own cookie,
-    // started from the account page as its continuation (review r22: `pending=1`)
-    let (f, query) = flow(&t, "hf", "?next=account&pending=1", R { session: Some(&s), pending: Some(&pf), ..Default::default() }).await;
+    // started from the account page as its continuation (review r22; with the tab's token, r27)
+    let k = cont(&t, &pf, Some(&s)).await;
+    let (f, query) = flow(&t, "hf", &format!("?next=account&pending={k}"), R { session: Some(&s), pending: Some(&pf), ..Default::default() }).await;
     let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&s), pending: Some(&pf), ..Default::default() }).await;
     // back to the account page, told that something is waiting; the pending cookie is untouched;
     // the session is a new one (review r21, R21-01); the tab has a new nonce, the old one ended
@@ -823,7 +837,8 @@ async fn proving_a_credential_again_rotates_the_session_and_ends_the_old_cookie(
     let c = cb(&t, "github", &query, R { flow: Some(&f), session: Some(&old), ..Default::default() }).await;
     let pf = pend(&t, &c).await;
     // the owner confirms with Hugging Face from the app's own page
-    let (f, query) = flow(&t, "hf", "?next=account&pending=1", R { session: Some(&old), pending: Some(&pf), ..Default::default() }).await;
+    let k = cont(&t, &pf, Some(&old)).await;
+    let (f, query) = flow(&t, "hf", &format!("?next=account&pending={k}"), R { session: Some(&old), pending: Some(&pf), ..Default::default() }).await;
     let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&old), pending: Some(&pf), ..Default::default() }).await;
     assert_eq!(c.location(), "https://app.example.test/#view=account&ext=pending");
     let pf = renewed(&t, &pf, &c).await;
@@ -1028,7 +1043,7 @@ async fn a_link_with_ext_pending_cannot_show_the_waiting_login() {
 #[tokio::test]
 async fn sign_in_another_way_with_a_provider_still_adds_the_waiting_login() {
     // R22-01/02, the legitimate path end to end: no account uses this GitHub login; "Sign in another
-    // way" with the Hugging Face login the account has (started from that screen: `pending=1`); the
+    // way" with the Hugging Face login the account has (started from that screen with its token); the
     // tab comes back told the GitHub login waits, with a new nonce, and adds it
     let t = app("r22-legit").await;
     let (s, acct) = sign_up_with_hf(&t).await;
@@ -1038,7 +1053,8 @@ async fn sign_in_another_way_with_a_provider_still_adds_the_waiting_login() {
     let pf = pend(&t, &c).await;
     let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
     assert_eq!((p.status, p.json()["signed_in"].clone()), (StatusCode::OK, json!(false)));
-    let (f, q) = flow(&t, "hf", "?pending=1", R { pending: Some(&pf), ..Default::default() }).await;
+    let k = cont(&t, &pf, None).await;
+    let (f, q) = flow(&t, "hf", &format!("?pending={k}"), R { pending: Some(&pf), ..Default::default() }).await;
     let c = cb(&t, "hf", &q, R { flow: Some(&f), pending: Some(&pf), ..Default::default() }).await;
     assert_eq!(c.location(), "https://app.example.test/#view=login&ext=pending");
     let ns = c.set("mg_session").expect("signed in");
@@ -1295,7 +1311,7 @@ async fn mallorys_own_login_planted_in_a_tab_shows_nothing() {
     // her own tab loaded and claimed: the URL she can plant carries a spent ticket
     let mp = pend(&t, &mc).await;
     assert!(claim(&t, cookie_only(&mp), &ticket).await.is_err(), "the planted ticket claims nothing");
-    // the victim's ordinary sign-in in that tab (no `pending=1`) ends the waiting login
+    // the victim's ordinary sign-in in that tab (no continuation token) ends the waiting login
     let (vf, vq) = flow(&t, "hf", "", R { pending: Some(cookie_only(&mp)), ..Default::default() }).await;
     let vc = cb(&t, "hf", &vq, R { flow: Some(&vf), pending: Some(cookie_only(&mp)), ..Default::default() }).await;
     assert_eq!(vc.raw_location(), "https://app.example.test/#view=login");
@@ -1687,16 +1703,18 @@ async fn a_continuation_from_its_tab_restarts_the_window_only_while_it_is_live()
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
     assert_eq!(t.auth.account(&acct).unwrap().creds.len(), 2, "nothing was added");
     let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&ns), ..Default::default() }, Value::Null).await;
-    // a provider continuation (`pending=1`) within the window renews it; after it, the tab is told
-    // the login ended for that reason (`ext_error=ext_stale`) and gets no new ticket
+    // a provider continuation (started with the tab's token) within the window renews it; one that
+    // comes back after it is told the login ended for that reason (`ext_error=ext_stale`) and gets no
+    // new ticket
     let (_, hf_acct) = sign_up_with_hf(&t).await;
     for (wait, live) in [(0u64, true), (3300, false)] {
         t.fake.set(|k| k.gh_id = 6000 + wait);
         let (f, q) = flow(&t, "github", "", R::default()).await;
         let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
         let pf = pend(&t, &c).await;
+        let k = cont(&t, &pf, None).await;
+        let (f, q) = flow(&t, "hf", &format!("?next=account&pending={k}"), R { pending: Some(&pf), ..Default::default() }).await;
         tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
-        let (f, q) = flow(&t, "hf", "?next=account&pending=1", R { pending: Some(&pf), ..Default::default() }).await;
         let c = cb(&t, "hf", &q, R { flow: Some(&f), pending: Some(&pf), ..Default::default() }).await;
         let s = c.set("mg_session").expect("signed in with Hugging Face");
         if live {
@@ -1713,4 +1731,158 @@ async fn a_continuation_from_its_tab_restarts_the_window_only_while_it_is_live()
         let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&s), ..Default::default() }, Value::Null).await;
     }
     assert_eq!(t.auth.account(&hf_acct).unwrap().creds.len(), 2, "only the live continuation added its login");
+}
+
+// ---------------------------------------------------------------- review r27
+
+#[tokio::test]
+async fn another_tab_without_the_nonce_cannot_continue_or_renew_the_waiting_login() {
+    // R27-01 (probe Q2, inverted): the victim's GitHub login waits and the victim's tab is closed
+    // (nothing is sent). Another tab of the same browser has the pending cookie but no nonce. Before
+    // r27 its same-origin `start?pending=1` was a continuation: Mallory signed in with her own Hugging
+    // Face, got a new ticket for her tab (the victim's nonce ended) and added the victim's login
+    let t = setup("r27-q2", PortalConfig { ext_act_ttl: 3.0, ..Default::default() }, Some(&|_| {})).await;
+    let (ms, mallory) = sign_up_with_hf(&t).await;
+    let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&ms), ..Default::default() }, Value::Null).await;
+    t.fake.set(|k| {
+        k.gh_id = 9001;
+        k.gh_login = "victim-gh".into();
+    });
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = pend(&t, &c).await; // the victim's tab, then closed
+    let other = cookie_only(&pf);
+    // the other tab cannot get a continuation token: no nonce, a wrong one, the spent ticket
+    let wrong = format!("{other}|{}", "A".repeat(43));
+    let spent = format!("{other}|{}", c.nonce().unwrap());
+    for p in [other, wrong.as_str(), spent.as_str()] {
+        let r = call(&t, "POST", "/api/v1/auth/ext/pending/continue", R { pending: Some(p), ..Default::default() }, Value::Null).await;
+        assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")), "{p}");
+        assert!(r.json().get("token").is_none());
+    }
+    // the victim's tab still works: the attempts changed nothing
+    let g = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!((g.status, g.json()["display"].clone()), (StatusCode::OK, json!("victim-gh (GitHub #9001)")));
+    // the old flag (`pending=1`, same-origin) is a plain start now: completed with Mallory's own
+    // Hugging Face it signs her in with no hint and no ticket, and (as every sign-in that is not the
+    // login's continuation, review r23) ends the waiting login
+    let (f2, q2) = flow(&t, "hf", "?next=account&pending=1", R { pending: Some(other), ..Default::default() }).await;
+    let c2 = cb(&t, "hf", &q2, R { flow: Some(&f2), pending: Some(other), ..Default::default() }).await;
+    assert_eq!(c2.raw_location(), "https://app.example.test/#view=account", "no hint, no ticket");
+    assert_eq!(c2.set(PENDING).as_deref(), Some(""), "the pending cookie is cleared");
+    let s = c2.set("mg_session").expect("Mallory is signed in");
+    assert_eq!(t.auth.session(&s).as_deref(), Some(mallory.as_str()));
+    let g = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!((g.status, g.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")), "the login ended");
+    let l = call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&s), pending: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(l.status, StatusCode::NOT_FOUND, "{}", l.body);
+    assert_eq!(t.auth.account(&mallory).unwrap().creds.len(), 1, "nothing was added to Mallory's account");
+    let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert!(t.auth.holder_of(&modgrad_obs_server::auth::CredKind::External { issuer: Issuer::GitHub, subject: "9001".into(), display: None }).is_none());
+
+    // a new waiting login: a made-up token and a renewal without the binding change nothing, and the
+    // victim's own continuation (the token for its nonce) still works
+    t.fake.set(|k| k.gh_id = 9002);
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    let other = cookie_only(&pf);
+    let made_up = "B".repeat(43);
+    let (f2, q2) = flow(&t, "hf", &format!("?next=account&pending={made_up}"), R { pending: Some(other), ..Default::default() }).await;
+    // the victim's tab mints its token while Mallory's flow is out at the provider
+    let k = cont(&t, &pf, None).await;
+    assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), ..Default::default() }, Value::Null).await.status, StatusCode::OK, "minting a token keeps the nonce");
+    // Mallory's flow comes back first: not a continuation, so it ends the login (and spends nothing)
+    let c2 = cb(&t, "hf", &q2, R { flow: Some(&f2), pending: Some(other), ..Default::default() }).await;
+    assert_eq!((c2.raw_location().as_str(), c2.set(PENDING).as_deref()), ("https://app.example.test/#view=account", Some("")));
+    let s = c2.set("mg_session").unwrap();
+    let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&s), ..Default::default() }, Value::Null).await;
+    // so the victim's token now continues nothing
+    let (f3, q3) = flow(&t, "hf", &format!("?next=account&pending={k}"), R { pending: Some(&pf), ..Default::default() }).await;
+    let c3 = cb(&t, "hf", &q3, R { flow: Some(&f3), pending: Some(&pf), ..Default::default() }).await;
+    assert_eq!(c3.raw_location(), "https://app.example.test/#view=account");
+    let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&c3.set("mg_session").unwrap()), ..Default::default() }, Value::Null).await;
+
+    // undisturbed, the victim's continuation adds it, and only that flow renews it
+    t.fake.set(|k| k.gh_id = 9003);
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    let k = cont(&t, &pf, None).await;
+    let (f, q) = flow(&t, "hf", &format!("?next=account&pending={k}"), R { pending: Some(&pf), ..Default::default() }).await;
+    let c = cb(&t, "hf", &q, R { flow: Some(&f), pending: Some(&pf), ..Default::default() }).await;
+    assert!(c.location().ends_with("#view=account&ext=pending") && c.set(PENDING).is_none(), "{}", c.location());
+    let s = c.set("mg_session").unwrap();
+    let np = renewed(&t, &pf, &c).await;
+    let old = call(&t, "GET", "/api/v1/auth/ext/pending", R { pending: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!(old.status, StatusCode::NOT_FOUND, "the renewal moved the login to the tab's new nonce");
+    let l = call(&t, "POST", "/api/v1/auth/ext/link", R { session: Some(&s), pending: Some(&np), ..Default::default() }, Value::Null).await;
+    assert_eq!(l.status, StatusCode::OK, "{}", l.body);
+    assert_eq!(t.auth.account(&mallory).unwrap().creds.len(), 2, "the person at the tab added it");
+}
+
+#[tokio::test]
+async fn a_continuation_token_is_one_use_short_lived_and_bound_to_its_login() {
+    // R27-01: the token the tab trades its nonce for is spent by the first start, lives
+    // `ext_cont_ttl`, belongs to the login waiting in this browser, and is not given past the window
+    let t = setup("r27-token", PortalConfig { ext_cont_ttl: 1.0, ext_act_ttl: 2.0, ..Default::default() }, Some(&|_| {})).await;
+    assert_eq!(PortalConfig::default().ext_cont_ttl, 60.0);
+    let (ms, _) = sign_up_with_hf(&t).await;
+    let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&ms), ..Default::default() }, Value::Null).await;
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    // one use: two starts with one token, the first continues; the second is a plain start, and
+    // completing it ends the login
+    let k = cont(&t, &pf, None).await;
+    let (_fa, _) = flow(&t, "hf", &format!("?pending={k}"), R { pending: Some(&pf), ..Default::default() }).await;
+    let (fb, qb) = flow(&t, "hf", &format!("?pending={k}"), R { pending: Some(&pf), ..Default::default() }).await;
+    let cb2 = cb(&t, "hf", &qb, R { flow: Some(&fb), pending: Some(&pf), ..Default::default() }).await;
+    assert_eq!((cb2.raw_location().as_str(), cb2.set(PENDING).as_deref()), ("https://app.example.test/#view=login", Some("")), "the second use is not a continuation");
+    let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&cb2.set("mg_session").unwrap()), ..Default::default() }, Value::Null).await;
+    // short-lived: a token used after `ext_cont_ttl` continues nothing
+    t.fake.set(|k| k.gh_id = 7001);
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    let k = cont(&t, &pf, None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let (f, q) = flow(&t, "hf", &format!("?pending={k}"), R { pending: Some(&pf), ..Default::default() }).await;
+    let c = cb(&t, "hf", &q, R { flow: Some(&f), pending: Some(&pf), ..Default::default() }).await;
+    assert_eq!((c.raw_location().as_str(), c.set(PENDING).as_deref()), ("https://app.example.test/#view=login", Some("")), "an expired token is not a continuation");
+    let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&c.set("mg_session").unwrap()), ..Default::default() }, Value::Null).await;
+    // bound to its login: a token for an older login of this browser does not continue a newer one
+    t.fake.set(|k| k.gh_id = 7002);
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let older = pend(&t, &c).await;
+    let k = cont(&t, &older, None).await;
+    t.fake.set(|k| k.gh_id = 7003);
+    let (f, q) = flow(&t, "github", "", R { pending: Some(cookie_only(&older)), ..Default::default() }).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), pending: Some(cookie_only(&older)), ..Default::default() }).await;
+    let newer = pend(&t, &c).await;
+    assert_ne!(cookie_only(&newer), cookie_only(&older));
+    let (f, q) = flow(&t, "hf", &format!("?pending={k}"), R { pending: Some(&newer), ..Default::default() }).await;
+    let c = cb(&t, "hf", &q, R { flow: Some(&f), pending: Some(&newer), ..Default::default() }).await;
+    assert_eq!((c.raw_location().as_str(), c.set(PENDING).as_deref()), ("https://app.example.test/#view=login", Some("")));
+    let _ = call(&t, "POST", "/api/v1/auth/logout", R { session: Some(&c.set("mg_session").unwrap()), ..Default::default() }, Value::Null).await;
+    // past the act window the tab gets no token: 410 ext_stale (told to the tab only), and it ends
+    t.fake.set(|k| k.gh_id = 7004);
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+    let r = call(&t, "POST", "/api/v1/auth/ext/pending/continue", R { pending: Some(cookie_only(&pf)), ..Default::default() }, Value::Null).await;
+    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::NOT_FOUND, json!("ext_tab")));
+    let r = call(&t, "POST", "/api/v1/auth/ext/pending/continue", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::GONE, json!("ext_stale")), "{}", r.body);
+    let r = call(&t, "POST", "/api/v1/auth/ext/pending/continue", R { pending: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "ended");
+    // and it passes the CSRF rule of the state-changing routes
+    t.fake.set(|k| k.gh_id = 7005);
+    let (f, q) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &q, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = pend(&t, &c).await;
+    let r = call(&t, "POST", "/api/v1/auth/ext/pending/continue", R { pending: Some(&pf), fetch_site: Some("cross-site"), ..Default::default() }, Value::Null).await;
+    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("csrf")));
 }

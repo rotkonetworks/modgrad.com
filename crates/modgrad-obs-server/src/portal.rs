@@ -1262,6 +1262,7 @@ pub fn routes(st: AppState) -> Router<AppState> {
         .route("/api/v1/auth/passkey/login/verify", post(passkey_login_verify))
         .route("/api/v1/auth/ext/pending", get(crate::extroutes::pending).delete(crate::extroutes::cancel))
         .route("/api/v1/auth/ext/pending/claim", post(crate::extroutes::claim))
+        .route("/api/v1/auth/ext/pending/continue", post(crate::extroutes::continue_token))
         .route("/api/v1/auth/ext/create", post(crate::extroutes::create))
         .route("/api/v1/auth/ext/link", post(crate::extroutes::link))
         .route("/api/v1/me", get(me).delete(delete_me).patch(patch_me))

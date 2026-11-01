@@ -181,6 +181,21 @@ fn handle(prefix: &str, h: &str) -> String {
     format!("{prefix}_{}", &h[..16])
 }
 
+/// `secs` from now on the monotonic clock, for the secrets kept in memory only (challenges, a pending
+/// identity's act window, its tickets): a step of the host's wall clock neither reopens nor ends them
+/// (review r27, R27-02). See [`span`] for odd values.
+pub fn deadline(secs: f64) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    now.checked_add(span(secs)).unwrap_or_else(|| now + std::time::Duration::from_secs(100 * 365 * 86400))
+}
+
+/// `secs` as a span of the monotonic clock: negative or NaN is none (already over), one too long
+/// for a `Duration` is the longest.
+pub fn span(secs: f64) -> std::time::Duration {
+    // `f64::max` takes 0.0 over NaN
+    std::time::Duration::try_from_secs_f64(secs.max(0.0)).unwrap_or(std::time::Duration::MAX)
+}
+
 impl Auth {
     fn now() -> f64 {
         modgrad_obs::now_unix()
@@ -668,25 +683,16 @@ impl Auth {
     }
 
     /// Remember a challenge (by hash, in memory) until it is used or
-    /// expires; returns when it expires.
+    /// expires; returns when it expires (unix seconds, for display).
     pub fn put_challenge(&self, bytes: &[u8], c: Challenge) -> Result<f64, AccountError> {
-        let now = Self::now();
-        let expires = now + self.portal.challenge_ttl;
-        let mut db = self.db.write().unwrap();
-        if db.challenges.len() >= self.portal.max_challenges {
-            db.challenges.retain(|_, (_, e)| *e > now);
-            if db.challenges.len() >= self.portal.max_challenges {
-                return Err(AccountError::Busy);
-            }
-        }
-        db.challenges.insert(hash_bytes(bytes), (c, expires));
-        Ok(expires)
+        self.put_challenge_for(bytes, c, self.portal.challenge_ttl)
     }
 
     /// [`Auth::put_challenge`] with its own lifetime (the external-identity flow lives 10 minutes).
+    /// The table is memory only, so its expiry is on the monotonic clock ([`deadline`]).
     pub fn put_challenge_for(&self, bytes: &[u8], c: Challenge, ttl: f64) -> Result<f64, AccountError> {
-        let now = Self::now();
-        let expires = now + ttl;
+        let now = std::time::Instant::now();
+        let expires = deadline(ttl);
         let mut db = self.db.write().unwrap();
         if db.challenges.len() >= self.portal.max_challenges {
             db.challenges.retain(|_, (_, e)| *e > now);
@@ -695,14 +701,14 @@ impl Auth {
             }
         }
         db.challenges.insert(hash_bytes(bytes), (c, expires));
-        Ok(expires)
+        Ok(Self::now() + ttl)
     }
 
     /// A challenge's content without using it up (None if unknown or expired).
     pub fn peek_challenge(&self, bytes: &[u8]) -> Option<Challenge> {
         let db = self.db.read().unwrap();
         let (c, e) = db.challenges.get(&hash_bytes(bytes))?;
-        (*e > Self::now()).then(|| c.clone())
+        (*e > std::time::Instant::now()).then(|| c.clone())
     }
 
     /// Change a live challenge in place, under one write lock: `f` sees it and answers; None if it
@@ -710,7 +716,7 @@ impl Auth {
     /// ends it cannot miss it while it is being changed (it replaces a take-and-put-back: review r24,
     /// R24-02).
     pub fn update_challenge<R>(&self, bytes: &[u8], f: impl FnOnce(&mut Challenge) -> R) -> Option<R> {
-        let now = Self::now();
+        let now = std::time::Instant::now();
         let mut db = self.db.write().unwrap();
         let (c, e) = db.challenges.get_mut(&hash_bytes(bytes))?;
         (*e > now).then(|| f(c))
@@ -735,7 +741,7 @@ impl Auth {
     /// Take a challenge back, once; None if unknown, used or expired.
     pub fn take_challenge(&self, bytes: &[u8]) -> Option<Challenge> {
         let (c, e) = self.db.write().unwrap().challenges.remove(&hash_bytes(bytes))?;
-        (e > Self::now()).then_some(c)
+        (e > std::time::Instant::now()).then_some(c)
     }
 
     // ------------------------------------------------------------ projects
@@ -1186,6 +1192,26 @@ mod tests {
         let y = Auth::memory(AuthConfig::default()).with_portal(PortalConfig { max_challenges: 1, ..Default::default() });
         y.put_challenge(b"c2", Challenge::Zafu { account: None }).unwrap();
         assert_eq!(y.put_challenge(b"c3", Challenge::Zafu { account: None }), Err(AccountError::Busy), "bounded");
+    }
+
+    #[test]
+    fn in_memory_deadlines_are_monotonic_and_never_panic() {
+        // review r27, R27-02: the in-memory secrets expire on `Instant`; odd lifetimes neither panic
+        // nor live forever by accident
+        let now = std::time::Instant::now();
+        assert!(deadline(0.0) <= std::time::Instant::now() + std::time::Duration::from_millis(1));
+        assert!(deadline(-5.0) <= std::time::Instant::now() && deadline(f64::NAN) <= std::time::Instant::now());
+        assert!(deadline(1e300) > now + std::time::Duration::from_secs(10 * 365 * 86400), "too long is as long as can be");
+        assert!(deadline(f64::INFINITY) > now);
+        assert_eq!(span(-1.0), std::time::Duration::ZERO);
+        assert_eq!(span(f64::NAN), std::time::Duration::ZERO);
+        assert_eq!(span(1.5), std::time::Duration::from_millis(1500));
+        let a = Auth::memory(AuthConfig::default());
+        a.put_challenge_for(b"neg", Challenge::PasskeyLogin, -1.0).unwrap();
+        assert_eq!(a.peek_challenge(b"neg"), None, "a negative lifetime is over at once");
+        a.put_challenge_for(b"long", Challenge::PasskeyLogin, 1e300).unwrap();
+        assert!(a.peek_challenge(b"long").is_some());
+        let _: std::time::Instant = a.db.read().unwrap().challenges[&hash_bytes(b"long")].1;
     }
 
     #[test]

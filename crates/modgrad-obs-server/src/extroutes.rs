@@ -27,8 +27,11 @@
 //! /api/v1/auth/ext/pending/claim`) for a tab nonce that is never in a URL; showing, adding or
 //! creating the identity needs that nonce in a header ([`NONCE_HEADER`]), and a URL from the
 //! browser's history carries only a spent ticket (review r23, R23-01). Another sign-in hints at it
-//! (and hands that tab a new ticket) only if its flow was started from this site's own page as a
-//! continuation (`?pending=1`, recorded in the flow; review r22, R22-01/02); any other sign-in that
+//! (and hands that tab a new ticket) only if its flow was started from that tab as a continuation:
+//! the tab trades its nonce for a one-use continuation token (`POST
+//! /api/v1/auth/ext/pending/continue`, 1 minute) and starts with `?pending=<token>`, which the flow
+//! records (reviews r22 R22-01/02, r27 R27-01: `?pending=1` from any page of the site was enough
+//! before, so another tab of the browser could take the login); any other sign-in that
 //! completes in this browser ends it, unless it comes from the tab holding the nonce (a passkey or
 //! zafu sign-in on the create-or-link screen; R23-01). The page says how long ago it was started.
 //! It must be created or added within [`crate::extid::ACT_TTL`] (3 minutes) of the callback, or of a
@@ -38,7 +41,7 @@
 //!
 //! All network traffic is the broker's ([`crate::broker`]); this process has no egress.
 
-use crate::account::AccountError;
+use crate::account::{AccountError, deadline, span};
 use crate::auth::{Challenge, Issuer};
 use crate::extid::{Dest, ExtFlow, ExtPending};
 use crate::http::AppState;
@@ -51,6 +54,7 @@ use axum::routing::get;
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::time::Instant;
 
 /// The flow cookie. `__Host-` forbids `Domain` and a `Path` other than `/` and needs `Secure`, so it is
 /// never set through the session cookie's helper (which scopes `Path` to the public URL's prefix).
@@ -113,24 +117,30 @@ fn secret() -> Option<(String, String)> {
 }
 
 /// A claim ticket, for the fragment, and what the pending identity keeps of it.
-fn ticket(st: &AppState) -> Option<(String, (String, f64))> {
-    secret().map(|(t, h)| (t, (h, modgrad_obs::now_unix() + st.auth.portal.ext_ticket_ttl)))
+fn ticket(st: &AppState) -> Option<(String, (String, Instant))> {
+    secret().map(|(t, h)| (t, (h, deadline(st.auth.portal.ext_ticket_ttl))))
 }
 
-/// A new claim ticket for the pending identity `id` (a continuation came back to its tab): the tab's
-/// nonce ends, and the tab claims a new one with the ticket. `Err(false)` if it is gone. A continuation
-/// that comes back after the act window ([`stale`]) does not revive it: it ends, `Err(true)`.
-fn renew_ticket(st: &AppState, id: &str) -> Result<String, bool> {
+/// A new claim ticket for the pending identity `id`, for the callback of the provider flow its tab
+/// started with the continuation token whose hash is `bound` (review r27, R27-01): the tab's nonce
+/// ends, and the tab claims a new one with the ticket. Once per token. `Err(false)` if it is gone or
+/// not bound to that flow. A continuation that comes back after the act window ([`stale`]) does not
+/// revive it: it ends, `Err(true)`.
+fn renew_ticket(st: &AppState, id: &str, bound: &str) -> Result<String, bool> {
     // changed in place: a sign-in that ends it meanwhile cannot find it missing (review r24, R24-02)
     let renewed = st.auth.update_challenge(id.as_bytes(), |c| {
         let Challenge::ExtPending(p) = c else { return Err(false) };
+        if bound.is_empty() || p.bound != bound {
+            return Err(false);
+        }
+        p.bound = String::new();
         if stale(st, p) {
             return Err(true);
         }
         p.tab = String::new();
         let (t, kept) = ticket(st).ok_or(false)?;
         p.ticket = Some(kept);
-        p.fresh = modgrad_obs::now_unix();
+        p.fresh = Instant::now();
         Ok(t)
     });
     let r = renewed.unwrap_or(Err(false));
@@ -143,7 +153,7 @@ fn renew_ticket(st: &AppState, id: &str) -> Result<String, bool> {
 /// Past its act window: the callback (or the last continuation from its tab) was more than
 /// `ext_act_ttl` ago (review r26).
 fn stale(st: &AppState, p: &ExtPending) -> bool {
-    modgrad_obs::now_unix() - p.fresh > st.auth.portal.ext_act_ttl
+    p.fresh.elapsed() > span(st.auth.portal.ext_act_ttl)
 }
 
 /// End a pending identity that went [`stale`] (it is not taken if a newer one replaced it).
@@ -171,7 +181,7 @@ pub(crate) fn continued(st: &AppState, h: &HeaderMap) {
             && !stale(st, p)
             && nonce_matches(h, &p.tab)
         {
-            p.fresh = modgrad_obs::now_unix();
+            p.fresh = Instant::now();
         }
     });
 }
@@ -295,12 +305,15 @@ async fn start(AxState(st): AxState<AppState>, Path(slug): Path<String>, Query(q
     // not a URL: a name from a closed set, else the default for who is asking
     let dest = q.get("next").and_then(|n| Dest::parse(n)).unwrap_or(if me.is_some() { Dest::Account } else { Dest::Login });
     // a continuation of the login waiting in this browser ("sign in another way", "confirm it's
-    // you"): only from this site's own page (a planted link is `none` or cross-site), and recorded
-    // in the flow, not in `next` (review r22, R22-01). Otherwise the flag is ignored.
-    let continues = (q.get("pending").map(String::as_str) == Some("1") && site == Some("same-origin"))
-        .then(|| pending_id(&h))
-        .flatten()
-        .filter(|id| matches!(st.auth.peek_challenge(id.as_bytes()), Some(Challenge::ExtPending(_))));
+    // you"): only from this site's own page (a planted link is `none` or cross-site), recorded in the
+    // flow, not in `next` (review r22, R22-01), and only from the tab holding that login's nonce,
+    // which traded it for this one-use token just before (review r27, R27-01). Anything else
+    // (`pending=1`, a spent, expired or wrong token) starts a plain sign-in, which ends the login.
+    let continues = q
+        .get("pending")
+        .filter(|t| site == Some("same-origin") && is_secret(t))
+        .zip(pending_id(&h))
+        .and_then(|(t, id)| spend_cont(&st, &id, t).map(|hash| (id, hash)));
     let begun = match ext.client.begin(p, &redirect_uri(&st, &h, p)).await {
         Ok(b) => b,
         Err(e) => {
@@ -374,7 +387,11 @@ async fn callback(AxState(st): AxState<AppState>, Path(slug): Path<String>, Quer
     match (st.auth.holder_of(&kind), &current) {
         // a known identity signs in (or proves itself again in its own account's session)
         (Some(holder), cur) if cur.as_ref().is_none_or(|(a, _)| *a == holder) => {
-            let continues = flow.continues.as_deref().filter(|c| pending_id(&h).as_deref() == Some(*c));
+            // this browser's pending identity, still bound to this flow's token (looked at here, checked
+            // again and spent in `renew_ticket`): only then is the sign-in its continuation
+            let continues = flow.continues.as_ref().filter(|(c, bound)| {
+                pending_id(&h).as_deref() == Some(c.as_str()) && matches!(st.auth.peek_challenge(c.as_bytes()), Some(Challenge::ExtPending(p)) if p.bound == *bound)
+            });
             match finish_core(&st, &h, peer, current, kind, false, continues.is_some()) {
                 Ok(f) => {
                     // the pending identity this flow continues (this sign-in was the confirmation it
@@ -382,15 +399,21 @@ async fn callback(AxState(st): AxState<AppState>, Path(slug): Path<String>, Quer
                     // other sign-in ended it (`finish_core`): it may be someone else's (reviews r22
                     // R22-01, r23 R23-01)
                     // past its act window it ended instead, and the tab is told so (review r26)
+                    let mut clear_pending = f.clear_pending;
                     let waiting = match continues {
-                        Some(c) if pending_for(&st, &h, Some(&f.account)).is_ok() => match renew_ticket(&st, c) {
+                        Some((c, bound)) if pending_for(&st, &h, Some(&f.account)).is_ok() => match renew_ticket(&st, c, bound) {
                             Ok(n) => Some(format!("&ext=pending&n={n}")),
                             Err(true) => Some("&ext_error=ext_stale".to_string()),
-                            Err(false) => None,
+                            // no longer bound to this flow (a race with a newer continuation): this
+                            // sign-in was not its continuation after all, so it ends like any other
+                            Err(false) => {
+                                clear_pending = drop_pending(&st, &h);
+                                None
+                            }
                         },
                         _ => None,
                     };
-                    back(&st, &h, &format!("{}{}", flow.dest.fragment(), waiting.unwrap_or_default()), f.cookie.into_iter().chain([clear]).chain(f.clear_pending).collect())
+                    back(&st, &h, &format!("{}{}", flow.dest.fragment(), waiting.unwrap_or_default()), f.cookie.into_iter().chain([clear]).chain(clear_pending).collect())
                 }
                 Err(e) => failed(&st, &h, err_code(&e)),
             }
@@ -403,7 +426,8 @@ async fn callback(AxState(st): AxState<AppState>, Path(slug): Path<String>, Quer
                 Err(_) => return failed(&st, &h, "ext_failed"),
             };
             let Some((t, kept)) = ticket(&st) else { return failed(&st, &h, "ext_failed") };
-            let pending = ExtPending { identity, dest: flow.dest, account: flow.account.clone(), started: modgrad_obs::now_unix(), fresh: modgrad_obs::now_unix(), tab: String::new(), ticket: Some(kept) };
+            let now = Instant::now();
+            let pending = ExtPending { identity, dest: flow.dest, account: flow.account.clone(), started: now, fresh: now, tab: String::new(), ticket: Some(kept), cont: None, bound: String::new() };
             if st.auth.put_challenge_for(pid.as_bytes(), Challenge::ExtPending(pending), st.auth.portal.ext_ttl).is_err() {
                 return failed(&st, &h, "ext_failed");
             }
@@ -481,7 +505,7 @@ pub(crate) async fn claim(AxState(st): AxState<AppState>, h: HeaderMap) -> PResu
     // out of the store, so a sign-in that ends it meanwhile cannot miss it (review r24, R24-02)
     let nonce = st.auth.update_challenge(id.as_bytes(), |c| {
         let Challenge::ExtPending(p) = c else { return None };
-        let live = p.ticket.as_ref().is_some_and(|(kept, t_until)| *t_until > modgrad_obs::now_unix() && nonce_matches(&h, kept));
+        let live = p.ticket.as_ref().is_some_and(|(kept, t_until)| *t_until > Instant::now() && nonce_matches(&h, kept));
         let (nonce, kept) = if live { secret()? } else { return None };
         p.ticket = None;
         p.tab = kept;
@@ -493,6 +517,58 @@ pub(crate) async fn claim(AxState(st): AxState<AppState>, h: HeaderMap) -> PResu
     Ok(r)
 }
 
+/// Shaped like a ticket, a nonce or a continuation token (32 random bytes, b64url).
+fn is_secret(s: &str) -> bool {
+    s.len() == 43 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `start` with `pending=<token>`: spend the continuation token of the pending identity `id`, in
+/// place and once (two starts with one token: one wins), and bind the identity to the flow being
+/// started; the hash it is bound by, if the token was live (review r27, R27-01).
+fn spend_cont(st: &AppState, id: &str, token: &str) -> Option<String> {
+    let h = crate::auth::hash(token);
+    st.auth
+        .update_challenge(id.as_bytes(), |c| {
+            let Challenge::ExtPending(p) = c else { return None };
+            let live = p.cont.as_ref().is_some_and(|(kept, until)| *until > Instant::now() && *kept == h);
+            if !live {
+                return None;
+            }
+            p.cont = None;
+            p.bound = h.clone();
+            Some(h)
+        })
+        .flatten()
+}
+
+/// `POST /api/v1/auth/ext/pending/continue` (the tab nonce in [`NONCE_HEADER`]): the tab holding the
+/// waiting login is about to start a provider sign-in as its continuation ("sign in another way",
+/// "confirm it's you"). It trades its nonce for a one-use token, `{token}`, that lives
+/// `ext_cont_ttl` (1 minute) and goes in that start's URL (`?pending=<token>`): a navigation cannot
+/// carry the header, and without this any page of the site in the same browser could continue it
+/// (review r27, R27-01). The tab's nonce stays as it is until that flow comes back; a newer token
+/// replaces an unspent one. Without the nonce: [`no_pending`]; past the act window: 410 `ext_stale`;
+/// started from another account's session: 409.
+pub(crate) async fn continue_token(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
+    let (id, _) = pending_of(&st, &h)?;
+    let (token, kept) = secret().ok_or_else(|| PortalError::from(AccountError::Store("no randomness".into())))?;
+    // set in place, with the nonce and the window checked again under the same lock (`pending_of`
+    // only looked; reviews r24 R24-02, r25 R25-02)
+    let set = st.auth.update_challenge(id.as_bytes(), |c| match c {
+        Challenge::ExtPending(p) if nonce_matches(&h, &p.tab) && !stale(&st, p) => {
+            p.cont = Some((kept, deadline(st.auth.portal.ext_cont_ttl)));
+            true
+        }
+        _ => false,
+    });
+    if set != Some(true) {
+        return Err(no_pending());
+    }
+    let mut r = json_status(StatusCode::OK, json!({ "token": token }));
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(r)
+}
+
 /// `GET /api/v1/auth/ext/pending`: who the provider said this is, for the create-or-link screen.
 /// Reads only; the display name is the only thing shown.
 pub(crate) async fn pending(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
@@ -500,7 +576,7 @@ pub(crate) async fn pending(AxState(st): AxState<AppState>, h: HeaderMap) -> PRe
     let kind = p.identity.cred();
     // how long ago it was started: the page says so, so that a login someone else began in this
     // browser does not pass for one's own (review r21, R21-02)
-    let age = (modgrad_obs::now_unix() - p.started).max(0.0).round() as u64;
+    let age = p.started.elapsed().as_secs_f64().round() as u64;
     Ok(axum::Json(json!({ "issuer": p.identity.issuer.as_str(), "title": p.identity.issuer.title(), "display": kind.label(), "signed_in": session(&st, &h).is_some(), "age": age })).into_response())
 }
 

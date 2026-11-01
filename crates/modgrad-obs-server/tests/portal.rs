@@ -1300,6 +1300,16 @@ async fn explore_lists_public_boards_only() {
     assert!(mine["projects"].as_array().unwrap().iter().any(|p| p["description"] == "Small <b>CTM</b> runs"));
     let (_, _, prof) = call(&t, "GET", "/api/v1/u/ada", Req::default(), Value::Null).await;
     assert_eq!(prof["projects"][0]["description"], "Small <b>CTM</b> runs");
+    // an anonymous project claimed and made public stays out of Explore (an anon-… name is listed only by
+    // its URL; an SSH key's project has such a name and starts public), though the owner's profile lists it
+    let (c, _, v) = call(&t, "POST", "/api/v1/me/claim", me.clone(), json!({ "project": anon_name, "token": anon["token"] })).await;
+    assert_eq!(c, StatusCode::OK, "{v}");
+    let (c, _, _) = call(&t, "PATCH", &format!("/api/v1/me/projects/{anon_name}"), me.clone(), json!({ "visibility": "public" })).await;
+    assert_eq!(c, StatusCode::OK);
+    let (_, _, text) = get("/api/v1/explore").await;
+    assert!(!text.contains(&anon_name), "{text}");
+    let (_, _, prof) = call(&t, "GET", "/api/v1/u/ada", Req::default(), Value::Null).await;
+    assert!(prof.to_string().contains(&anon_name), "{prof}");
     // a stale session changes neither
     t.auth.backdate_session(&ada, 3600.0);
     let (c, _, e) = call(&t, "PATCH", "/api/v1/me/projects/open-lab", me.clone(), json!({ "description": "stale" })).await;

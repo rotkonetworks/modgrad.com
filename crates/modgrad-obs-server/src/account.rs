@@ -134,7 +134,7 @@ impl Access {
 }
 
 /// Names that would shadow a route or read as official.
-pub const RESERVED: &[&str] = &["api", "login", "account", "admin", "lab", "docs", "new", "me", "static", "assets"];
+pub const RESERVED: &[&str] = &["api", "login", "account", "claim", "admin", "lab", "docs", "new", "me", "static", "assets"];
 
 /// `^[a-z0-9][a-z0-9-]{2,39}$`, not reserved, not `anon-…`.
 pub fn check_project_name(name: &str) -> Result<(), AccountError> {
@@ -853,6 +853,18 @@ impl Auth {
         self.persist(&mut db).map_err(store)?;
         crate::files::bump_epoch(project);
         Ok(())
+    }
+
+    /// The anonymous project `token` can claim, and whether an account owns it already: `token` is
+    /// a live `obsc_…` claim token, or a live project token of an `anon-…` project. None for
+    /// anything else, the same whatever the project (only the token's holder learns its name).
+    pub fn claim_target(&self, token: &str) -> Option<(String, bool)> {
+        let h = hash(token);
+        let now = Self::now();
+        let db = self.db.read().unwrap();
+        let project = db.claims.get(&h).cloned().or_else(|| db.projects.get(&h).filter(|p| p.project.starts_with(ANON_PREFIX) && p.expires_unix.is_none_or(|e| e > now)).map(|p| p.project.clone()))?;
+        let owned = db.owned.contains_key(&project);
+        Some((project, owned))
     }
 
     /// Mint a project token for one of the account's projects: (id, token).

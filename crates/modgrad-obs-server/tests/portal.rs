@@ -63,6 +63,7 @@ struct Req<'a> {
     fetch_site: Option<&'a str>,
     host: Option<&'a str>,
     no_origin: bool,
+    accept: Option<&'a str>,
 }
 
 async fn call(t: &T, method: &str, uri: &str, r: Req<'_>, body: Value) -> (StatusCode, HeaderMap, Value) {
@@ -78,6 +79,9 @@ async fn call(t: &T, method: &str, uri: &str, r: Req<'_>, body: Value) -> (Statu
     }
     if let Some(s) = r.fetch_site {
         b = b.header("sec-fetch-site", s);
+    }
+    if let Some(a) = r.accept {
+        b = b.header("accept", a);
     }
     let body = if body.is_null() { Body::empty() } else { Body::from(body.to_string()) };
     let resp = t.app.clone().oneshot(b.body(body).unwrap()).await.unwrap();
@@ -429,6 +433,95 @@ async fn claim_an_anonymous_project() {
     let (other, _) = signed_in(&t, "you@x.org").await;
     let (c, _, e) = call(&t, "POST", "/api/v1/me/claim", as_cookie(Some(&other)), json!({ "project": project, "token": token })).await;
     assert_eq!((c, e["code"].as_str()), (StatusCode::CONFLICT, Some("already_owned")));
+}
+
+/// A project started from the command line (`POST /api/v1/projects`, as curl, wandb or the SSH door's
+/// `token` make them) is claimed from a browser: the printed claim link leads a browser to the app's
+/// claim page with the token in a fragment; the page (and the account page's "Claim a project") names
+/// the project through `POST /api/v1/claim/peek` and claims it with `POST /api/v1/me/claim`, by the
+/// claim token or the project token, from a session, CSRF-checked. A wrong token learns nothing.
+#[tokio::test]
+async fn claim_a_command_line_project_from_the_browser() {
+    let t = app("claimweb");
+    // the app is what `/` serves here (no dashboard.html)
+    std::fs::remove_file(t.root.join("dashboard.html")).unwrap();
+    std::fs::write(t.root.join("index.html"), "<html>app</html>").unwrap();
+    let new = || async { call(&t, "POST", "/api/v1/projects", Req { no_origin: true, ..Default::default() }, Value::Null).await.2 };
+    let p = new().await;
+    let (project, claim_url) = (p["project"].as_str().unwrap().to_string(), p["claim"].as_str().unwrap().to_string());
+    let claim = claim_url.rsplit('/').next().unwrap().to_string();
+    let path = format!("/api/v1/claim/{claim}");
+    // curl and agents: the JSON as before
+    let (c, _, v) = call(&t, "GET", &path, Req { accept: Some("*/*"), ..Default::default() }, Value::Null).await;
+    assert_eq!((c, v["project"].as_str(), v["claimed"].as_bool()), (StatusCode::OK, Some(project.as_str()), Some(false)), "{v}");
+    // a browser: the app's claim page, the token in a fragment, relative, not cached
+    let html = Req { accept: Some("text/html,application/xhtml+xml,*/*;q=0.8"), ..Default::default() };
+    let (c, h, _) = call(&t, "GET", &path, html.clone(), Value::Null).await;
+    assert_eq!(c, StatusCode::SEE_OTHER);
+    assert_eq!(h["location"].to_str().unwrap(), format!("../../../claim#{claim}"));
+    assert_eq!((h["vary"].to_str().unwrap(), h["cache-control"].to_str().unwrap()), ("Accept", "no-store"));
+    // the same for a well-formed token nobody issued (no oracle); garbage is the JSON 404
+    let (c, _, _) = call(&t, "GET", &format!("/api/v1/claim/obsc_{}", "0".repeat(48)), html.clone(), Value::Null).await;
+    assert_eq!(c, StatusCode::SEE_OTHER);
+    let (c, _, _) = call(&t, "GET", "/api/v1/claim/x", html.clone(), Value::Null).await;
+    assert_eq!(c, StatusCode::NOT_FOUND);
+    // the page it lands on is the app
+    let (c, _, v) = call(&t, "GET", "/claim", html.clone(), Value::Null).await;
+    assert_eq!((c, v.as_str()), (StatusCode::OK, Some("<html>app</html>")));
+    // peek: the claim token and the project token name the project; anything else is one 404
+    for tk in [claim.as_str(), p["token"].as_str().unwrap()] {
+        let (c, _, v) = call(&t, "POST", "/api/v1/claim/peek", Req::default(), json!({ "token": tk })).await;
+        assert_eq!((c, v["project"].as_str(), v["claimed"].as_bool()), (StatusCode::OK, Some(project.as_str()), Some(false)), "{v}");
+    }
+    for tk in ["obsc_wrong", "obsp_wrong", "", "anon-x"] {
+        let (c, _, v) = call(&t, "POST", "/api/v1/claim/peek", Req::default(), json!({ "token": tk })).await;
+        assert_eq!((c, v["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")), "{tk}: {v}");
+        assert!(!v.to_string().contains(&project), "a wrong token learns no project name: {v}");
+    }
+    let (c, _, e) = call(&t, "POST", "/api/v1/claim/peek", Req { origin: Some("https://evil.example"), ..Default::default() }, json!({ "token": claim })).await;
+    assert_eq!((c, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("csrf")), "peek is CSRF-checked");
+    // claiming: refused without a session, and cross-site with one
+    let body = json!({ "project": project, "token": claim });
+    let (c, _, e) = call(&t, "POST", "/api/v1/me/claim", Req::default(), body.clone()).await;
+    assert_eq!((c, e["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("signed_out")), "{e}");
+    let (cookie, _) = signed_in(&t, "me@x.org").await;
+    for r in [
+        Req { cookie: Some(&cookie), origin: Some("https://evil.example"), ..Default::default() },
+        Req { cookie: Some(&cookie), fetch_site: Some("cross-site"), ..Default::default() },
+        Req { cookie: Some(&cookie), no_origin: true, ..Default::default() },
+    ] {
+        let (c, _, e) = call(&t, "POST", "/api/v1/me/claim", r, body.clone()).await;
+        assert_eq!((c, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("csrf")));
+    }
+    // a wrong token: the same refusal whether or not the project exists
+    for pr in [project.as_str(), "anon-nosuch-0123456789abcdef"] {
+        let (c, _, e) = call(&t, "POST", "/api/v1/me/claim", as_cookie(Some(&cookie)), json!({ "project": pr, "token": format!("obsc_{}", "0".repeat(48)) })).await;
+        assert_eq!((c, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden")), "{pr}: {e}");
+    }
+    assert!(t.auth.owned(&project).is_none(), "nothing claimed yet");
+    // by the claim link's token, from a session
+    let (c, _, v) = call(&t, "POST", "/api/v1/me/claim", as_cookie(Some(&cookie)), body.clone()).await;
+    assert_eq!((c, v["project"].as_str()), (StatusCode::OK, Some(project.as_str())), "{v}");
+    let (_, _, me) = call(&t, "GET", "/api/v1/me", as_cookie(Some(&cookie)), Value::Null).await;
+    assert!(me["projects"].as_array().unwrap().iter().any(|x| x["name"] == project.as_str()), "{me}");
+    // already claimed: the claim link is spent (peek and claim as for any wrong token); the JSON says claimed
+    let (c, _, _) = call(&t, "POST", "/api/v1/claim/peek", Req::default(), json!({ "token": claim })).await;
+    assert_eq!(c, StatusCode::NOT_FOUND);
+    let (other, other_id) = signed_in(&t, "you@x.org").await;
+    let (c, _, e) = call(&t, "POST", "/api/v1/me/claim", as_cookie(Some(&other)), body.clone()).await;
+    assert_eq!((c, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("forbidden")), "{e}");
+    // its project token still names it, says it is claimed, and cannot take it to another account
+    let (c, _, v) = call(&t, "POST", "/api/v1/claim/peek", Req::default(), json!({ "token": p["token"] })).await;
+    assert_eq!((c, v["claimed"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
+    let (c, _, e) = call(&t, "POST", "/api/v1/me/claim", as_cookie(Some(&other)), json!({ "project": project, "token": p["token"] })).await;
+    assert_eq!((c, e["code"].as_str()), (StatusCode::CONFLICT, Some("already_owned")), "{e}");
+    // and by the project token (what the SSH door's `token` and wandb's API key are)
+    let q = new().await;
+    let (c, _, v) = call(&t, "POST", "/api/v1/claim/peek", Req::default(), json!({ "token": q["token"] })).await;
+    assert_eq!((c, v["project"].as_str()), (StatusCode::OK, q["project"].as_str()), "{v}");
+    let (c, _, v) = call(&t, "POST", "/api/v1/me/claim", as_cookie(Some(&other)), json!({ "project": q["project"], "token": q["token"] })).await;
+    assert_eq!(c, StatusCode::OK, "{v}");
+    assert_eq!(t.auth.owned(q["project"].as_str().unwrap()).map(|o| o.owner.clone()), Some(other_id));
 }
 
 #[tokio::test]

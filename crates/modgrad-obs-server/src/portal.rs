@@ -1166,6 +1166,20 @@ async fn patch_project(AxState(st): AxState<AppState>, Path(name): Path<String>,
     Ok(axum::Json(json!({ "name": name, "visibility": vis.as_str() })).into_response())
 }
 
+/// `POST /api/v1/claim/peek {token}`: the anonymous project a claim link's `obsc_…` token, or an
+/// `anon-…` project's token, can claim, so the claim page and the account page's "Claim a project"
+/// can name it before (and without) a session: `{project, claimed}`. The token travels in the body,
+/// never in a URL the app requests. Anything that is not such a live token is the same 404, so only
+/// the token's holder learns the name, as `GET /api/v1/claim/<c>` already tells the link's holder.
+async fn claim_peek(AxState(st): AxState<AppState>, b: Bytes) -> PResult {
+    let v = body(&b)?;
+    let token = field(&v, "token")?.trim();
+    let (project, claimed) = st.auth.claim_target(token).ok_or_else(|| perr(StatusCode::NOT_FOUND, "not_found", "that is not a live claim link or project token of an anonymous project"))?;
+    Ok(axum::Json(json!({ "project": project, "claimed": claimed })).into_response())
+}
+
+/// `POST /api/v1/me/claim {project, token}`: a session only, as `POST /me/projects` (review r22: the
+/// token is the proof; a stale cookie can at most give its account a project someone holds the token of).
 async fn claim(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PResult {
     let (account, _) = need_session(&st, &h)?;
     let v = body(&b)?;
@@ -1271,6 +1285,7 @@ pub fn routes(st: AppState) -> Router<AppState> {
         .route("/api/v1/me/projects", post(create_project))
         .route("/api/v1/me/projects/:name", patch(patch_project))
         .route("/api/v1/me/claim", post(claim))
+        .route("/api/v1/claim/peek", post(claim_peek))
         .route("/api/v1/me/tokens", post(mint_token))
         .route("/api/v1/me/tokens/:id", delete(revoke_token))
         .route("/api/v1/me/creds/ssh", post(add_ssh))

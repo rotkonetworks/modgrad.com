@@ -233,6 +233,10 @@ Accounts (sign in on the web)
   PATCH  /api/v1/me/projects/<name> {"visibility"}
   POST   /api/v1/me/claim          {"project": "anon-…", "token": "obsp_… or obsc_…"}: becomes yours,
                                    private, no longer expires
+  POST   /api/v1/claim/peek        {"token": "obsc_… or obsp_…"} -> {project, claimed}: the anonymous project
+                                   that token claims (no sign-in needed); 404 not_found for anything else
+  GET    /api/v1/claim/<obsc_…>    the claim link: {project, claimed} (JSON); a browser is sent to the
+                                   app's claim page (/claim#<obsc_…>)
   POST   /api/v1/me/tokens         {"project", "label", "expires_days"?} -> {id, token} (token shown once)
   DELETE /api/v1/me/tokens/<id>
   POST   /api/v1/me/creds/ssh      {"public_key": "ssh-ed25519 AAAA… comment"}: added unconfirmed;

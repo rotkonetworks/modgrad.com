@@ -539,9 +539,28 @@ async fn new_project(AxState(st): AxState<AppState>, peer: Option<axum::extract:
     Ok((StatusCode::CREATED, axum::Json(v)).into_response())
 }
 
-async fn claim(AxState(st): AxState<AppState>, Path(c): Path<String>) -> ApiResult {
+/// `GET /api/v1/claim/<c>`, the claim link `POST /api/v1/projects` prints: JSON for curl and agents;
+/// a browser (it asks for HTML) is sent to the app's claim page, `/claim#<c>`, whatever `<c>` is (no
+/// oracle beyond the JSON's). The token moves into a fragment, which no request carries; the page takes
+/// it out of the URL and its history entry as it loads. The Location is relative (`../../../`), so it
+/// lands on the app under a reverse-proxy mount and never on another host.
+async fn claim(AxState(st): AxState<AppState>, Path(c): Path<String>, h: HeaderMap) -> ApiResult {
+    // only where `/` is the app (not a store root's dashboard.html)
+    let app = st.static_dir.as_ref().is_some_and(|d| d.join("index.html").is_file() && !d.join("dashboard.html").is_file());
+    if app && !crate::onboard::wants_text(&h) && is_claim_token(&c) {
+        let mut r = axum::response::Redirect::to(&format!("../../../claim#{c}")).into_response();
+        r.headers_mut().insert(axum::http::header::VARY, axum::http::HeaderValue::from_static("Accept"));
+        r.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        r.headers_mut().insert(axum::http::header::REFERRER_POLICY, axum::http::HeaderValue::from_static("no-referrer"));
+        return Ok(r);
+    }
     let project = st.auth.claim_project(&c).ok_or(ApiError::NotFound)?;
-    Ok(axum::Json(json!({ "project": project, "claimed": st.auth.owned(&project).is_some(), "how": "sign in (any method) and POST /api/v1/me/claim {\"project\", \"token\"} with this claim token or the project token" })).into_response())
+    Ok(axum::Json(json!({ "project": project, "claimed": st.auth.owned(&project).is_some(), "how": "open this link in a browser to claim it there; or sign in (any method) and POST /api/v1/me/claim {\"project\", \"token\"} with this claim token or the project token" })).into_response())
+}
+
+/// `obsc_` and 48 lowercase hex digits: the shape [`crate::auth::Auth::new_anon_project_named`] issues.
+fn is_claim_token(c: &str) -> bool {
+    c.strip_prefix("obsc_").is_some_and(|x| x.len() == 48 && x.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
 /// Split `<run>/<action>` (run ids contain `/`).

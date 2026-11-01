@@ -669,11 +669,11 @@ fn content_type(p: &std::path::Path) -> &'static str {
 
 /// Paths the app routes itself (the sign-in links point at `/login`);
 /// they serve the same page as `/`.
-const APP_PATHS: &[&str] = &["login", "account"];
+const APP_PATHS: &[&str] = &["login", "account", "claim"];
 
 /// First path segments that are never a W&B entity: the server's own routes and the app's and a
 /// store root's static directories.
-const NOT_ENTITIES: &[&str] = &["api", "auth", "files", "graphql", "mcp", "docs", "assets", "pkg", "pkg-mt", "runs", "boards", "login", "account", "static"];
+const NOT_ENTITIES: &[&str] = &["api", "auth", "files", "graphql", "mcp", "docs", "assets", "pkg", "pkg-mt", "runs", "boards", "login", "account", "claim", "static"];
 
 /// The board a link printed by the `wandb` SDK means, as a path relative to that link
 /// (crate::wandb): `<entity>/<project>/runs/<id>` ("View run at") is the run on its project's

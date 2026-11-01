@@ -75,12 +75,31 @@ pub enum CredKind { ..., External { issuer: Issuer, subject: String } }
      2 minutes. A URL from the browser's history, copied or planted, carries a spent or expired ticket.
    * The **tab nonce** is what the ticket buys. It is never in a URL or in storage: the page keeps it in
      memory only (review r24), so a reload, a session restore, Ctrl+Shift+T, "Duplicate tab" or a
-     `window.open` copy carries none. Showing, adding or creating the identity needs it. Without it, every
+     `window.open` copy carries none. A page brought back by Back from the back/forward cache keeps its
+     memory, and so its nonce; the page treats that restore as a reload (below; review r25). Showing, adding or creating the identity needs it. Without it, every
      state answers the same 404. The page claims the ticket before anything else it asks the server.
 
-   Reloading the create-or-link screen (or the account page's prompt) loses the login: the page remembers in
-   `sessionStorage` only that a login waited there (no secret), says the sign-in was interrupted, and ends it
-   (`DELETE /api/v1/auth/ext/pending`, which needs only the pending cookie). The person starts again.
+   Reloading the create-or-link screen (or the account page's prompt), or reopening or restoring it, loses the
+   login: the page remembers in `sessionStorage` only that a login waited there and its provider's name (no
+   secret), says the sign-in was interrupted, and ends it (`DELETE /api/v1/auth/ext/pending`, which needs only
+   the pending cookie). The person starts again.
+
+   The back/forward cache (review r25, R25-01): a page left in the same tab (to a provider from "sign in
+   another way" whose page the person does not finish, or to another site) and brought back by Back is not a
+   new document, so nothing above runs and its memory still holds the nonce. The page listens for `pageshow`
+   with `persisted` and, if it holds a nonce, does what a reload does: forgets it, says interrupted, sends the
+   DELETE. It does not send the DELETE on `pagehide`: "sign in another way" leaves the page that way, and that
+   would end the login it continues. As defence in depth the server sends the app's HTML (the shell, not the
+   hashed assets) with `Cache-Control: no-store`, which keeps it out of the back/forward cache in browsers that
+   honour it, so Back loads it afresh and the reload path runs; Chromium is rolling out a cache for such pages,
+   so the `pageshow` handler is the fix and the header is not. Accepted side effect: after a provider
+   continuation succeeded (a new document, a new nonce, the add prompt), Back onto the old create-or-link page
+   (still cached) fires the handler with the old nonce, and its cookie-only DELETE ends the newer waiting login
+   too. That is a nuisance in the "a reload loses it" class, and the DELETE stays cookie-only on purpose.
+
+   A provider error or a cancel during "sign in another way" comes back as a new document without a ticket,
+   so the login that waited ends the same way. The page shows the provider's message and adds that the
+   waiting login has ended too and which sign-in to start again (review r25, R25-04).
 
    A provider sign-in hints at it, with a new ticket (the old nonce ends), only when that flow was started
    from the tab as its continuation (`?pending=1`, same-origin, recorded in the flow; not a `next` value). A
@@ -99,6 +118,8 @@ pub enum CredKind { ..., External { issuer: Issuer, subject: String } }
 
    That tab brought back by a session restore after a browser restart was real (confirmed in Chromium 156,
    review r24 R24-01: the next person could press Create). With the nonce in memory it brings back nothing.
+   Back to a cached create-or-link page after the person left it in the same tab was real too (Chromium 156,
+   review r25 R25-01, no warning and Create offered); the `pageshow` handler ends it.
 5. **No retained authority:** the provider's access/refresh tokens are dropped as soon as the identity is read;
    the requested scopes are the minimum (`openid profile` on Hugging Face; no scopes on GitHub, which still
    allows `GET /user`).

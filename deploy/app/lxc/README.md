@@ -95,7 +95,12 @@ Nothing here is applied by the repo: the files are `modgrad-idp-broker.service`,
    ```
    (Only one provider? Create its two files, and delete the other provider's `LoadCredential` lines and
    flags from the broker unit.)
-4. Check the resolvers first (review r21, R21-04): the broker resolves `huggingface.co` and `github.com`
+4. **First, the app must already run as uid 989**: do "Moving the live CT off DynamicUser" (below) before this
+   step, or the `systemctl restart modgrad-app` at its end starts the new unit (`User=modgrad-app`) into a user
+   that does not exist, or into the failed mount rename described there (review r25, R25-03).
+   `ps -o uid= -C modgrad-server` must print 989.
+
+   Check the resolvers (review r21, R21-04): the broker resolves `huggingface.co` and `github.com`
    itself, and `nftables.conf` lets uid 990 reach port 53 only at the addresses in its set
    (`1.1.1.1, 9.9.9.9`, what CT 7470's `/etc/resolv.conf` named on 2026-11-01). **They must equal the
    `nameserver` lines of `/etc/resolv.conf` in the CT**; if they differ, edit the two `dport 53` lines
@@ -169,6 +174,8 @@ stop, not a note.
    * After the callback, the address bar shows no `n=`.
    * `POST /api/v1/auth/ext/pending/claim` answers 200 once. A reload of the create-or-link screen says the
      sign-in was interrupted and offers no Create (R24-01 landed).
+   * "Sign in another way" → a provider, stop on its page (do not sign in), then Back: the page says the sign-in
+     was interrupted and offers no Create (R25-01). The app's page answers with `Cache-Control: no-store`.
    * nginx's access log for the callback holds only the request line, with no `Location` and no fragment.
 7. **Egress**: the broker reaches only `huggingface.co` and `api.github.com` / `github.com` on 443. The app's UID
    still has no egress (nft counters). Socket peer check: the app logs nothing about a wrong peer uid.
@@ -176,8 +183,9 @@ stop, not a note.
    * A callback URL replayed in a new tab shows nothing.
    * Cancel ends the waiting login.
    * Signing out ends it.
-   * A second account's sign-in in another tab ends it (the waiting login is gone after a reload of the first tab,
-     404).
+   * A second account's sign-in in another tab ends it: then, **without reloading the first tab** (a reload ends
+     the login by itself, so it proves nothing), press Create (or Add) there. It must fail ("this sign-in expired",
+     or 404) and add nothing (review r25, R25-03).
 9. **Refresh**: a day later, `/me` sends `Set-Cookie: mg_session=<same value>` once, and the next `/me` sends none.
 
 ## The app's user (review r20, R20-03)

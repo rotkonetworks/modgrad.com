@@ -9,14 +9,14 @@ description: How a Continuous Thought Machine works in modgrad-ctm. The per-tick
 
 The Continuous Thought Machine (CTM) is a recurrent architecture from Sakana AI
 ([Darlow et al., arXiv 2505.05522](https://arxiv.org/abs/2505.05522)). Its depth
-comes from **internal ticks**, not stacked layers: one pool of `d_model` neurons is
-iterated `T` times before it answers. `modgrad-ctm` is a Rust port that follows the
-reference `ContinuousThoughtMachine.forward()` and `SynapseUNET`, with gradients
-through every tick.
+comes from **internal ticks**, not stacked layers: one pool of `d_model` neurons runs
+`T` times before it answers. `modgrad-ctm` is a Rust port of the reference
+`ContinuousThoughtMachine.forward()` and `SynapseUNET`, with gradients through every
+tick.
 
 ## The tick loop
 
-Each forward pass runs the same body `T` times. At tick `t` the model:
+At each of the `T` ticks the model:
 
 1. **Attends.** A query projected from the current activations runs multi-head
    attention over the (layer-normed) input tokens.
@@ -34,21 +34,20 @@ More thinking costs more ticks, not more parameters.
 
 ## The U-Net synapse
 
-The synapse (`SynapseUNet`) is not a single linear layer: it is a U-Net whose widths
-narrow and widen again (a `linspace` bottleneck), with a skip connection at each
-level.
+`SynapseUNet` is a U-Net whose widths narrow and widen again (a `linspace`
+bottleneck), with a skip connection at each level.
 
 ## Neuron-level memory
 
-Every neuron keeps its last `memory_length` pre-activations. With `deep_nlms`, a
-two-stage per-neuron map `M → H → 2` with GLU gating turns that history into the
-next activation; without it, a single `M → 2` map. A neuron's output depends on its
-own recent trajectory, not only on the current input.
+Every neuron keeps its last `memory_length` pre-activations. A per-neuron map turns
+that history into the next activation: `M → H → 2` with GLU gating with
+`deep_nlms`, otherwise `M → 2`. A neuron's output depends on its own recent
+history, not only the current input.
 
 ## Synchronization read-out
 
-The output is not the raw activations. Neurons are paired by left and right index
-lists, and for each pair the model accumulates
+The output is read from pairs of neurons, not raw activations. For each pair (from
+left and right index lists) the model accumulates
 
 ```
 αᵢ ← decayᵢ · αᵢ + act[leftᵢ] · act[rightᵢ]
@@ -56,9 +55,8 @@ lists, and for each pair the model accumulates
 syncᵢ = αᵢ / sqrt(βᵢ)
 ```
 
-with a learned decay per pair. In the published code the pairs are drawn with a
-generator whose low bits repeat, which makes them self-pairs for power-of-two
-widths; see [known issues](/docs/sdk#known-issues-in-the-published-code).
+with a learned decay per pair. In the published code the pairs are self-pairs for
+power-of-two widths; see [known issues](/docs/sdk#known-issues-in-the-published-code).
 
 ## Adaptive early exit
 
@@ -70,8 +68,7 @@ widths; see [known issues](/docs/sdk#known-issues-in-the-published-code).
 | `Certainty` | stop when an entropy-derived certainty passes a threshold |
 | `AdaptiveGate` | a learned linear halt gate on the synchronization: each tick gives λ, and the loop stops when the cumulative exit probability passes a threshold |
 
-The gate is regularized with a KL term. Depth then depends on the input instead of
-being fixed, and λ can be read at every tick.
+The gate is regularized with a KL term. λ can be read at every tick.
 
 ## Loss
 
@@ -96,26 +93,23 @@ head, `[ticks][heads][tokens]`.
 
 ## Backpropagation through time
 
-Training unrolls all `T` ticks and computes gradients for every weight. The backward
-pass is checked against finite differences in the test suite. Matmul, layer norm and
-the other hot operations go through `modgrad-device`, so the same code runs on the
-CPU or a [GPU backend](/docs/compute-gpu).
+Training unrolls all `T` ticks and computes gradients for every weight. Tests check
+the backward pass against finite differences. Hot operations go through
+`modgrad-device`, so the same code runs on the CPU or a [GPU backend](/docs/compute-gpu).
 
 ## The region graph and the /play brain
 
-`modgrad_ctm::graph` wires several CTMs into a directed graph of regions
-(`RegionalConfig`, `RegionalWeights`): each region is its own CTM, regions pass
-activations over learned linear connections, and an optional router learns which
-regions feed which on each tick. A global synchronization over all regions feeds one
-read-out. The `eight_region_small` preset has four cortical regions of 32 neurons and
-four smaller ones of 8, named input, attention, output, motor, cerebellum, basal
-ganglia, insula and hippocampus. The names describe intended roles; no test shows the
-regions take them on.
+`modgrad_ctm::graph` wires CTMs into a directed graph of regions (`RegionalConfig`,
+`RegionalWeights`). Each region is its own CTM; regions pass activations over
+learned linear connections, and an optional router learns which regions feed which
+on each tick. A global synchronization over all regions feeds one read-out. The
+`eight_region_small` preset has four cortical regions of 32 neurons and four of 8,
+named input, attention, output, motor, cerebellum, basal ganglia, insula and
+hippocampus. The names are intended roles; no test shows the regions take them on.
 
 The brain on [/play](/play) is an `eight_region_small` brain (cortex width 32),
 trained on 9×9 maze images and compiled to WebAssembly. It predicts a 20-step route
-from the image. Measured during development on the demo's own engine and weights
-(200 random 9×9 mazes, 2026-10-10; the script is not committed):
+from the image. On 200 random 9×9 mazes:
 
 | | |
 |---|---|
@@ -123,10 +117,7 @@ from the image. Measured during development on the demo's own engine and weights
 | steps matching the shortest route | 4.3 of 17.4 on average |
 | route correct to the goal | 0 / 200 |
 
-It gets the first steps right and drifts.
-
-On our development branch, a pre-registered, parameter-matched test found no
-advantage for a graph of blocks over one block, and new work uses one block. See
-[results](/research/results).
+A graph of blocks did no better than one block at matched parameters, so new work
+uses one block; see [results](/research/results).
 
 Next: [the crates →](/docs/crates)

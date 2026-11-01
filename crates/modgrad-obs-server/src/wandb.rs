@@ -53,10 +53,12 @@ pub const BIG_BODY: usize = 1 << 20;
 pub static BIG_PARSE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// A `file_stream` body: only what is used, typed, so the rest is skipped
-/// without building a tree and non-string lines are refused early.
-#[derive(serde::Deserialize)]
+/// without building a tree and non-string lines are refused early. Only the two files the server
+/// reads are kept (`output.log` and the rest are skipped, not copied), each at most
+/// [`MAX_STREAM_LINES`] lines: a gzip body of 1.3M tiny lines never becomes 1.3M strings (review r18).
+#[derive(serde::Deserialize, Debug)]
 struct StreamBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "used_files")]
     files: std::collections::HashMap<String, StreamFile>,
     #[serde(default)]
     complete: Option<bool>,
@@ -64,11 +66,61 @@ struct StreamBody {
     exitcode: Option<i64>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Debug)]
 struct StreamFile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_lines")]
     content: Vec<String>,
 }
+
+/// Lines one file of a `file_stream` body may carry. The SDK sends at most ~10k items a push; a
+/// body over this is refused (413) while it is read, before a line is copied past the cap or a
+/// record is built (review r18, R18-01).
+pub const MAX_STREAM_LINES: usize = 65_536;
+const LINE_CAP_MSG: &str = "modgrad-obs: lines over the file_stream cap";
+
+fn capped_lines<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Vec<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an array of strings")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Vec<String>, A::Error> {
+            let mut out = Vec::new();
+            while let Some(l) = a.next_element::<String>()? {
+                if out.len() >= MAX_STREAM_LINES {
+                    return Err(serde::de::Error::custom(LINE_CAP_MSG));
+                }
+                out.push(l);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(V)
+}
+
+fn used_files<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::HashMap<String, StreamFile>, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = std::collections::HashMap<String, StreamFile>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object of files")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+            let mut out = Self::Value::new();
+            while let Some(k) = a.next_key::<String>()? {
+                if matches!(k.as_str(), "wandb-history.jsonl" | "wandb-summary.json") {
+                    out.insert(k, a.next_value()?);
+                } else {
+                    a.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(V)
+}
+
 /// History lines a resume sees.
 const RESUME_TAIL: usize = 10;
 
@@ -343,6 +395,36 @@ pub fn history_records(line: &str) -> Vec<Record> {
     }
     out.extend(texts.into_iter().map(|text| Record::Event { step, t, text }));
     out
+}
+
+/// `wandb-history.jsonl` lines as batches of records, built one batch at a time: each holds fewer
+/// than [`crate::v1::TEXT_BATCH_ROWS`] records or [`crate::v1::TEXT_BATCH_LEAVES`] values, plus the
+/// records of the one line that crossed the mark (review r18, R18-01). Order is the lines' order.
+pub(crate) struct HistoryBatches<'a> {
+    lines: std::slice::Iter<'a, String>,
+}
+
+impl<'a> HistoryBatches<'a> {
+    pub(crate) fn new(lines: &'a [String]) -> Self {
+        HistoryBatches { lines: lines.iter() }
+    }
+}
+
+impl Iterator for HistoryBatches<'_> {
+    type Item = Vec<Record>;
+    fn next(&mut self) -> Option<Vec<Record>> {
+        let (mut batch, mut leaves) = (Vec::new(), 0usize);
+        for l in self.lines.by_ref() {
+            for r in history_records(l) {
+                leaves += if let Record::Log { items, .. } = &r { items.len() } else { 1 };
+                batch.push(r);
+            }
+            if batch.len() >= crate::v1::TEXT_BATCH_ROWS || leaves >= crate::v1::TEXT_BATCH_LEAVES {
+                return Some(batch);
+            }
+        }
+        (!batch.is_empty()).then_some(batch)
+    }
 }
 
 pub(crate) async fn send(st: &AppState, c: &Caller, req: IngestRequest) -> R<crate::AuthedResponse> {
@@ -765,11 +847,18 @@ async fn file_stream(AxState(st): AxState<AppState>, Path((_entity, project, run
         // its lines are copied out as strings: reserve for them (review r16)
         let _parse = crate::bounded::reserve(b.len(), &crate::bounded::Limits::LOG).await.map_err(|_| gql_err(StatusCode::SERVICE_UNAVAILABLE, "modgrad-obs: busy parsing request bodies; retry after a short backoff"))?;
         let (_, id) = run_id(&st, &c, Some(&project), &run)?;
-        let q: StreamBody = serde_json::from_slice(&b).map_err(|_| gql_err(StatusCode::BAD_REQUEST, "file_stream: the body is not a file_stream JSON object (files: {name: {offset, content: [lines]}})"))?;
+        let q: StreamBody = serde_json::from_slice(&b).map_err(|e| {
+            if e.to_string().contains(LINE_CAP_MSG) {
+                gql_err(StatusCode::PAYLOAD_TOO_LARGE, format!("modgrad-obs: a file_stream file carries at most {MAX_STREAM_LINES} lines per push; send smaller pushes"))
+            } else {
+                gql_err(StatusCode::BAD_REQUEST, "file_stream: the body is not a file_stream JSON object (files: {name: {offset, content: [lines]}})")
+            }
+        })?;
         drop(b);
         let lines = |f: &str| -> &[String] { q.files.get(f).map_or(&[], |x| x.content.as_slice()) };
-        let records: Vec<Record> = lines("wandb-history.jsonl").iter().flat_map(|l| history_records(l)).collect();
-        if !records.is_empty() {
+        // history lines become records lazily and are stored in batches, in order: a line that
+        // expands (a wide object) or many tiny ones never hold more than a batch of records (review r18)
+        for records in HistoryBatches::new(lines("wandb-history.jsonl")) {
             send(&st, &c, IngestRequest::Rows { run: id.clone(), records }).await?;
         }
         if let Some(s) = lines("wandb-summary.json").last().and_then(|l| lenient(l)).map(|s| clean_summary(&s)).filter(|s| !s.is_empty()) {
@@ -822,6 +911,29 @@ mod tests {
         let (h, b) = gz(MAX_STREAM + 1000);
         assert_eq!(body_of(&h, &b, MAX_STREAM).await.unwrap_err().status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(BIG_PARSE.available_permits(), 2);
+    }
+
+    /// Review r18 (R18-01): history lines become records a batch at a time, in order, and a body of
+    /// many lines past the cap is refused while it is read.
+    #[test]
+    fn history_lines_are_batched_and_capped() {
+        let lines: Vec<String> = (0..3 * crate::v1::TEXT_BATCH_ROWS + 5).map(|i| format!(r#"{{"_step":{i},"a":0}}"#)).collect();
+        let batches: Vec<Vec<Record>> = HistoryBatches::new(&lines).collect();
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), vec![crate::v1::TEXT_BATCH_ROWS, crate::v1::TEXT_BATCH_ROWS, crate::v1::TEXT_BATCH_ROWS, 5]);
+        let steps: Vec<u64> = batches.iter().flatten().map(|r| if let Record::Log { step, .. } = r { *step } else { u64::MAX }).collect();
+        assert!(steps.iter().copied().eq(0..lines.len() as u64), "rows keep their order");
+        // wide lines: a batch closes on values, so it holds at most one line past the mark
+        let wide = format!("{{{}}}", (0..9999).map(|i| format!(r#""k{i}":0"#)).collect::<Vec<_>>().join(","));
+        let wl = vec![wide; 20];
+        let n: Vec<usize> = HistoryBatches::new(&wl).map(|b| b.iter().map(|r| if let Record::Log { items, .. } = r { items.len() } else { 1 }).sum()).collect();
+        assert!(n.iter().all(|&v| v < crate::v1::TEXT_BATCH_LEAVES + 9999), "{n:?}");
+        assert!(n.len() > 1);
+        assert!(HistoryBatches::new(&[]).next().is_none());
+        // the cap
+        let body = |k: usize| format!(r#"{{"files":{{"wandb-history.jsonl":{{"offset":0,"content":[{}]}},"output.log":{{"content":[1,2]}}}},"complete":true}}"#, vec![r#""{}""#; k].join(","));
+        assert_eq!(serde_json::from_str::<StreamBody>(&body(MAX_STREAM_LINES)).unwrap().files["wandb-history.jsonl"].content.len(), MAX_STREAM_LINES);
+        let e = serde_json::from_str::<StreamBody>(&body(MAX_STREAM_LINES + 1)).unwrap_err();
+        assert!(e.to_string().contains(LINE_CAP_MSG), "{e}");
     }
 
     #[test]

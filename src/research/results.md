@@ -112,10 +112,10 @@ positions of the same game to nearby 64-bit codes beats the raw-board store on
 on `near` cues. At 32 bytes per game, far-cue identity is 0.866 (10,000 stored
 games) and 0.745 (100,000) for the learned key, 0.595 and 0.484 for random 64-bit
 codes with the same anchors, and 0.379 and 0.278 for raw boards (chance 0.125).
-Part of that margin comes from keeping more boards per game (a
+Part of the far-cue margin comes from keeping more boards per game (a
 random-code store with the same anchors gains +0.12 to +0.22 on its own); the effect
 of training alone is +0.20 to +0.27, still above the 0.05 bar at every cell. A
-second training seed, run after the verdict (post hoc), gives the same result (seeds
+second training seed, run after the verdict, gives the same result (seeds
 within 0.023).
 It is not better at telling real positions from shuffled ones, which strong human
 players do easily.

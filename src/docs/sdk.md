@@ -102,6 +102,7 @@ predate the fixes.
 
 New work uses a single CTM block instead of the region graph: a graph of three
 blocks did no better than one at matched parameters ([results](/research/results)).
-The single block and its tooling are not published yet.
+The single block, its tooling and the per-neuron inspection tool are not published
+yet.
 
 Next: [the Continuous Thought Machine →](/docs/continuous-thought-machine)

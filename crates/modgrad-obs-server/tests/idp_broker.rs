@@ -318,11 +318,14 @@ async fn several_audiences_need_azp_to_be_us() {
     let (c, _h) = go(&f, "azp").await;
     let us = fake_idp::HF_ID.to_string();
     type Case<'a> = (Option<Vec<String>>, Option<&'a str>, bool);
-    let cases: [Case; 6] = [
+    let cases: [Case; 8] = [
         (Some(vec![us.clone(), "other-client".into()]), None, false),
         (Some(vec![us.clone(), "other-client".into()]), Some("other-client"), false),
         (Some(vec![us.clone(), "other-client".into()]), Some(fake_idp::HF_ID), true),
         (Some(vec![us.clone()]), Some(fake_idp::HF_ID), true),
+        // one audience in a list: `azp` is not needed, but one that is there must be us
+        (Some(vec![us.clone()]), None, true),
+        (Some(vec![us.clone()]), Some("other-client"), false),
         (None, Some("other-client"), false),
         (None, Some(fake_idp::HF_ID), true),
     ];

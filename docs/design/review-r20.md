@@ -143,9 +143,11 @@ anyway).
 
 ## Info: `azp`
 
-`verify_id_token`: when `aud` is an array, `azp` must be present and equal the client id (OIDC Core 3.1.3.7);
-an `azp` that is present must equal it whatever `aud` is. Test: `several_audiences_need_azp_to_be_us` (six
-`aud`/`azp` combinations through the fake).
+`verify_id_token`: when `aud` is an array of more than one audience, `azp` must be present and equal the client
+id (OIDC Core 3.1.3.7 items 4-5 say "multiple audiences"); a one-element array is one audience and needs no
+`azp` (refusing it would break sign-in if a provider sends `aud` as `["<client-id>"]`). An `azp` that is present
+must equal the client id whatever `aud` is. Test: `several_audiences_need_azp_to_be_us` (eight `aud`/`azp`
+combinations through the fake).
 
 ## Deploy steps (not performed)
 

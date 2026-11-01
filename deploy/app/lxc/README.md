@@ -25,7 +25,8 @@ Live: `https://app.modgrad.com` (the obs app), SSH door `ssh ssh.modgrad.com`. T
   plugin), registered without an email; renewal by `certbot.timer`.
 * `modgrad-app.service`: the app as one binary under a hardened unit (static user `modgrad-app`, no capabilities,
   ProtectSystem=strict, syscall filter, MemoryDenyWriteExecute, MemoryMax 6G, TasksMax 512).
-  `systemd-analyze security`: **1.2 OK**. State in `/var/lib/modgrad` (back this up: accounts, sessions,
+  `systemd-analyze security`: **1.2 OK** (measured under DynamicUser; re-measure after the move to the static
+  user, review r20). State in `/var/lib/modgrad` (back this up: accounts, sessions,
   tokens, runs, boards, SSH host key).
 * unattended-upgrades on (Debian security).
 

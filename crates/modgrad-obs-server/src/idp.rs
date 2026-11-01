@@ -349,8 +349,9 @@ pub fn verify_id_token(token: &str, jwks: &Value, issuer: &str, client_id: &str,
     }
     let aud_ok = match &c["aud"] {
         Value::String(a) => a == client_id,
-        // more than one audience: the party it was issued to must be us (OIDC Core §3.1.3.7 item 4-5)
-        Value::Array(a) => a.iter().any(|a| a.as_str() == Some(client_id)) && c["azp"].as_str() == Some(client_id),
+        // more than one audience: the party it was issued to must be us (OIDC Core §3.1.3.7 items 4-5;
+        // a one-element list is one audience)
+        Value::Array(a) => a.iter().any(|a| a.as_str() == Some(client_id)) && (a.len() == 1 || c["azp"].as_str() == Some(client_id)),
         _ => false,
     };
     // an `azp` there is must be us, whatever `aud` is

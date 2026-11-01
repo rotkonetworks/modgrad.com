@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Sign in with Hugging Face / GitHub in a real browser: the shared-browser cases of reviews r22 and
-r23 (docs/design/review-r22.md R22-01/02, review-r23.md R23-01/04 and the account page's "Confirm
-it's you"), driven over the Chrome DevTools Protocol against the real server, the real web app and a
-fake provider. Exits non-zero if any check fails.
+"""Sign in with Hugging Face / GitHub in a real browser: the shared-browser cases of reviews r22, r23
+and r24 (docs/design/review-r22.md R22-01/02, review-r23.md R23-01/04 and the account page's "Confirm
+it's you", review-r24.md R24-01/05/06), driven over the Chrome DevTools Protocol against the real
+server, the real web app and a fake provider. Exits non-zero if any check fails.
 
-Run (ports 19310-19312; everything stays on this machine):
+Run (ports 19310-19313; everything stays on this machine):
 
     cargo build -p modgrad-obs-server --bin modgrad-server --example fake_idp
     (cd obs/web && npm run build)
@@ -12,28 +12,48 @@ Run (ports 19310-19312; everything stays on this machine):
     target/debug/examples/fake_idp 19312 $D/broker.sock &
     target/debug/modgrad-server --root $D/root --listen 127.0.0.1:19311 \\
         --public-url http://localhost:19311 --static obs/web/dist --idp-broker-socket $D/broker.sock &
-    chromium --headless=new --remote-debugging-port=19310 --user-data-dir=$D/profile about:blank &
-    python3 scripts/obs_ext_browser.py all      # or one scenario: legit, shared, planted, history, planted_own
+    chromium --headless=new --disable-extensions --remote-debugging-port=19310 --user-data-dir=$D/profile about:blank &
+    python3 scripts/obs_ext_browser.py all
+    # or one scenario: legit, shared, planted, history, planted_own, reload, methods_down, restore
 
 Then stop the three processes (by their PIDs) and remove $D. Each run needs a fresh server root
-and browser profile: the fake provider has one Hugging Face identity ("alice") and one GitHub
-identity ("alice-gh"), and `legit` makes an account with them. `localhost` is a secure context,
-so the `__Host-` cookies work over http here. Needs `pip install websockets`.
+and browser profile: the fake provider has one Hugging Face identity ("alice", subject "hf-sub-1")
+and one GitHub identity ("alice-gh", id 4242), and `legit` makes an account with them. `localhost`
+is a secure context, so the `__Host-` cookies work over http here. `--disable-extensions`: some
+machines' Chromium loads policy-installed extensions even into a fresh profile. Needs
+`pip install websockets`.
 
-Env: OBS_CDP_PORT (19310), OBS_APP (http://localhost:19311).
+`restore` starts and stops a Chromium of its own (OBS_CHROMIUM, its own profile, CDP port
+OBS_RESTORE_CDP_PORT), by its PID: a browser restart with "continue where you left off" brings the
+tab back with its sessionStorage and the persistent pending cookie (review r24, R24-01).
+
+The tab nonce lives in the page's memory only (r24); the checks read it off the `X-Mg-Ext-Nonce`
+header of the app's own `/api/v1/auth/methods` call, which every page load makes.
+
+Env: OBS_CDP_PORT (19310), OBS_APP (http://localhost:19311), OBS_CHROMIUM (chromium),
+OBS_RESTORE_CDP_PORT (19313).
 """
 import asyncio
 import itertools
 import json
 import os
+import shutil
+import signal
+import subprocess
 import sys
+import tempfile
+import time
 import urllib.request
 
 import websockets
 
 PORT = int(os.environ.get("OBS_CDP_PORT", "19310"))
 APP = os.environ.get("OBS_APP", "http://localhost:19311")
-MARKER = "obs-ext-pending"  # the tab's claimed nonce, obs/web/src/stores/account.ts
+CHROMIUM = os.environ.get("OBS_CHROMIUM", "chromium")
+RESTORE_PORT = int(os.environ.get("OBS_RESTORE_CDP_PORT", "19313"))
+MARKER = "obs-ext-pending"  # sessionStorage: "a login waited in this tab" (no secret), obs/web/src/stores/account.ts
+NONCE_HEADER = "x-mg-ext-nonce"
+INTERRUPTED = "This sign-in was interrupted"
 _ids = itertools.count(1)
 failures = []
 
@@ -46,10 +66,16 @@ def check(ok, what):
 
 class Tab:
     @classmethod
-    async def new(cls, url="about:blank"):
-        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/json/new?{url}", method="PUT")
-        t = json.load(urllib.request.urlopen(req))
+    async def new(cls, url="about:blank", port=None):
+        port = port or PORT
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/json/new?{url}", method="PUT")
+        return await cls.attach(json.load(urllib.request.urlopen(req)), port)
+
+    @classmethod
+    async def attach(cls, t, port=None):
+        """Drive an existing target (a /json/list or /json/new entry)."""
         tab = cls()
+        tab.port = port or PORT
         tab.ws = await websockets.connect(t["webSocketDebuggerUrl"], max_size=1 << 24)
         tab.id = t["id"]
         tab.events = []
@@ -113,10 +139,23 @@ class Tab:
         return r
 
     async def marker(self):
-        return await self.js(f"sessionStorage.getItem('{MARKER}')")
+        """The tab nonce the page holds: the X-Mg-Ext-Nonce of its last /api/v1/auth/methods call (each
+        page load makes one, after claiming its ticket); None if it sent none. The script's own fetches
+        never go to that route, so they do not count."""
+        await self.drain()
+        for m in reversed(self.events):
+            if m["method"] == "Network.requestWillBeSent" and "/api/v1/auth/methods" in m["params"]["request"]["url"]:
+                h = {k.lower(): v for k, v in m["params"]["request"].get("headers", {}).items()}
+                return h.get(NONCE_HEADER)
+        return None
 
     async def close(self):
-        urllib.request.urlopen(f"http://127.0.0.1:{PORT}/json/close/{self.id}")
+        urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/close/{self.id}")
+
+
+# how the fake provider's identities are labelled: the name beside the stable id (review r24, R24-06)
+HF = "alice (Hugging Face #hf-sub-1)"
+GH = "alice-gh (GitHub #4242)"
 
 
 async def creds(tab):
@@ -131,24 +170,24 @@ async def legit():
     await asyncio.sleep(3)
     check("No modgrad account uses this Hugging Face login" in await t.text(), "legit: HF login unknown, create-or-link shown")
     await t.click("Create an account", 3)
-    check(await creds(t) == [["huggingface", "alice"]], "legit: account created with Hugging Face")
+    check(await creds(t) == [["huggingface", HF]], "legit: account created with Hugging Face")
     await t.js("fetch('/api/v1/auth/logout',{method:'POST'})")
     await t.nav(APP + "/#view=login")
     await t.js("location.href='/auth/ext/github/start'")
     await asyncio.sleep(3)
     check("GitHub login" in await t.text() and len(await t.marker() or "") == 43, "legit: GitHub login waits; this tab holds a nonce")
     check("n=" not in await t.js("location.href"), "legit: the ticket is gone from the URL")
-    check(await t.js("(()=>{const b=document.querySelector('.createlink bdi.extname');return !!b&&b.textContent==='alice-gh'&&getComputedStyle(b).overflowWrap==='anywhere'})()"),
-          "legit: the provider's name is its own <bdi>, wrapped anywhere")
+    check(await t.js("(()=>{const b=document.querySelector('.createlink bdi.extname');return !!b&&b.textContent===%s&&getComputedStyle(b).overflowWrap==='anywhere'})()" % json.dumps(GH)),
+          "legit: the provider's name and id are their own <bdi>, wrapped anywhere")
     await t.click("Sign in another way", 1)
     check(await t.click("Continue with Hugging Face", 4), "legit: the screen offers Hugging Face")
     await t.nav(APP + "/#view=account", 3)
     txt = await t.text()
-    check("Add the GitHub login alice-gh to this account?" in txt, "legit: back signed in, asked to add the GitHub login")
+    check(f"Add the GitHub login {GH} to this account?" in txt, "legit: back signed in, asked to add the GitHub login (name and id)")
     confirm = "[...document.querySelectorAll('h3.psub')].some(h=>h.textContent.trim()===\"Confirm it's you\")"
     check(await t.js(confirm) is False, "legit: a fresh session's account page has no \"Confirm it's you\" section")
     await t.click("Add it", 3)
-    check(await creds(t) == [["huggingface", "alice"], ["github", "alice-gh"]], "legit: GitHub login added")
+    check(await creds(t) == [["huggingface", HF], ["github", GH]], "legit: GitHub login added")
     # an action refused with `reauth` brings the section up (a stale session, played by the server's answer)
     await t.js("""(()=>{const f=window.fetch;window.fetch=(u,o)=>/(^|\\/)api\\/v1\\/me$/.test(String(u))&&o&&o.method==='PATCH'?Promise.resolve(new Response(JSON.stringify({code:'reauth',error:'confirm'}),{status:403,headers:{'content-type':'application/json'}})):f(u,o)})()""")
     await t.js("(()=>{const i=document.querySelector('input[aria-label=\"public handle\"]');i.value='r23-handle';i.dispatchEvent(new Event('input',{bubbles:true}))})()")
@@ -182,7 +221,7 @@ async def shared():
     check("Add the GitHub login" not in await v.text(), "shared: the account page does not ask to add it")
     st = await v.js("fetch('/api/v1/auth/ext/link',{method:'POST'}).then(r=>r.status)")
     check(st == 404, f"shared: linking without the nonce is refused ({st})")
-    check(await creds(v) == [["huggingface", "alice"]], "shared: nothing was added")
+    check(await creds(v) == [["huggingface", HF]], "shared: nothing was added")
     await v.js("fetch('/api/v1/auth/logout',{method:'POST'})")
     await v.close()
 
@@ -258,14 +297,123 @@ async def planted_own():
     await asyncio.sleep(3)
     await t.nav(APP + "/#view=account", 3)
     check("Add the GitHub login" not in await t.text(), "planted_own: the account page does not ask to add it")
-    # even with Mallory's nonce copied into the tab's storage, it is gone server side
-    await t.js("sessionStorage.setItem(%s,%s)" % (json.dumps(MARKER), json.dumps(nonce or "")))
-    await t.nav(APP + "/#view=account", 3)
+    # even sent with Mallory's nonce, it is gone server side (the page keeps a nonce in memory only, so
+    # there is no storage to copy it into: review r24, R24-01)
     st = await t.js("fetch('/api/v1/auth/ext/pending',{headers:{'X-Mg-Ext-Nonce':%s}}).then(r=>r.status)" % json.dumps(nonce or ""))
     check(st == 404 and "Add the GitHub login" not in await t.text(), f"planted_own: the victim's sign-in ended the waiting login ({st})")
-    check(await creds(t) == [["huggingface", "alice"]], "planted_own: nothing was added")
+    check(await creds(t) == [["huggingface", HF]], "planted_own: nothing was added")
     await t.js("fetch('/api/v1/auth/logout',{method:'POST'})")
     await t.close()
+
+
+async def first_github(t):
+    """A signed-out first-time GitHub sign-in in tab `t`, to its create-or-link screen: its nonce."""
+    await t.nav(APP + "/#view=login", 2)
+    await t.js("fetch('/api/v1/auth/logout',{method:'POST'})")
+    await t.js("location.href='/auth/ext/github/start'")
+    await asyncio.sleep(3)
+    nonce = await t.marker()
+    check("No modgrad account uses this GitHub login" in await t.text() and len(nonce or "") == 43, "the GitHub login waits; the tab holds a nonce")
+    return nonce
+
+
+async def reload():
+    """R24-01: the nonce is in the page's memory only. Reloading the create-or-link screen loses the
+    login: the page says the sign-in was interrupted, offers no Create, and the login has ended."""
+    t = await Tab.new()
+    nonce = await first_github(t)
+    await t.js("location.reload()")
+    await asyncio.sleep(3)
+    txt = await t.text()
+    check(not await t.marker(), "reload: the reloaded page holds no nonce")
+    check(INTERRUPTED in txt, "reload: the page says the sign-in was interrupted")
+    check("Create an account" not in txt and "No modgrad account uses" not in txt, "reload: Create is not offered")
+    st = await t.js("fetch('/api/v1/auth/ext/pending',{headers:{'X-Mg-Ext-Nonce':%s}}).then(r=>r.status)" % json.dumps(nonce or ""))
+    check(st == 404, f"reload: the waiting login ended server side; the old nonce finds nothing ({st})")
+    await t.nav(APP + "/#view=login", 2)
+    await t.js("location.reload()")
+    await asyncio.sleep(3)
+    check(INTERRUPTED not in await t.text(), "reload: said once; a later reload is a plain sign-in page")
+    await t.close()
+
+
+async def methods_down():
+    """R24-05: the page claims its ticket before /auth/methods, so a failed /auth/methods leaves no
+    ticket usable in the history row."""
+    t = await Tab.new()
+    await t.nav(APP + "/#view=login", 2)
+    await t.js("fetch('/api/v1/auth/logout',{method:'POST'})")
+    await t.cmd("Network.setBlockedURLs", urls=["*/api/v1/auth/methods*"])
+    await t.js("location.href='/auth/ext/github/start'")
+    await asyncio.sleep(3)
+    loc = await t.callback_location()
+    ticket = loc.split("n=", 1)[1].split("&")[0] if loc and "n=" in loc else ""
+    check(len(ticket) == 43, f"methods_down: the callback sent a ticket ({loc})")
+    await t.cmd("Network.setBlockedURLs", urls=[])
+    st = await t.js("fetch('/api/v1/auth/ext/pending/claim',{method:'POST',headers:{'X-Mg-Ext-Nonce':%s}}).then(r=>r.status)" % json.dumps(ticket))
+    check(st == 404, f"methods_down: the page spent the ticket though /auth/methods failed ({st})")
+    await t.js("fetch('/api/v1/auth/ext/pending',{method:'DELETE'})")
+    await t.close()
+
+
+def start_chromium(profile, *extra):
+    p = subprocess.Popen([CHROMIUM, "--headless=new", "--disable-extensions", f"--remote-debugging-port={RESTORE_PORT}",
+                          f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", *extra],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{RESTORE_PORT}/json/version", timeout=1)
+            return p
+        except OSError:
+            time.sleep(0.2)
+    p.kill()
+    raise RuntimeError("chromium did not start")
+
+
+def stop_chromium(p):
+    """SIGTERM by PID (a browser closed, not crashed: it writes its session for restore), then wait."""
+    os.kill(p.pid, signal.SIGTERM)
+    try:
+        p.wait(15)
+    except subprocess.TimeoutExpired:
+        os.kill(p.pid, signal.SIGKILL)
+        p.wait()
+
+
+async def restore():
+    """R24-01: a first-time GitHub login left on the create-or-link screen; the browser is closed and
+    started again with "continue where you left off" (same profile, --restore-last-session). The
+    restored tab brings back its sessionStorage and the pending cookie, but no nonce: it must not offer
+    Create to the next person, and the waiting login ends."""
+    d = tempfile.mkdtemp(prefix="obs-r24-restore-")
+    p = None
+    try:
+        p = start_chromium(d, "about:blank")
+        t = await Tab.new(APP + "/#view=login", RESTORE_PORT)
+        await asyncio.sleep(2)
+        nonce = await first_github(t)
+        await asyncio.sleep(2)  # let the browser write its session
+        await t.ws.close()
+        stop_chromium(p)
+        p = start_chromium(d, "--restore-last-session")
+        await asyncio.sleep(4)
+        tabs = json.load(urllib.request.urlopen(f"http://127.0.0.1:{RESTORE_PORT}/json/list"))
+        mine = [x for x in tabs if x.get("type") == "page" and x.get("url", "").startswith(APP)]
+        check(bool(mine), f"restore: the tab came back ({[x.get('url') for x in tabs]})")
+        if mine:
+            r = await Tab.attach(mine[0], RESTORE_PORT)
+            txt = await r.text()
+            check(INTERRUPTED in txt, "restore: the restored tab says the sign-in was interrupted")
+            check("Create an account" not in txt and "No modgrad account uses" not in txt, "restore: Create is not offered")
+            st = await r.js("fetch('/api/v1/auth/ext/pending',{headers:{'X-Mg-Ext-Nonce':%s}}).then(r=>r.status)" % json.dumps(nonce or ""))
+            check(st == 404, f"restore: the waiting login ended server side; the pre-restart nonce finds nothing ({st})")
+            st = await r.js("fetch('/api/v1/auth/ext/create',{method:'POST'}).then(r=>r.status)")
+            check(st == 404 and await creds(r) is None, f"restore: no account can be created from it ({st})")
+            await r.ws.close()
+    finally:
+        if p:
+            stop_chromium(p)
+        shutil.rmtree(d, ignore_errors=True)
 
 
 async def all_():
@@ -274,10 +422,14 @@ async def all_():
     await planted()
     await history()
     await planted_own()
+    await reload()
+    await methods_down()
+    await restore()
 
 
 if __name__ == "__main__":
     name = sys.argv[1] if len(sys.argv) > 1 else "all"
-    asyncio.run({"legit": legit, "shared": shared, "planted": planted, "history": history, "planted_own": planted_own, "all": all_}[name]())
+    asyncio.run({"legit": legit, "shared": shared, "planted": planted, "history": history, "planted_own": planted_own,
+                 "reload": reload, "methods_down": methods_down, "restore": restore, "all": all_}[name]())
     print(f"{len(failures)} failed" if failures else "all checks passed")
     sys.exit(1 if failures else 0)

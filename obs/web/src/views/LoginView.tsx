@@ -71,7 +71,7 @@ function CreateOrLink(props: { title: string; display: string; next: string }) {
   return (
     <div class="pbox createlink" role="group" aria-label={`No modgrad account uses this ${props.title} login`}>
       {/* the provider's name in its own bidi run, wrapped anywhere: it cannot reorder or overflow the sentence (review r23, R23-04) */}
-      <p><b>No modgrad account uses this {props.title} login</b> (<bdi class="extname">{props.display}</bdi>).</p>
+      <p><b>No modgrad account uses this {props.title} login:</b> <bdi class="extname">{props.display}</bdi>.</p>
       <Show when={!other()} fallback={<p class="note">Sign in below with a way this account already has. You will then be asked to add the {props.title} login to it.</p>}>
         <p class="note">Create an account for it, or sign in another way to add it to the account you already have.</p>
       </Show>

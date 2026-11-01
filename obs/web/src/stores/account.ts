@@ -50,25 +50,41 @@ const [extError, setExtError] = createSignal('');
 const [extPending, setExtPending] = createSignal<ExtPending | null>(null);
 // "a login is waiting to be added" is asked only in the tab that came back from the provider: the server
 // put a one-time claim ticket in that tab's fragment, which the page removes from the URL at once and trades
-// (claimExt) for the tab's nonce. The nonce is kept in this tab's sessionStorage (across its reloads), never
-// in a URL; the server shows, adds or creates the login only with it. A link to #…&ext=pending, a URL from
-// the browser's history (its ticket is spent) or another tab has no nonce: on a shared browser the waiting
-// login may be someone else's (reviews r21 R21-02, r22 R22-01/02, r23 R23-01)
+// (claimExt) for the tab's nonce. The nonce is kept in this page's memory only, never in a URL or in storage:
+// a reload, a session restore after a browser restart, Ctrl+Shift+T, "Duplicate tab" or a window.open copy
+// carries nothing (review r24, R24-01). The server shows, adds or creates the login only with it. A link to
+// #…&ext=pending, a URL from the browser's history (its ticket is spent) or another tab has no nonce: on a
+// shared browser the waiting login may be someone else's (reviews r21 R21-02, r22 R22-01/02, r23 R23-01).
+// A provider continuation comes back with a new ticket; a passkey or zafu one stays in the page.
+// sessionStorage keeps only the fact that a login waited in this tab (no secret), so that a reloaded or
+// restored tab says the sign-in was interrupted instead of showing nothing.
 const EXT_TAB_KEY = 'obs-ext-pending';
 const NONCE = /^[A-Za-z0-9_-]{43}$/;
-const extNonce = (): string => { const n = ssGet(EXT_TAB_KEY) || ''; return NONCE.test(n) ? n : ''; };
-const extInThisTab = (): boolean => !!extNonce();
-const forgetExtTab = (): void => ssSet(EXT_TAB_KEY, '');
+let tabNonce = '';
+const extNonce = (): string => tabNonce;
+const extInThisTab = (): boolean => !!tabNonce;
+const forgetExtTab = (): void => { tabNonce = ''; ssSet(EXT_TAB_KEY, ''); };
+export const EXT_INTERRUPTED = 'This sign-in was interrupted (the page was reloaded or reopened), so nothing was changed. Start it again.';
 // every API call from this tab carries the nonce: a passkey or zafu sign-in here continues the waiting
 // login; a sign-in anywhere else in this browser ends it (review r23, R23-01)
 useTabNonce(extNonce);
 /** the ticket from this page load's fragment, in memory only until it is claimed */
 let extTicket = '';
-/** trade this load's ticket for the tab's nonce (once; a spent or expired ticket claims nothing) */
+/** trade this load's ticket for the tab's nonce (once; a spent or expired ticket claims nothing). A tab
+ *  where a login waited that comes back without a ticket (reloaded, restored) lost it: say so, and end it */
 async function claimExt(): Promise<void> {
   const t = extTicket; extTicket = '';
-  if (!t) return;
-  try { ssSet(EXT_TAB_KEY, (await api.extClaim(t)).nonce); } catch { /* spent, expired or not ours: nothing waits for this tab */ }
+  if (!t) {
+    if (!ssGet(EXT_TAB_KEY)) return;
+    forgetExtTab();
+    if (!extError()) setExtError(EXT_INTERRUPTED);
+    try { await api.extCancel(); } catch { /* already gone */ }
+    return;
+  }
+  try {
+    const n = (await api.extClaim(t)).nonce;
+    if (NONCE.test(n)) { tabNonce = n; ssSet(EXT_TAB_KEY, '1'); }
+  } catch { /* spent, expired or not ours: nothing waits for this tab */ }
 }
 const CLAIM_KEY = 'obs-claim-intent';
 /** the anonymous project the person is signing in to keep (survives the round trip to the provider in this tab) */
@@ -271,9 +287,11 @@ async function maybeMock(): Promise<void> {
 
 export async function initAccount(): Promise<void> {
   await maybeMock();
+  // the ticket is claimed first, whatever /auth/methods answers: it is out of the URL already, and an
+  // unclaimed one would stay usable in the history row for its 2 minutes (review r24, R24-05)
+  await claimExt();
   await refreshMethods();
   if (!available()) return;
-  await claimExt();
   if (pendingToken) await consumePending();
   else if (methods()?.account) await refreshMe();
   await refreshExtPending();

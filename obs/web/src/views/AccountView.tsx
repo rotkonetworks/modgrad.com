@@ -1,7 +1,7 @@
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import { api, ApiError, projectNameProblem, type Cred, type MintedToken } from '@/logic/account';
 import { webauthn } from '@/logic/account';
-import { me, meError, refreshMe, signOut, goLogin, heldAnonTokens, extPending, extLink, extCancel, extAge, confirmNeeded } from '@/stores/account';
+import { me, meError, refreshMe, signOut, goLogin, heldAnonTokens, extPending, extLink, extCancel, extAge, extError, dismissExtError, confirmNeeded } from '@/stores/account';
 import { showToast } from '@/stores/ui';
 import { EmailMethod, ExternalButton, externalMethod, externalMethods, PasskeyMethod, SshMethod, ZafuMethod } from '@/components/SignInMethods';
 import { ConfirmButton, CopyLine, Msg, When, useAction } from '@/components/PortalBits';
@@ -47,6 +47,9 @@ export default function AccountView() {
 function AddLogin() {
   const a = useAction();
   return (
+    <>
+    {/* a provider's answer that did not work, or a waiting login this tab lost (reloaded, restored: review r24, R24-01) */}
+    <Show when={extError()}><div class="err" role="alert">{extError()} <button type="button" title="hide this message" aria-label="dismiss" onClick={dismissExtError}>ok</button></div></Show>
     <Show when={extPending()}>{(p) => (
       <div class="pbox createlink" role="group" aria-label={`Add the ${p().title} login to this account`}>
         <p><b>Add the {p().title} login <bdi class="extname">{p().display}</bdi> to this account?</b></p>
@@ -59,6 +62,7 @@ function AddLogin() {
         <Msg err={a.err()} />
       </div>
     )}</Show>
+    </>
   );
 }
 

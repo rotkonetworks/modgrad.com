@@ -61,29 +61,112 @@ From modgrad's first export (`modgrad_ctm::inspect`, schema 1) and T-growth:
 
 ## 4. Format (schema 2, binary, columnar)
 
-A checkpoint sketch is one blob:
+A checkpoint sketch is one blob: a fixed header, a layer table, a sink table,
+then each layer's columns. The tables come first so one small Range request
+gives every column's offset.
+
+### 4.1 Byte layout
+
+All integers and floats little-endian. `f16` is IEEE 754 binary16 (stored as
+its 16 bits). Every *section* below (each table entry, each column) is padded
+with zero bytes to a multiple of 4, so in a 4-aligned buffer every u32/f32
+column is 4-aligned (zero-copy typed arrays in the browser). Readers reject
+non-zero padding, non-zero reserved fields, unknown flag bits and trailing
+bytes, so one content has exactly one encoding.
 
 ```
-header   magic "OBSN", schema=2, step, n_layers, per-layer n_units, K, bins,
-         probe_hash (32 B), flags (sampled, has_readers, has_regimes)
-per layer, columns:
-  pos_idx   u32[n_units*K]   probe index (+ position in the high bits when
-                             the probe item is a sequence; layout in header)
-  pos_val   f16[n_units*K]
-  neg_idx   u32[n_units*K]
-  neg_val   f16[n_units*K]
-  hist_lo   f32[n_units]     observed range
-  hist_hi   f32[n_units]
-  hist      u32[n_units*bins]
-  stats     f32[n_units*4]   mean, mean square, sink share, dead fraction
-  readers   (u32 partner, f16 weight)[n_units*R]           optional
-  regimes   u32[n_units*4]                                 optional
-layer sinks: (state name, coordinate, share) per recorded state
+header, 88 bytes
+  off size
+   0   4  magic        "OBSN"
+   4   4  schema       u32 = 2
+   8   8  step         u64   training step of the checkpoint
+  16   8  n_inputs     u64   probe items the sketch was computed on
+  24   4  flags        u32   bit0 sampled, bit1 has_readers, bit2 has_regimes;
+                             other bits must be 0
+  28   4  n_layers     u32
+  32   4  k            u32   exemplar slots per pole per unit
+  36   4  bins         u32   histogram bins; 0 = no histogram column (tier 1)
+  40   4  r            u32   reader slots per unit; 0 iff !has_readers
+  44   4  index_bits   u32   1..=32: an exemplar idx is
+                               probe_index | position << index_bits
+                             position is a caller-defined sub-coordinate of the
+                             probe item (token position of a sequence; the CTM
+                             writes its 1-based readout tick); 0 bits left when
+                             index_bits = 32
+  48   4  n_sinks      u32
+  52   4  reserved     u32 = 0
+  56  32  probe_hash   32 bytes, content address of the probe blob;
+                             all zero = no probe blob (exemplars point at the
+                             caller's own input order)
+
+layer table, n_layers entries
+  name_len u32 (1..=64), n_units u32, total_units u32 (>= n_units;
+  == n_units unless sampled), name UTF-8 (padded to 4)
+
+sink table, n_sinks entries  (per recorded state, §2 "sink coordinate")
+  name_len u32 (1..=64), coord u32, width u32, share f32, name UTF-8 (padded)
+
+columns, per layer in table order (n = n_units), each padded to 4:
+  unit_idx  u32[n]          iff sampled: unit index in 0..total_units, ascending
+  pos_idx   u32[n*k]        exemplar pointers, best first; 0xFFFFFFFF = empty
+  pos_val   f16[n*k]        (empty slots: 0); values beyond +-65504 saturate
+  neg_idx   u32[n*k]
+  neg_val   f16[n*k]
+  hist_lo   f32[n]          observed range
+  hist_hi   f32[n]
+  hist      u32[n*bins]     counts (saturate at u32::MAX)
+  stats     f32[n*4]        mean, mean square, sink share, dead fraction
+  r_partner u32[n*r]        iff has_readers; 0xFFFFFFFF = empty slot
+  r_weight  f16[n*r]        iff has_readers
+  regimes   u32[n*4]        iff has_regimes: [g+v+, g+v-, g-v+, g-v-]
 ```
 
-At K=16, bins=32, R=4: about 400 B per unit. GPT-2 124M (37k MLP units) ~15
-MB per checkpoint; 7B (460k) ~180 MB, so large models sample. JSONL schema 1
-stays the debugging format; `modgrad-obs-format` gets a reader for both.
+Unit `(layer, i)` row `i` of every column; with `sampled` the unit's index is
+`unit_idx[i]`. Per-unit definitions (sink share, dead fraction, regimes,
+histogram bins) are those of modgrad's `modgrad_ctm::inspect` (schema 1):
+dead fraction of a unit is the share of probe items where `|x| < eps`
+(`eps` = 1e-6 by default). Schema 1 fields not in schema 2 (labels, context,
+reader pair ids, cost) stay in the JSONL.
+
+Reader caps (on top of the 256 MiB blob cap of §5): `n_layers <= 4096`,
+`n_sinks <= 4096`, names 1..=64 bytes, `k <= 1024`, `bins <= 4096`,
+`r <= 1024`. Every column length is computed with checked arithmetic from the
+header and tables and the sum must equal the blob length *before* anything is
+allocated, so a short or lying blob costs nothing.
+
+Test vector: `testdata/obsn-v2.bin` (600 bytes, sha256
+`bdebca833c134897b4a6538f66444c95de95990bb4e7d64a4a41f2e5184a0bd2`) is committed
+byte-identical in modgrad (`crates/modgrad-ctm/testdata/`, the writer must
+reproduce it) and here (`crates/modgrad-obs-format/testdata/`, the reader must
+decode it to the values both test suites spell out): 2 layers, sampled,
+readers, regimes, empty slots, positions in the high bits, two sinks.
+
+### 4.2 Size
+
+Per unit: `2k*(4+2) + 8 + 4*bins + 16` bytes, `+ 6r` with readers, `+ 16`
+with regimes, `+ 4` sampled. At K=16, bins=32, R=4 with regimes: **384 B**
+(measured from the writer; the test pins it). GPT-2 124M (36,864 MLP units)
+~14 MB per checkpoint; 7B (460k) ~177 MB, so large models sample. Tier 1 of
+§4a (K=64, `bins = 0`, no readers or regimes) is 792 B per unit, tier 2 (K=64
+plus bins 32, R=4, regimes) 960 B. JSONL schema 1 stays the debugging format;
+`modgrad-obs-format` reads schema 2 (`neurons` module).
+
+### 4.3 Tier 0 metrics
+
+Per recorded state `<state>` (modgrad: `modgrad_ctm::health`), logged as
+ordinary metrics named `neurons/<state>/<metric>`:
+
+* `sink_share`, `sink_coord`: share of total squared value in the largest
+  coordinate, and which.
+* `dead_frac`: share of coordinates with `|x| < eps` (1e-6, absolute) on at
+  least 99% of inputs. `sat_frac`: the same for `|x| >= s`, only for bounded
+  states that declare `s` (the CTM's GLU gate pre-activation, `s = 4`).
+* `erank`, `erank_frac`: participation ratio `tr(C)^2 / ||C||_F^2` of the
+  covariance (no eigendecomposition); exact up to width 1024 (a `w(w+1)/2`
+  f64 accumulator), a 128-probe Hutchinson estimate of `||C||_F^2` beyond
+  (O(probes x w) memory, relative error at most ~sqrt(2/probes)).
+* `rms`; `std_p10/p50/p90`, `mean_p10/p50/p90`: nearest-rank quantiles over
+  coordinates of the per-coordinate std and mean.
 
 ## 4a. Budget: sketches, not activations
 
@@ -97,10 +180,11 @@ of a probe forward) and only sketches leave it.
 | tier | question | contents | cadence | 124M | 7B |
 |---|---|---|---|---|---|
 | 0 health | is the run healthy | per-layer sink share, dead/saturated fraction, effective rank, unit-stat quantiles; ordinary metrics | every log step | KB | KB |
-| 1 keyframes | how units change | all units: 4 stats, top/bottom 64 as probe indices + f16 values | log-spaced (dense early) + every N steps + alarm-triggered | ~37 MB each | ~460 MB each |
-| 2 full | what a unit is | tier 1 + histogram, readers, regimes | final, alarm keyframes, user-pinned steps | ~45 MB | ~560 MB |
+| 1 keyframes | how units change | all units: 4 stats, top/bottom 64 as probe indices + f16 values | log-spaced (dense early) + every N steps + alarm-triggered | ~29 MB each | ~364 MB each |
+| 2 full | what a unit is | tier 1 + histogram, readers, regimes | final, alarm keyframes, user-pinned steps | ~35 MB | ~442 MB |
 
-A 124M run with 50 keyframes is ~2 GB; a 7B run with 50 is ~25 GB. Defaults
+(Tier 1 and 2 at 792 and 960 B per unit, §4.2.) A 124M run with 50 keyframes
+is ~1.5 GB; a 7B run with 50 is ~18 GB. Defaults
 are all units; sampling (a fixed random subset, the same at every keyframe,
 recorded in the manifest) is a user choice, and the default on the free tier.
 

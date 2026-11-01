@@ -12,6 +12,8 @@
 //!   keys only; arrays as metadata or data; events), with the skipped-line
 //!   accounting of the old reader.
 //! * [`encode_f32`] / [`decode_f32`]: the base64 little-endian f32 payload.
+//! * [`neurons`]: the schema 2 binary neuron sketch reader
+//!   (`docs/design/obs-neurons.md` §4.1), bounded and allocation-light.
 //!
 //! The file I/O, committed-length limits and the `RunData` collectors live
 //! in `modgrad-obs`'s `stream` module, a thin wrapper over this crate.
@@ -19,6 +21,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod neurons;
 pub mod parse;
 pub mod split;
 

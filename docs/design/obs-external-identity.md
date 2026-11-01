@@ -59,18 +59,35 @@ pub enum CredKind { ..., External { issuer: Issuer, subject: String } }
    credential in the last 10 minutes (the r7 rule), on an explicit confirm, with a notice. Proving a
    credential again in a session (any method) gives it a new cookie and ends the old one, so a stolen copy of
    a stale cookie never becomes fresh (review r21). The new cookie is the same session family and keeps its
-   start time; sign-out (also with a cookie rotated in the last 5 minutes) and revoke end the family, and only a
-   response that issues a cookie sets one (review r22).
+   start time. Sign-out and revoke end the family (review r22). A sign-out with a cookie rotated in the last 5
+   minutes ends that family too, but unlike one with the live cookie it leaves the account's signed URLs valid
+   (review r23). Only a response that issues a cookie sets one (review r22), and `/me` re-sends the family's
+   live cookie at most once a day. A family ends 90 days after its first sign-in, however active; then a sign-in
+   is needed (review r23).
 4. **Creation:** only on the explicit "Create an account" choice; counts against the existing per-address and
    per-/48 account limits; the pending identity is held server-side (by a single-use id in its own `__Host-`
    cookie, so a sign-in to confirm it's you does not replace it; review r20), never in a URL. It records the
    account its flow started from: started signed in, only that account may add it (and nobody may create
    with it); started signed out, it may be created, or added by the account that signs in next in this
-   browser. It is bound to the tab that came back from the provider: the callback gives that tab a one-time
-   nonce in the fragment, and showing, adding or creating it needs the nonce (review r22). Another sign-in
-   hints at it, with a new nonce, only when that flow was started from the tab as its continuation
-   (`?pending=1`, same-origin, recorded in the flow; not a `next` value). The page says how long ago it was
-   started. Sign-out ends it, and any flow in progress (review r21).
+   browser. It is bound to the tab that came back from the provider, in two halves (reviews r22, r23):
+   * The **claim ticket** is what a URL carries. The callback puts it in the fragment. It is one-time: the page
+     removes it from the URL and spends it as it loads (`POST /api/v1/auth/ext/pending/claim`), and it lives
+     2 minutes. A URL from the browser's history, copied or planted, carries a spent or expired ticket.
+   * The **tab nonce** is what the ticket buys. It is never in a URL, is kept in that tab's `sessionStorage`,
+     and may be sent again (the tab reloads). Showing, adding or creating the identity needs it. Without it,
+     every state answers the same 404.
+
+   Another sign-in hints at it, with a new ticket (the old nonce ends), only when that flow was started from
+   the tab as its continuation (`?pending=1`, same-origin, recorded in the flow; not a `next` value), or, for
+   a method that is not a provider (passkey, zafu), when the request carries the tab nonce. Any other sign-in
+   in this browser ends it. The page says how long ago it was started. Sign-out ends it, and any flow in
+   progress (review r21).
+
+   What is left, within the same browser and the identity's 10 minutes:
+   * a tab left open on the create-or-link screen or the account page's prompt;
+   * that tab brought back by a session restore or Ctrl+Shift+T, which restores its `sessionStorage`;
+   * an attacker who stops her own page before its script claims the ticket, then plants the unclaimed ticket
+     within 2 minutes.
 5. **No retained authority:** the provider's access/refresh tokens are dropped as soon as the identity is read;
    the requested scopes are the minimum (`openid profile` on Hugging Face; no scopes on GitHub, which still
    allows `GET /user`).

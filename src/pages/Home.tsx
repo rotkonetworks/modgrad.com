@@ -24,14 +24,13 @@ export default function Home() {
               </h1>
               <p class="mt-6 text-[1.14rem] text-dim max-w-[44ch] leading-relaxed">{hero.sub}</p>
               <div class="mt-8 flex flex-wrap gap-3">
-                <a href="#quickstart" class="btn btn-primary">{hero.primary}</a>
+                <a href={hero.primaryHref} rel="external" class="btn btn-primary">{hero.primary} ↗</a>
                 <a href={appUrl} rel="external" class="btn btn-ghost">{hero.secondary} ↗</a>
               </div>
             </div>
 
             <div id="quickstart" class="min-w-0 flex flex-col gap-3 scroll-mt-24">
               <p class="text-[.86rem] text-mute">{hero.stepGet}</p>
-              <CopyCode text={hero.get} label="command that creates a project" />
               <p class="text-[.86rem] text-mute mt-2">{hero.stepRun}</p>
               <CopyCode text={hero.run} label="environment for the wandb package" />
               <p class="text-[.86rem] text-mute mt-1">{hero.note}</p>

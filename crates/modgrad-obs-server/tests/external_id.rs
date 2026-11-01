@@ -1,0 +1,535 @@
+//! Sign in with Hugging Face / GitHub through the app, the broker and a fake provider: every
+//! invariant of docs/design/obs-external-identity.md §4, one test each.
+
+mod common;
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{HeaderMap, Request, StatusCode};
+use common::fake_idp::{self, Fake, approve};
+use modgrad_obs_server::auth::{Auth, AuthConfig, Issuer, PortalConfig};
+use modgrad_obs_server::broker::{self, UidSet};
+use modgrad_obs_server::http::{AppState, router};
+use modgrad_obs_server::idp::Idp;
+use modgrad_obs_server::mail::MemoryMailer;
+use modgrad_obs_server::{IngestConfig, open};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+const ORIGIN: &str = "https://app.example.test";
+
+struct T {
+    app: Router,
+    auth: Auth,
+    mail: MemoryMailer,
+    fake: Fake,
+    root: std::path::PathBuf,
+    _broker: tokio::task::JoinHandle<()>,
+}
+
+fn tmp(tag: &str) -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let d = std::env::temp_dir().join(format!("obs-ext-{tag}-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+/// `configure`: the broker's provider config (None = no broker at all).
+async fn setup(tag: &str, portal: PortalConfig, configure: Option<&dyn Fn(&mut modgrad_obs_server::idp::Config)>) -> T {
+    let fake = fake_idp::start().await;
+    let root = tmp(tag);
+    let (ingest, read) = open(&root, IngestConfig::default()).unwrap();
+    std::fs::write(root.join("dashboard.html"), "<html>dash</html>").unwrap();
+    let auth = Auth::open(&root, AuthConfig::default()).unwrap().with_portal(portal);
+    let mail = MemoryMailer::default();
+    let mut st = AppState::new(ingest, read, Some(root.clone()), auth.clone()).with_boards(root.join("boards")).with_mailer(Arc::new(mail.clone())).with_public_url(ORIGIN.into());
+    let sock = root.join("broker.sock");
+    let mut handle = tokio::spawn(async {});
+    if let Some(c) = configure {
+        let mut cfg = fake.idp_config();
+        c(&mut cfg);
+        let l = broker::bind(&sock).unwrap();
+        handle = tokio::spawn(broker::serve(l, UidSet::current(), Arc::new(Idp::new(cfg))));
+        st = st.with_idp_broker(sock.clone(), unsafe { libc::geteuid() });
+    }
+    T { app: router(st), auth, mail, fake, root, _broker: handle }
+}
+
+async fn app(tag: &str) -> T {
+    setup(tag, PortalConfig::default(), Some(&|_| {})).await
+}
+
+#[derive(Default, Clone)]
+struct R<'a> {
+    session: Option<&'a str>,
+    flow: Option<&'a str>,
+    fetch_site: Option<&'a str>,
+}
+
+struct Out {
+    status: StatusCode,
+    h: HeaderMap,
+    body: String,
+}
+
+impl Out {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or(Value::Null)
+    }
+    fn location(&self) -> String {
+        self.h.get("location").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default()
+    }
+    /// The value of a cookie this response sets (None if it does not set it; "" if it clears it).
+    fn set(&self, name: &str) -> Option<String> {
+        self.h.get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()).find_map(|c| c.strip_prefix(&format!("{name}=")).map(|r| r.split(';').next().unwrap().to_string()))
+    }
+    fn raw_cookie(&self, name: &str) -> String {
+        self.h.get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()).find(|c| c.starts_with(&format!("{name}="))).unwrap_or_default().to_string()
+    }
+}
+
+async fn call(t: &T, method: &str, uri: &str, r: R<'_>, body: Value) -> Out {
+    let mut b = Request::builder().method(method).uri(uri).header("host", "app.example.test");
+    if method != "GET" {
+        b = b.header("origin", ORIGIN);
+    }
+    let mut cookies = vec![];
+    if let Some(s) = r.session {
+        cookies.push(format!("mg_session={s}"));
+    }
+    if let Some(f) = r.flow {
+        cookies.push(format!("__Host-mg_ext={f}"));
+    }
+    if !cookies.is_empty() {
+        b = b.header("cookie", cookies.join("; "));
+    }
+    if let Some(s) = r.fetch_site {
+        b = b.header("sec-fetch-site", s);
+    }
+    let body = if body.is_null() { Body::empty() } else { Body::from(body.to_string()) };
+    let resp = t.app.clone().oneshot(b.body(body).unwrap()).await.unwrap();
+    let (status, h) = (resp.status(), resp.headers().clone());
+    Out { status, h, body: String::from_utf8_lossy(&to_bytes(resp.into_body(), 1 << 22).await.unwrap()).into() }
+}
+
+fn q(loc: &str) -> std::collections::HashMap<String, String> {
+    fake_idp::parse_pairs(loc.split_once('?').map_or("", |x| x.1))
+}
+
+/// Start a flow and let the (fake) provider approve it: (flow cookie, the callback query).
+async fn flow(t: &T, slug: &str, next: &str, r: R<'_>) -> (String, String) {
+    let s = call(t, "GET", &format!("/auth/ext/{slug}/start{next}"), r, Value::Null).await;
+    assert_eq!(s.status, StatusCode::SEE_OTHER, "{}", s.body);
+    let cookie = s.set("__Host-mg_ext").expect("a flow cookie");
+    let url = s.location();
+    let back = tokio::task::spawn_blocking(move || approve(&url)).await.unwrap();
+    let mut query = format!("code={}&state={}", back["code"], back["state"]);
+    if let Some(i) = back.get("iss") {
+        query += &format!("&iss={i}");
+    }
+    (cookie, query)
+}
+
+async fn cb(t: &T, slug: &str, query: &str, r: R<'_>) -> Out {
+    call(t, "GET", &format!("/auth/ext/{slug}/callback?{query}"), r, Value::Null).await
+}
+
+/// Sign in by an emailed link; (cookie, account id).
+async fn email_session(t: &T, address: &str, cookie: Option<&str>) -> (String, String) {
+    let n = t.mail.0.lock().unwrap().len();
+    let r = call(t, "POST", "/api/v1/auth/email", R { session: cookie, ..Default::default() }, json!({ "email": address })).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    let m = loop {
+        if let Some(m) = t.mail.0.lock().unwrap().get(n).cloned() {
+            break m;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let at = m.body.find("#email=").unwrap() + 7;
+    let token = m.body[at..].split_whitespace().next().unwrap().to_string();
+    let r = call(t, "POST", "/api/v1/auth/email/consume", R { session: cookie, ..Default::default() }, json!({ "token": token })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    (r.set("mg_session").or(cookie.map(String::from)).unwrap(), r.json()["account"]["id"].as_str().unwrap().to_string())
+}
+
+fn hf_cred(sub: &str) -> modgrad_obs_server::auth::CredKind {
+    modgrad_obs_server::auth::CredKind::External { issuer: Issuer::HuggingFace, subject: sub.into(), display: None }
+}
+
+/// "I have no account, the provider says who I am, I choose to create one": the session cookie.
+async fn sign_up_with_hf(t: &T) -> (String, String) {
+    let (f, query) = flow(t, "hf", "", R::default()).await;
+    let c = cb(t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(c.location().ends_with("#view=login&ext=pending"), "{}", c.location());
+    let pf = c.set("__Host-mg_ext").unwrap();
+    let r = call(t, "POST", "/api/v1/auth/ext/create", R { flow: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    (r.set("mg_session").unwrap(), r.json()["account"]["id"].as_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn providers_without_a_secret_or_a_broker_are_not_offered() {
+    // no broker: nothing in /auth/methods, routes 404
+    let t = setup("none", PortalConfig::default(), None).await;
+    let m = call(&t, "GET", "/api/v1/auth/methods", R::default(), Value::Null).await;
+    assert_eq!(m.json()["external"], json!([]));
+    assert_eq!(call(&t, "GET", "/auth/ext/hf/start", R::default(), Value::Null).await.status, StatusCode::NOT_FOUND);
+    // a broker with only Hugging Face's secret: GitHub is absent and its routes answer 404
+    let t = setup("hfonly", PortalConfig::default(), Some(&|c| c.github = None)).await;
+    let m = call(&t, "GET", "/api/v1/auth/methods", R::default(), Value::Null).await;
+    assert_eq!(m.json()["external"], json!([{ "id": "hf", "title": "Hugging Face" }]));
+    assert_eq!(call(&t, "GET", "/auth/ext/github/start", R::default(), Value::Null).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(call(&t, "GET", "/auth/ext/github/callback?code=x&state=y", R::default(), Value::Null).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(call(&t, "GET", "/auth/ext/nope/start", R::default(), Value::Null).await.status, StatusCode::NOT_FOUND);
+    // a broker that is down reads as none
+    let t = setup("down", PortalConfig::default(), Some(&|_| {})).await;
+    t._broker.abort();
+    let _ = std::fs::remove_file(t.root.join("broker.sock"));
+    let m = call(&t, "GET", "/api/v1/auth/methods", R::default(), Value::Null).await;
+    assert_eq!(m.json()["external"], json!([]));
+}
+
+#[tokio::test]
+async fn start_binds_the_flow_to_a_host_cookie_and_the_exact_callback() {
+    let t = app("start").await;
+    let s = call(&t, "GET", "/auth/ext/hf/start", R::default(), Value::Null).await;
+    assert_eq!(s.status, StatusCode::SEE_OTHER);
+    let c = s.raw_cookie("__Host-mg_ext");
+    for want in ["Secure", "Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=600"] {
+        assert!(c.contains(want), "{want} in {c}");
+    }
+    assert!(!c.to_lowercase().contains("domain"), "{c}");
+    let loc = s.location();
+    assert!(loc.starts_with(&t.fake.base), "{loc}");
+    let a = q(&loc);
+    assert_eq!(a["redirect_uri"], "https://app.example.test/auth/ext/hf/callback");
+    assert_eq!((a["scope"].as_str(), a["code_challenge_method"].as_str()), ("openid profile", "S256"));
+    // neither the state nor the verifier are in the cookie: it is an id for server-side state
+    assert!(!c.contains(&a["state"]) && !c.contains(&a["nonce"]));
+    let g = call(&t, "GET", "/auth/ext/github/start", R::default(), Value::Null).await;
+    assert_eq!(q(&g.location())["redirect_uri"], "https://app.example.test/auth/ext/github/callback");
+    assert!(!q(&g.location()).contains_key("scope"));
+}
+
+#[tokio::test]
+async fn an_unknown_identity_makes_no_account_until_create_is_chosen() {
+    let t = app("create").await;
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert_eq!(c.status, StatusCode::SEE_OTHER);
+    assert_eq!(c.location(), "https://app.example.test/#view=login&ext=pending");
+    assert!(c.set("mg_session").is_none(), "no session yet");
+    assert!(!t.auth.cred_registered(&hf_cred("hf-sub-1")), "nothing was created");
+    // the flow cookie is replaced by one for the pending identity; the old id is spent
+    let pf = c.set("__Host-mg_ext").unwrap();
+    assert_ne!(pf, f);
+    // what the screen may show: the provider and the display name, nothing else
+    let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { flow: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(p.json(), json!({ "issuer": "huggingface", "title": "Hugging Face", "display": "alice", "signed_in": false }));
+    // cross-site POSTs are refused
+    let x = call(&t, "POST", "/api/v1/auth/ext/create", R { flow: Some(&pf), fetch_site: Some("cross-site"), ..Default::default() }, Value::Null).await;
+    assert_eq!(x.status, StatusCode::FORBIDDEN);
+    assert!(!t.auth.cred_registered(&hf_cred("hf-sub-1")));
+    // create
+    let r = call(&t, "POST", "/api/v1/auth/ext/create", R { flow: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.json()["created"], true);
+    let session = r.set("mg_session").unwrap();
+    assert!(t.auth.cred_registered(&hf_cred("hf-sub-1")));
+    // single use: the pending identity is gone
+    let again = call(&t, "POST", "/api/v1/auth/ext/create", R { flow: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(again.status, StatusCode::GONE);
+    let me = call(&t, "GET", "/api/v1/me", R { session: Some(&session), ..Default::default() }, Value::Null).await.json();
+    assert_eq!((me["creds"][0]["kind"].as_str(), me["creds"][0]["label"].as_str(), me["creds"][0]["issuer"].as_str()), (Some("huggingface"), Some("alice"), Some("huggingface")));
+}
+
+#[tokio::test]
+async fn a_known_identity_signs_in_and_email_never_matches() {
+    let t = app("known").await;
+    // an account that owns the email the provider will report
+    let (_, email_acct) = email_session(&t, "alice@example.org", None).await;
+    let (_, hf_acct) = sign_up_with_hf(&t).await;
+    assert_ne!(email_acct, hf_acct, "the same email address on the provider did not merge the accounts");
+    // a second sign-in: straight in, to the allow-listed place, no new account
+    let (f, query) = flow(&t, "hf", "?next=account", R::default()).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert_eq!(c.location(), "https://app.example.test/#view=account");
+    let s = c.set("mg_session").expect("signed in");
+    assert_eq!(call(&t, "GET", "/api/v1/me", R { session: Some(&s), ..Default::default() }, Value::Null).await.json()["account"]["id"], hf_acct);
+    assert_eq!(c.set("__Host-mg_ext").as_deref(), Some(""), "the flow cookie is cleared");
+    // renamed on the provider: still the same account, the display name follows
+    t.fake.set(|k| k.hf_name = "alice2".into());
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    let s = c.set("mg_session").unwrap();
+    let me = call(&t, "GET", "/api/v1/me", R { session: Some(&s), ..Default::default() }, Value::Null).await.json();
+    assert_eq!((me["account"]["id"].clone(), me["creds"][0]["label"].clone()), (json!(hf_acct), json!("alice2")));
+    // a different subject with the same email and name is a different, unknown identity
+    t.fake.set(|k| k.hf_sub = "hf-sub-2".into());
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(c.set("mg_session").is_none() && c.location().ends_with("ext=pending"));
+}
+
+#[tokio::test]
+async fn state_is_checked_and_a_flow_is_single_use() {
+    let t = app("state").await;
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let bad = query.replace("state=", "state=x");
+    let c = cb(&t, "hf", &bad, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(c.location().ends_with("ext_error=ext_failed"), "{}", c.location());
+    // the flow is spent even by a bad state: the right one no longer works
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(c.location().ends_with("ext_error=ext_expired"), "{}", c.location());
+    // replay of a good callback
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let ok = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(ok.location().ends_with("ext=pending"));
+    let replay = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(replay.location().ends_with("ext_error=ext_expired"));
+    // no cookie at all (a callback opened in another browser)
+    let (_f, query) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "hf", &query, R::default()).await;
+    assert!(c.location().ends_with("ext_error=ext_expired"));
+    // the provider's own refusal
+    t.fake.set(|k| k.deny = true);
+    let (f, query) = {
+        let s = call(&t, "GET", "/auth/ext/hf/start", R::default(), Value::Null).await;
+        let url = s.location();
+        let back = tokio::task::spawn_blocking(move || approve(&url)).await.unwrap();
+        (s.set("__Host-mg_ext").unwrap(), format!("error={}&state={}", back["error"], back["state"]))
+    };
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(c.location().ends_with("ext_error=ext_denied"));
+    assert!(!t.auth.cred_registered(&hf_cred("hf-sub-1")));
+}
+
+#[tokio::test]
+async fn a_callback_for_another_provider_does_not_complete_the_flow() {
+    let t = app("xprov").await;
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "github", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(c.location().ends_with("ext_error=ext_failed"), "{}", c.location());
+    assert!(!t.auth.cred_registered(&hf_cred("hf-sub-1")));
+    // and the flow is spent
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(c.location().ends_with("ext_error=ext_expired"));
+}
+
+#[tokio::test]
+async fn mix_up_a_wrong_iss_is_refused() {
+    let t = app("mixup").await;
+    t.fake.set(|k| k.send_iss = Some("https://evil.example".into()));
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    assert!(query.contains("iss="));
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(c.location().ends_with("ext_error=ext_failed"), "{}", c.location());
+    // the right iss is accepted
+    let base = t.fake.base.clone();
+    t.fake.set(|k| k.send_iss = Some(base));
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(c.location().ends_with("ext=pending"), "{}", c.location());
+}
+
+#[tokio::test]
+async fn nonce_and_signature_failures_create_nothing() {
+    let t = app("nonce").await;
+    let tweaks: [fn(&mut fake_idp::Knobs); 4] = [|k| k.token_nonce = Some("other".into()), |k| k.wrong_key = true, |k| k.token_exp_offset = -3600, |k| k.token_aud = Some("not-us".into())];
+    for tweak in tweaks {
+        t.fake.set(|k| *k = Default::default());
+        t.fake.set(tweak);
+        let (f, query) = flow(&t, "hf", "", R::default()).await;
+        let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+        assert!(c.location().ends_with("ext_error=ext_failed"), "{}", c.location());
+        assert!(c.set("__Host-mg_ext").as_deref() == Some("") && c.set("mg_session").is_none());
+    }
+    assert!(!t.auth.cred_registered(&hf_cred("hf-sub-1")));
+}
+
+#[tokio::test]
+async fn the_flow_expires_after_its_lifetime() {
+    // the default is the design's 10 minutes
+    assert_eq!(PortalConfig::default().ext_ttl, 600.0);
+    let t = setup("ttl", PortalConfig { ext_ttl: 1.0, ..Default::default() }, Some(&|_| {})).await;
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(c.location().ends_with("ext_error=ext_expired"), "{}", c.location());
+    // a pending identity expires too
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = c.set("__Host-mg_ext").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    let r = call(&t, "POST", "/api/v1/auth/ext/create", R { flow: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn the_destination_is_from_a_fixed_list() {
+    let t = app("dest").await;
+    for next in ["?next=https://evil.example/", "?next=//evil.example", "?next=%2F%2Fevil.example", "?next=javascript:alert(1)", "?next=board:../../x", "?next=board:notanon", "?next=account%0d%0aSet-Cookie:x=y"] {
+        let (_, _) = (0, 0);
+        let (f, query) = flow(&t, "hf", next, R::default()).await;
+        let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+        let loc = c.location();
+        assert!(loc.starts_with("https://app.example.test/#view="), "{next}: {loc}");
+        assert!(!loc.contains("evil") && !loc.contains('\r'), "{loc}");
+    }
+    // the one with a project: a valid anonymous name only
+    let (_, acct) = sign_up_with_hf(&t).await;
+    let (f, query) = flow(&t, "hf", "?next=board:anon-k3j9x2", R::default()).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert_eq!(c.location(), "https://app.example.test/#project=anon-k3j9x2&claim=1");
+    assert!(!acct.is_empty());
+}
+
+#[tokio::test]
+async fn linking_takes_a_fresh_session_an_explicit_confirm_and_leaves_a_notice() {
+    let t = app("link").await;
+    let (s, acct) = email_session(&t, "me@example.org", None).await;
+    // a signed-in session starts the flow
+    let (f, query) = flow(&t, "hf", "?next=account", R { session: Some(&s), ..Default::default() }).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
+    assert_eq!(c.location(), "https://app.example.test/#view=account&ext=pending", "nothing is linked by the callback alone");
+    assert!(!t.auth.cred_registered(&hf_cred("hf-sub-1")));
+    let pf = c.set("__Host-mg_ext").unwrap();
+    assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { flow: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await.json()["signed_in"], true);
+    // create is for a signed-out browser only
+    let r = call(&t, "POST", "/api/v1/auth/ext/create", R { flow: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    // a session that has not proven a credential in the last 10 minutes may not link
+    t.auth.backdate_session(&s, modgrad_obs_server::account::REAUTH_SECS + 5.0);
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { flow: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!((r.status, r.json()["code"].clone()), (StatusCode::FORBIDDEN, json!("reauth")));
+    assert!(!t.auth.cred_registered(&hf_cred("hf-sub-1")));
+    // sign in again with a method the account has (fresh), then confirm: the pending identity waited
+    let (s, _) = email_session(&t, "me@example.org", Some(&s)).await;
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { flow: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!((r.json()["linked"].clone(), r.json()["account"]["id"].clone()), (json!(true), json!(acct)));
+    assert_eq!(t.auth.holder_of(&hf_cred("hf-sub-1")).as_deref(), Some(acct.as_str()));
+    // the notice: in the app (for accounts without email) and by mail
+    let me = call(&t, "GET", "/api/v1/me", R { session: Some(&s), ..Default::default() }, Value::Null).await.json();
+    assert!(me["notices"][0]["text"].as_str().unwrap().contains("added to this account: a Hugging Face login"), "{}", me["notices"]);
+    let mut mails = 0;
+    for _ in 0..100 {
+        mails = t.mail.0.lock().unwrap().iter().filter(|m| m.subject.contains("added to your modgrad account")).count();
+        if mails > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(mails, 1);
+    // the pending identity is spent
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { flow: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn sign_in_another_way_then_add_it() {
+    // the create-or-link screen's second choice: nothing linked until an existing method is proven
+    let t = app("another").await;
+    let (_, acct) = email_session(&t, "me@example.org", None).await;
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = c.set("__Host-mg_ext").unwrap();
+    let (s, _) = email_session(&t, "me@example.org", None).await;
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { flow: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(t.auth.holder_of(&hf_cred("hf-sub-1")).as_deref(), Some(acct.as_str()));
+    // not signed in: link is refused and keeps the pending identity
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    t.fake.set(|k| k.hf_sub = "hf-sub-9".into());
+    let _ = (f, query);
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = c.set("__Host-mg_ext").unwrap();
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { flow: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&t, "GET", "/api/v1/auth/ext/pending", R { flow: Some(&pf), ..Default::default() }, Value::Null).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_identity_held_by_another_account_is_not_moved() {
+    let t = app("taken").await;
+    let (_, a) = sign_up_with_hf(&t).await;
+    let (s, b) = email_session(&t, "b@example.org", None).await;
+    assert_ne!(a, b);
+    let (f, query) = flow(&t, "hf", "", R { session: Some(&s), ..Default::default() }).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
+    assert!(c.location().ends_with("ext_error=ext_taken"), "{}", c.location());
+    assert_eq!(t.auth.holder_of(&hf_cred("hf-sub-1")).as_deref(), Some(a.as_str()));
+    // a flow begun signed out does not finish into a session that appeared meanwhile
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
+    assert!(c.location().ends_with("ext_error=ext_other_session"), "{}", c.location());
+}
+
+#[tokio::test]
+async fn account_creation_counts_against_the_existing_limits() {
+    let t = app("limits").await;
+    // five new accounts per address per hour (ACCOUNTS_PER_IP)
+    for i in 0..5 {
+        t.fake.set(|k| k.hf_sub = format!("limit-{i}"));
+        let (f, query) = flow(&t, "hf", "", R::default()).await;
+        let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+        let pf = c.set("__Host-mg_ext").unwrap();
+        let r = call(&t, "POST", "/api/v1/auth/ext/create", R { flow: Some(&pf), ..Default::default() }, Value::Null).await;
+        assert_eq!(r.status, StatusCode::OK, "{i}: {}", r.body);
+    }
+    t.fake.set(|k| k.hf_sub = "limit-5".into());
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = c.set("__Host-mg_ext").unwrap();
+    let r = call(&t, "POST", "/api/v1/auth/ext/create", R { flow: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert!(!t.auth.cred_registered(&hf_cred("limit-5")));
+    // known identities still sign in (no account is made)
+    t.fake.set(|k| k.hf_sub = "limit-0".into());
+    let (f, query) = flow(&t, "hf", "", R::default()).await;
+    let c = cb(&t, "hf", &query, R { flow: Some(&f), ..Default::default() }).await;
+    assert!(c.set("mg_session").is_some());
+}
+
+#[tokio::test]
+async fn github_works_the_same_way_with_the_numeric_id() {
+    let t = app("gh").await;
+    let (f, query) = flow(&t, "github", "", R::default()).await;
+    let c = cb(&t, "github", &query, R { flow: Some(&f), ..Default::default() }).await;
+    let pf = c.set("__Host-mg_ext").unwrap();
+    let p = call(&t, "GET", "/api/v1/auth/ext/pending", R { flow: Some(&pf), ..Default::default() }, Value::Null).await.json();
+    assert_eq!((p["issuer"].clone(), p["display"].clone()), (json!("github"), json!("alice-gh")));
+    let r = call(&t, "POST", "/api/v1/auth/ext/create", R { flow: Some(&pf), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(t.auth.cred_registered(&modgrad_obs_server::auth::CredKind::External { issuer: Issuer::GitHub, subject: "4242".into(), display: None }));
+}
+
+#[tokio::test]
+async fn no_provider_token_or_email_reaches_the_store() {
+    let t = app("store").await;
+    let (s, acct) = sign_up_with_hf(&t).await;
+    // a second round-trip, and a GitHub one linked to the same account
+    let (f, query) = flow(&t, "github", "", R { session: Some(&s), ..Default::default() }).await;
+    let c = cb(&t, "github", &query, R { flow: Some(&f), session: Some(&s), ..Default::default() }).await;
+    let pf = c.set("__Host-mg_ext").unwrap();
+    let r = call(&t, "POST", "/api/v1/auth/ext/link", R { flow: Some(&pf), session: Some(&s), ..Default::default() }, Value::Null).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(t.auth.account(&acct).unwrap().creds.len() == 2);
+    // every file the store wrote (database, WAL)
+    let mut text = String::new();
+    for e in std::fs::read_dir(&t.root).unwrap().flatten() {
+        if e.path().is_file() {
+            text.push_str(&String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()));
+        }
+    }
+    assert!(text.contains("hf-sub-1") && text.contains("4242"), "the identities are stored");
+    let secrets = t.fake.seen.lock().unwrap().secrets.clone();
+    assert!(secrets.len() >= 6, "the fake issued codes, access tokens, refresh and ID tokens: {}", secrets.len());
+    for sec in secrets {
+        assert!(!text.contains(&sec), "{sec} is in the store");
+    }
+    for other in ["alice@example.org", "private@example.org", "hf-client-secret", "gh-client-secret"] {
+        assert!(!text.contains(other), "{other} is in the store");
+    }
+}

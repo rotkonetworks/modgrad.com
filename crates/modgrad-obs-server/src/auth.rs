@@ -119,13 +119,16 @@ pub struct PortalConfig {
     /// Sign-in emails: (at most, per window) per address and per client IP.
     pub email_per_address: (usize, f64),
     pub email_per_ip: (usize, f64),
+    /// An external-identity flow, and an identity waiting for "create" or "link", live this long
+    /// (design obs-external-identity §4.2; 10 minutes).
+    pub ext_ttl: f64,
     /// Outstanding challenges kept in memory; beyond this new ones are refused.
     pub max_challenges: usize,
 }
 
 impl Default for PortalConfig {
     fn default() -> Self {
-        PortalConfig { session_days: 30.0, seen_every: 600.0, email_ttl: 900.0, ssh_ttl: 600.0, challenge_ttl: 300.0, email_per_address: (3, 900.0), email_per_ip: (10, 3600.0), max_challenges: 100_000 }
+        PortalConfig { session_days: 30.0, seen_every: 600.0, email_ttl: 900.0, ssh_ttl: 600.0, challenge_ttl: 300.0, email_per_address: (3, 900.0), email_per_ip: (10, 3600.0), ext_ttl: crate::extid::FLOW_TTL, max_challenges: 100_000 }
     }
 }
 
@@ -720,6 +723,18 @@ impl Auth {
             "released_handles": db.released_handles,
         });
         meta.save(&v)
+    }
+
+    /// Make a session look `secs` older, so a test can cross the re-sign-in window
+    /// ([`crate::account::REAUTH_SECS`]) without waiting for it.
+    #[doc(hidden)]
+    pub fn backdate_session(&self, cookie: &str, secs: f64) {
+        if let Some(s) = self.db.write().unwrap().sessions.get_mut(&hash(cookie)) {
+            s.created -= secs;
+            if let Some(p) = &mut s.proven {
+                *p -= secs;
+            }
+        }
     }
 
     /// Provision a (non-expiring) project token; returns the plaintext.

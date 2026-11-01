@@ -63,3 +63,36 @@ pub struct ExtPending {
 
 /// Why a callback failed, as a closed set of codes for the fragment (never free text).
 pub const ERR_CODES: &[&str] = &["ext_denied", "ext_failed", "ext_expired", "ext_taken", "ext_reauth", "ext_limit", "ext_other_session"];
+
+/// The app's handle on the broker: which providers it serves (asked once a minute at most, so
+/// `/auth/methods` never waits on it per request) and the client to call it with.
+#[derive(Clone)]
+pub struct ExtIdp {
+    pub client: crate::broker::Client,
+    cache: std::sync::Arc<std::sync::Mutex<(Option<std::time::Instant>, Vec<Issuer>)>>,
+}
+
+impl ExtIdp {
+    pub fn new(client: crate::broker::Client) -> ExtIdp {
+        ExtIdp { client, cache: Default::default() }
+    }
+    /// The providers the broker has a secret for. A broker that is down reads as none, for 10 s.
+    pub async fn providers(&self) -> Vec<Issuer> {
+        {
+            let g = self.cache.lock().unwrap();
+            if let Some(at) = g.0 && at.elapsed() < std::time::Duration::from_secs(if g.1.is_empty() { 10 } else { 60 }) {
+                return g.1.clone();
+            }
+        }
+        let list = match tokio::time::timeout(std::time::Duration::from_secs(3), self.client.providers()).await {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => {
+                tracing::debug!("identity broker: {e}");
+                vec![]
+            }
+            Err(_) => vec![],
+        };
+        *self.cache.lock().unwrap() = (Some(std::time::Instant::now()), list.clone());
+        list
+    }
+}

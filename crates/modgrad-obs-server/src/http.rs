@@ -76,6 +76,12 @@ impl AppState {
         self.portal.ssh_login = Some(command);
         self
     }
+    /// Offer sign-in with Hugging Face / GitHub through the identity broker on this unix socket
+    /// (docs/design/obs-external-identity.md §5); `broker_uid` is the UID it must run as.
+    pub fn with_idp_broker(mut self, socket: PathBuf, broker_uid: u32) -> AppState {
+        self.portal.ext = Some(crate::extid::ExtIdp::new(crate::broker::Client::new(socket, broker_uid)));
+        self
+    }
     /// Refuse (401/403) a read of a private project the request does not cover.
     pub fn guard(&self, h: &HeaderMap, run_or_project: &str) -> Result<(), ApiError> {
         use crate::account::Access;
@@ -791,6 +797,7 @@ pub fn router(st: AppState) -> Router {
         .merge(crate::onboard::routes())
         .merge(crate::wandb::routes())
         .merge(crate::portal::routes(st.clone()))
+        .merge(crate::extroutes::routes())
         .route("/api/runs/:run/config", get(config))
         .route("/api/runs/:run/summary", get(summary))
         .route("/api/runs/:run/events", get(events))

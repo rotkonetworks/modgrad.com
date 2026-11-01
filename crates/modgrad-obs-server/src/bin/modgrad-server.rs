@@ -74,6 +74,7 @@ const USAGE: &str = "usage:
              [--ssh <tcp addr> [--ssh-idle <secs>] [--ssh-max-conns 256] [--ssh-max-per-key 8]]
              [--public-url <https://obs.example.org>]
              [--mail log | cmd:<path> | jmap] [--mail-from <addr>]
+             [--idp-broker-socket <path> [--idp-broker-uid <uid>]]
   modgrad-server token add <project> [--root <obs dir>] [--json]
 --dev accepts writes without a token (local use only). Logging: RUST_LOG=info.
 --quota-*: storage limits (default: none). An owned project counts against its owner's
@@ -91,11 +92,15 @@ const USAGE: &str = "usage:
 --ssh-host: the host[:port] the sign-in page prints for `ssh … login` (port default 22).
 --mail: how email sign-in links go out. log (default): not sent, logged at info level.
   cmd:<path>: the message on the stdin of `<path> -t -i` (sendmail, msmtp), From --mail-from.
+--idp-broker-socket: sign in with Hugging Face / GitHub through modgrad-idp-broker on this unix
+  socket (needs --public-url: the providers' callback URLs are fixed). --idp-broker-uid is the UID
+  the broker must run as (default: this process's own). A provider the broker has no secret for
+  is not offered. This process itself makes no outbound connection.
   jmap (built with --features jmap): env MODGRAD_JMAP_URL, MODGRAD_JMAP_USER, MODGRAD_JMAP_PASS.";
 /// flags that take a value, and flags that do not
 const VALUED: &[&str] = &[
     "--root", "--listen", "--static", "--anon-expiry-days", "--quota-account-mb", "--quota-anon-mb", "--quota-runs-per-project", "--anon-retention-days", "--min-free-gb", "--trust-proxy", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
-    "--ssh", "--ssh-idle", "--ssh-max-conns", "--ssh-max-per-key", "--ssh-host", "--public-url", "--mail", "--mail-from",
+    "--ssh", "--ssh-idle", "--ssh-max-conns", "--ssh-max-per-key", "--ssh-host", "--public-url", "--mail", "--mail-from", "--idp-broker-socket", "--idp-broker-uid",
 ];
 const SWITCHES: &[&str] = &["--no-static", "--dev", "--no-anon", "--mcp", "--h3-self-signed", "--json", "--retention-dry-run", "--quota-any-account"];
 
@@ -249,6 +254,15 @@ async fn main() {
     });
     eprintln!("modgrad-server: sign-in mail: {}", mailer.describe());
     state = state.with_mailer(mailer);
+    if let Some(sock) = flag("--idp-broker-socket") {
+        if public_url.is_none() {
+            eprintln!("modgrad-server: --idp-broker-socket needs --public-url (the provider callback URL must not come from the request)");
+            std::process::exit(2);
+        }
+        let uid = flag("--idp-broker-uid").map(|u| u.parse::<u32>().unwrap_or_else(|_| { eprintln!("modgrad-server: --idp-broker-uid must be a number"); std::process::exit(2) })).unwrap_or_else(|| unsafe { libc::geteuid() });
+        eprintln!("modgrad-server: external sign-in through the broker at {sock} (uid {uid})");
+        state = state.with_idp_broker(sock.into(), uid);
+    }
     #[cfg(feature = "ssh")]
     if let Some(cmd) = ssh_listener(&args, &root, &state, public_url.clone().unwrap_or_else(|| loopback_url(&lis))).await {
         state = state.with_ssh_login(cmd);

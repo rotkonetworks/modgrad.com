@@ -23,6 +23,7 @@ pub mod broker;
 pub mod idp;
 pub mod error;
 pub mod extid;
+pub mod extroutes;
 pub mod files;
 #[cfg(feature = "h3")]
 pub mod h3;

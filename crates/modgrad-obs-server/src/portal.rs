@@ -52,6 +52,8 @@ pub struct Portal {
     streams: Arc<Mutex<HashMap<String, usize>>>,
     /// E.g. `ssh -p 2222 modgrad.com login` or `ssh ssh.modgrad.com login`; None = no SSH door.
     pub ssh_login: Option<String>,
+    /// The identity broker (`--idp-broker-socket`); None = no external sign-in.
+    pub ext: Option<crate::extid::ExtIdp>,
 }
 
 /// New anonymous projects per client address per hour, and per hour in
@@ -184,7 +186,7 @@ impl Portal {
 
 impl Default for Portal {
     fn default() -> Self {
-        Portal { mailer: Arc::new(LogMailer), limits: Arc::default(), anon: Arc::default(), windows: Arc::default(), streams: Arc::default(), ssh_login: None }
+        Portal { mailer: Arc::new(LogMailer), limits: Arc::default(), anon: Arc::default(), windows: Arc::default(), streams: Arc::default(), ssh_login: None, ext: None }
     }
 }
 
@@ -237,7 +239,7 @@ pub struct PortalError {
     pub error: String,
 }
 
-fn perr(status: StatusCode, code: &'static str, error: impl Into<String>) -> PortalError {
+pub(crate) fn perr(status: StatusCode, code: &'static str, error: impl Into<String>) -> PortalError {
     PortalError { status, code, error: error.into() }
 }
 
@@ -256,20 +258,20 @@ impl IntoResponse for PortalError {
     }
 }
 
-type PResult = Result<Response, PortalError>;
+pub(crate) type PResult = Result<Response, PortalError>;
 
-fn signed_out() -> PortalError {
+pub(crate) fn signed_out() -> PortalError {
     perr(StatusCode::UNAUTHORIZED, "signed_out", "sign in first")
 }
 
-fn bad(m: impl Into<String>) -> PortalError {
+pub(crate) fn bad(m: impl Into<String>) -> PortalError {
     perr(StatusCode::BAD_REQUEST, "bad_request", m)
 }
 
 // ------------------------------------------------------------ origin, cookie
 
 /// `scheme://host[:port]` of a URL.
-fn origin_of(url: &str) -> String {
+pub(crate) fn origin_of(url: &str) -> String {
     match url.split_once("://") {
         Some((scheme, rest)) => format!("{scheme}://{}", rest.split('/').next().unwrap_or(rest)),
         None => url.trim_end_matches('/').to_string(),
@@ -307,7 +309,7 @@ fn secure(st: &AppState, h: &HeaderMap) -> bool {
 }
 
 /// The path of a URL (`/app` of `https://modgrad.com/app/`), `/` for none (`https://app.modgrad.com`).
-fn path_of(url: &str) -> String {
+pub(crate) fn path_of(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let path = rest.find('/').map_or("", |i| rest[i..].trim_end_matches('/'));
     if path.is_empty() { "/".into() } else { path.to_string() }
@@ -323,23 +325,23 @@ fn set_cookie(st: &AppState, h: &HeaderMap, value: &str, max_age: u64) -> Header
     HeaderValue::from_str(&s).expect("cookie is ascii")
 }
 
-fn session_cookie(st: &AppState, h: &HeaderMap, value: &str) -> HeaderValue {
+pub(crate) fn session_cookie(st: &AppState, h: &HeaderMap, value: &str) -> HeaderValue {
     set_cookie(st, h, value, (st.auth.portal.session_days * 86400.0) as u64)
 }
 
 /// The signed-in account and its cookie.
-fn session(st: &AppState, h: &HeaderMap) -> Option<(String, String)> {
+pub(crate) fn session(st: &AppState, h: &HeaderMap) -> Option<(String, String)> {
     let c = cookie(h)?;
     st.auth.session(&c).map(|a| (a, c))
 }
 
-fn need_session(st: &AppState, h: &HeaderMap) -> Result<(String, String), PortalError> {
+pub(crate) fn need_session(st: &AppState, h: &HeaderMap) -> Result<(String, String), PortalError> {
     session(st, h).ok_or_else(signed_out)
 }
 
 /// A session that proved a credential within [`crate::account::REAUTH_SECS`]:
 /// (account, the session's credential key).
-fn need_fresh(st: &AppState, h: &HeaderMap) -> Result<(String, Option<String>), PortalError> {
+pub(crate) fn need_fresh(st: &AppState, h: &HeaderMap) -> Result<(String, Option<String>), PortalError> {
     let (_, c) = need_session(st, h)?;
     match st.auth.session_state(&c) {
         Some((a, cred, true)) => Ok((a, cred)),
@@ -457,7 +459,7 @@ pub(crate) fn ip_key(ip: std::net::IpAddr) -> String {
 }
 
 /// The wider network of a client: IPv6 /48 (a site), IPv4 /24.
-fn client_net(peer: Option<SocketAddr>, h: &HeaderMap) -> String {
+pub(crate) fn client_net(peer: Option<SocketAddr>, h: &HeaderMap) -> String {
     match client_addr(peer, h).parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V6(v)) if v.to_ipv4_mapped().is_none() => {
             let s = v.segments();
@@ -493,7 +495,7 @@ pub const MAX_PORTAL_BODY: usize = 64 << 10;
 /// A portal body, parsed under [`crate::bounded::Limits::PORTAL`] (review r16: `parse_body` built a
 /// `Value` of any size, before the rate limit, on the tokenless sign-in routes). The routes that
 /// need a session check it before they call this; the rest are bounded by the limits alone.
-fn body(b: &Bytes) -> Result<Value, PortalError> {
+pub(crate) fn body(b: &Bytes) -> Result<Value, PortalError> {
     if b.len() > MAX_PORTAL_BODY {
         return Err(perr(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("the body is at most {} KiB", MAX_PORTAL_BODY >> 10)));
     }
@@ -521,22 +523,33 @@ fn unb64(s: &str, what: &str) -> Result<Vec<u8>, PortalError> {
     B64.decode(s.trim_end_matches('=')).or_else(|_| base64::engine::general_purpose::STANDARD.decode(s)).map_err(|_| bad(format!("{what} must be base64url")))
 }
 
-fn ua(h: &HeaderMap) -> String {
+pub(crate) fn ua(h: &HeaderMap) -> String {
     h.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string()
 }
 
-fn json_status(status: StatusCode, v: Value) -> Response {
+pub(crate) fn json_status(status: StatusCode, v: Value) -> Response {
     (status, axum::Json(v)).into_response()
 }
 
-/// After a proven credential: link or sign in, and start a session when
-/// there was none. `{account: {id, created}, linked, created}`.
-fn finish(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, current: Option<(String, String)>, kind: CredKind) -> PResult {
+/// What presenting a credential did: the account, whether the credential joined a signed-in
+/// account or made a new one, and the session cookie to set when there was no session.
+pub(crate) struct Finished {
+    pub account: String,
+    pub created_at: Option<f64>,
+    pub linked: bool,
+    pub created: bool,
+    pub cookie: Option<HeaderValue>,
+}
+
+/// After a proven credential: link or sign in, and start a session when there was none.
+/// `may_create` false = never make an account here (an external identity only creates on its own
+/// explicit choice, design §4.4).
+pub(crate) fn finish_core(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, current: Option<(String, String)>, kind: CredKind, allow_create: bool) -> Result<Finished, PortalError> {
     let (ip, net) = (client_ip(peer.map(|c| c.0), h), client_net(peer.map(|c| c.0), h));
     let now = modgrad_obs::now_unix();
     // new accounts (each gets a free tier) are metered per address and per network; no global
     // window, which one client could fill to close sign-up for everyone (reviews r6, r7)
-    let may_create = || st.portal.allow("account", &ip, ACCOUNTS_PER_IP, now) && st.portal.allow("account-net", &net, ACCOUNTS_PER_NET, now);
+    let may_create = || allow_create && st.portal.allow("account", &ip, ACCOUNTS_PER_IP, now) && st.portal.allow("account-net", &net, ACCOUNTS_PER_NET, now);
     // adding a sign-in method takes a recent sign-in, not just a (possibly stolen) cookie (review r7)
     let fresh = current.as_ref().is_some_and(|(_, c)| st.auth.session_state(c).is_some_and(|s| s.2));
     let SignIn { account, linked, created } = st.auth.sign_in_gated(current.as_ref().map(|(a, _)| a.as_str()), kind.clone(), &may_create, || fresh)?;
@@ -553,10 +566,22 @@ fn finish(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, c
     if linked && let Some(a) = &acct {
         cred_notice(st, h, a, &kind, true);
     }
-    let mut r = json_status(StatusCode::OK, json!({ "account": { "id": account, "created": acct.as_ref().map(|a| a.created) }, "linked": linked, "created": created }));
-    if current.is_none() {
+    let cookie = if current.is_none() {
         let c = st.auth.new_session_with(&account, &ua(h), Some(&kind))?;
-        r.headers_mut().insert(header::SET_COOKIE, session_cookie(st, h, &c));
+        Some(session_cookie(st, h, &c))
+    } else {
+        None
+    };
+    Ok(Finished { created_at: acct.as_ref().map(|a| a.created), account, linked, created, cookie })
+}
+
+/// [`finish_core`] as the JSON answer of the sign-in routes:
+/// `{account: {id, created}, linked, created}`.
+fn finish(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, current: Option<(String, String)>, kind: CredKind) -> PResult {
+    let f = finish_core(st, h, peer, current, kind, true)?;
+    let mut r = json_status(StatusCode::OK, json!({ "account": { "id": f.account, "created": f.created_at }, "linked": f.linked, "created": f.created }));
+    if let Some(c) = f.cookie {
+        r.headers_mut().insert(header::SET_COOKIE, c);
     }
     Ok(r)
 }
@@ -565,7 +590,7 @@ fn finish(st: &AppState, h: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, c
 /// removed, so a session in the wrong hands cannot quietly change them. A
 /// removed address is told too (removing the email first must not silence
 /// the rest: review r7). No user-chosen label goes in the mail.
-fn cred_notice(st: &AppState, h: &HeaderMap, a: &crate::auth::Account, changed: &CredKind, added: bool) {
+pub(crate) fn cred_notice(st: &AppState, h: &HeaderMap, a: &crate::auth::Account, changed: &CredKind, added: bool) {
     // the in-app list first: an account without an email address still sees the change (design §1.5)
     let word = if added { "added to" } else { "removed from" };
     let label = match changed {
@@ -618,11 +643,17 @@ fn me_summary(st: &AppState, account: &str) -> Value {
 
 async fn methods(AxState(st): AxState<AppState>, h: HeaderMap) -> Response {
     let me = session(&st, &h);
+    // the providers the broker can serve; not shown when it is absent or has no secret for one
+    let external: Vec<Value> = match &st.portal.ext {
+        Some(e) => e.providers().await.into_iter().map(|i| json!({ "id": i.slug(), "title": i.title() })).collect(),
+        None => vec![],
+    };
     let mut r = axum::Json(json!({
         "email": st.portal.mailer.delivers(),
         "zafu": true,
         "passkey": true,
         "ssh": st.portal.ssh_login.as_ref().map(|c| json!({ "command": c })),
+        "external": external,
         "account": me.as_ref().map(|(a, _)| me_summary(&st, a)),
     }))
     .into_response();
@@ -1189,6 +1220,9 @@ pub fn routes(st: AppState) -> Router<AppState> {
         .route("/api/v1/auth/passkey/register/verify", post(passkey_register_verify))
         .route("/api/v1/auth/passkey/login/options", post(passkey_login_options))
         .route("/api/v1/auth/passkey/login/verify", post(passkey_login_verify))
+        .route("/api/v1/auth/ext/pending", get(crate::extroutes::pending).delete(crate::extroutes::cancel))
+        .route("/api/v1/auth/ext/create", post(crate::extroutes::create))
+        .route("/api/v1/auth/ext/link", post(crate::extroutes::link))
         .route("/api/v1/me", get(me).delete(delete_me).patch(patch_me))
         .route("/api/v1/u/:handle", get(profile))
         .route("/api/v1/auth/link/peek", post(link_peek))

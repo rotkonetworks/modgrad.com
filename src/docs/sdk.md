@@ -91,7 +91,7 @@ CUDA installed. In the published workspace:
 | the library crates (`modgrad-ctm`, `modgrad-compute`, `modgrad-training`, ...) | none (CPU) | yes |
 | the root package `modgrad` (what a bare `cargo build` builds) | CUDA, loaded at run time | yes |
 | `isis-runtime` | ROCm | only with `--no-default-features` |
-| `isis` | ROCm | no: it pulls in `isis-runtime` with its defaults |
+| `isis` | ROCm, and CUDA (through `modgrad`) | no: it pulls in `isis-runtime` with its defaults |
 | `minictm`, `modgrad-debugger`, `lm_validate`, `qwen_chat` | ROCm, through `isis-runtime` | no: they have no feature that turns it off |
 | the whole workspace (`--workspace`) | all of the above | no, not even with `--no-default-features` |
 

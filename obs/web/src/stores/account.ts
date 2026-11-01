@@ -140,7 +140,7 @@ async function claimExt(): Promise<void> {
     const n = (await api.extClaim(t)).nonce;
     if (NONCE.test(n)) { tabNonce = n; ssSet(EXT_TAB_KEY, '1'); }
   } catch { /* spent, expired or not ours: nothing waits for this tab */ }
-  if (tabNonce && !portalView() && place() !== extLoadedAt) await interruptExt();
+  if (tabNonce && !holdsExt(portalView()) && place() !== extLoadedAt) await interruptExt();
 }
 const CLAIM_KEY = 'obs-claim-intent';
 /** the anonymous project the person is signing in to keep (survives the round trip to the provider in this tab) */

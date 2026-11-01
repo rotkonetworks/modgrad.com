@@ -137,7 +137,9 @@ fn renew_ticket(st: &AppState, id: &str, bound: &str) -> Result<String, bool> {
         if stale(st, p) {
             return Err(true);
         }
+        // the tab's nonce ends, and with it any token it was given that no start has spent
         p.tab = String::new();
+        p.cont = None;
         let (t, kept) = ticket(st).ok_or(false)?;
         p.ticket = Some(kept);
         p.fresh = Instant::now();

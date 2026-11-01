@@ -19,8 +19,8 @@ LoginView/AccountView). Nothing deployed; no live server, no real provider.
 
 ## Findings
 
-Fixes: 94ddc49 (server and tests), 8529dbe (web, browser script), this commit (design doc §4.4, deploy README
-checklist item 5, this file). Each finding ends with a **Fix** line naming what was done and its tests.
+Fixes: 94ddc49 (server and tests), 8529dbe (web, browser script), 578202a (design doc §4.4, deploy README
+checklist item 5, this file), and a follow-up commit after the self-check (below). Each finding ends with a **Fix** line naming what was done and its tests.
 
 | ID | Severity | Status | Title |
 |---|---|---|---|
@@ -102,7 +102,7 @@ hint. The entry survives her sign-in, unrenewed (harmless; the window ends it). 
   starts with one token: one wins) and sets `ExtPending.bound` to its hash; the flow records `continues =
   (pending id, hash)`. The callback treats the sign-in as the continuation only if the cookie's entry is still
   bound to that hash (peek, before `finish_core`); `renew_ticket` checks the binding again under the lock and
-  clears it (once), and if it no longer holds (a race with a newer continuation) the sign-in ends the login
+  clears it (once), together with any token the old nonce was given that no start spent (follow-up), and if it no longer holds (a race with a newer continuation) the sign-in ends the login
   like any other (`drop_pending`, cookie cleared). `pending=1`, a made-up, spent, expired or another login's
   token: a plain start, whose sign-in ends the waiting login (R23-01). This also closes the variant (a
   nonce-less continuation into another account no longer keeps the entry).
@@ -199,8 +199,9 @@ DELETE or new login replaces or clears it.
   `api.extCancel` sends the DELETE with `keepalive: true`, so every `interruptExt` (leave, reload, `pageshow`)
   survives a page reload that starts at the same moment.
 * Pre-claim gap: `takeEntry` records where the document loaded (`view|project|board|user`) synchronously, after
-  the ticket is out of the URL; when `claimExt`'s claim answers with a nonce while the page is on a non-portal
-  view other than that place, it runs `interruptExt()`. The board-landing continuation loads on its board and
+  the ticket is out of the URL; when `claimExt`'s claim answers with a nonce while the page is on a view other
+  than the sign-in, the account page or that place, it runs `interruptExt()` (the same views the leave rule
+  keeps, `holdsExt`; the first version used `portalView()`, which also kept a public profile; follow-up). The board-landing continuation loads on its board and
   claims there, so it keeps; login → account keeps.
 * Test: `scripts/obs_ext_browser.py leave`, new part "pre-claim": the page's claim response is held over CDP
   (`Fetch`, response stage), the tab moves to `#view=runs`, the claim is released: the claimed nonce is 404,
@@ -281,6 +282,11 @@ Done on `obs-merge` with the fix (94ddc49, 8529dbe), as a reviewer would; not a 
   `npm run build` (with `tsc --noEmit`) passes; `scripts/obs_ext_browser.py all` (`--disable-extensions`, fresh
   root and profile, ports 19410-19413): 129 checks, 0 failed (`tmp/r27fix-browser2.log`; the first run,
   `tmp/r27fix-browser1.log`, failed only `othertab` on the start limit, which led to its own address).
+
+Follow-up (after this self-check): the claim-time check used `portalView()`, so a move to a public profile
+before the claim answered was kept, while the leave rule (and §4.4) end it there; it now uses `holdsExt`. And a
+renewal clears an unspent continuation token along with the old nonce. Rerun after it: the server suite twice
+(`tmp/r27fix-test3.log`, `tmp/r27fix-test4.log`: 26 binaries, 276 passed, 0 failed, both runs), `npm run build`, `obs_ext_browser.py all` on a fresh root and profile (`tmp/r27fix-browser3.log`: 129 checks, 0 failed).
 
 Not done: the in-app reload race (C2) is not reproduced as a failure (it did not fail before); `keepalive` is
 checked by reading. A wall-clock step is not simulated (no clock seam). R27-03 and R27-05 are left as they were.

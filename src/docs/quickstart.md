@@ -25,9 +25,10 @@ The reply is JSON:
 
 - `token` writes to this project. Keep it like a password.
 - `board` is the project's dashboard. Anyone with the link can watch it.
-- `claim` holds a claim token for this project, which does not expire. Opening it
-  only shows instructions; it does not claim anything. Claiming a project you
-  started from the command line is coming to the account page (see
+- `claim` holds a claim token for this project, which does not expire while the
+  project exists. Opening it only shows instructions; it does not claim anything.
+  Claiming a project you started from the command line is coming to the account
+  page (see
   [claiming a project](/docs/projects#claiming-a-project)).
 
 To give the project a readable name, send one:

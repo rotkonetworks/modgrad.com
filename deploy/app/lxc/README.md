@@ -167,8 +167,9 @@ stop, not a note.
    * `__Host-mg_ext_pending` is set on the unknown-identity path and cleared after create or link.
    * In devtools, `Path=/` and `Secure`, with no `Domain`.
 5. **Fetch metadata**:
-   * "Sign in another way" and Confirm from the real SPA send `Sec-Fetch-Site: same-origin` on
-     `start?pending=1`, and the return asks to add the login.
+   * "Sign in another way" and Confirm from the real SPA first `POST /api/v1/auth/ext/pending/continue`
+     (200, `{token}`), then send `Sec-Fetch-Site: same-origin` on `start?pending=<token>`, and the return asks
+     to add the login. `start?pending=1` typed in another tab of the app signs in without asking (R27-01).
    * The same `start` URL pasted into the address bar while signed in is refused (r21).
 6. **Ticket hygiene**:
    * After the callback, the address bar shows no `n=`.

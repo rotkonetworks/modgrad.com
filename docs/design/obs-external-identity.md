@@ -102,21 +102,33 @@ pub enum CredKind { ..., External { issuer: Issuer, subject: String } }
    waiting login has ended too and which sign-in to start again (review r25, R25-04).
 
    A provider sign-in hints at it, with a new ticket (the old nonce ends), only when that flow was started
-   from the tab as its continuation (`?pending=1`, same-origin, recorded in the flow; not a `next` value). A
-   sign-in by another method (passkey, zafu) sent with the tab nonce is its continuation too, and the nonce
-   stays as it is. Any other sign-in in this browser ends it, including an email link, which opens in another
+   from the tab as its continuation (review r27, R27-01). A navigation cannot carry the nonce header, so the
+   tab first trades its nonce for a **continuation token** (`POST /api/v1/auth/ext/pending/continue`,
+   CSRF-checked, the nonce in the header; 410 `ext_stale` past the act window): one use, 1 minute
+   (`extid::CONT_TTL`, `PortalConfig::ext_cont_ttl`), kept on the pending identity, a newer one replacing an
+   unspent one. The page then navigates to `start?pending=<token>`. `start` (same-origin only) spends it and
+   records the pending identity and the token in the flow (not a `next` value), and binds the identity to
+   that flow; the callback hints, and renews the ticket, only for the flow it is bound to, once. Anything
+   else is a plain sign-in: `pending=1` (what r22-r26 took, from any page of the site in this browser, even
+   after the tab was closed), a spent, expired, made-up or another login's token. In a URL the token is
+   like the ticket: spent by the time the history holds it. A sign-in by another method (passkey, zafu) sent
+   with the tab nonce is its continuation too, and the nonce stays as it is. Any other sign-in in this
+   browser ends it, including an email link, which opens in another
    tab. Sign-out ends it, and any flow in progress (review r21).
 
    **The act window** (review r26). The pending identity must be created or added within **3 minutes**
    (`extid::ACT_TTL`, `PortalConfig::ext_act_ttl`) of the callback that made it. A continuation from its
-   tab (a provider flow with `pending=1`, or a passkey, zafu or email sign-in sent with the tab nonce)
+   tab (a provider flow started with its continuation token, or a passkey, zafu or email sign-in sent with
+   the tab nonce)
    starts the 3 minutes again, but only while they have not run out: after that, the continuation is a
    sign-in like any other and ends it, and a provider continuation comes back with
    `ext_error=ext_stale`. Past the window, the tab's read, Create and Add answer 410 `ext_stale` ("used
    in this browser more than 3 minutes ago … Start the sign-in again") and the pending identity ends; a
    request without the tab nonce still gets the one 404. The flow's own 10 minutes (§4.2, the round trip
    to the provider) are separate and unchanged; the pending identity's entry still lives at most 10
-   minutes, but past its act window it can no longer be used.
+   minutes, but past its act window it can no longer be used. The pending identity, its tickets and tokens
+   and the challenge table are memory only, so their times run on the monotonic clock (`Instant`; review
+   r27, R27-02): a step of the host's wall clock neither reopens nor ends them.
 
    Every screen that offers Create or Add (create-or-link signed out or signed in, and the account
    page's prompt) says "This GitHub login was used N minutes ago in this browser. If that was not you
@@ -133,12 +145,15 @@ pub enum CredKind { ..., External { issuer: Issuer, subject: String } }
      whose `next` is the anonymous board being kept (`board:anon-…`) is a new document that loads on
      the board with its new ticket, and keeps the login there until the person opens the account page
      to add it. Moving between the sign-in and the account page keeps it (a sign-in on the
-     create-or-link screen goes on to the account page's "Add it");
+     create-or-link screen goes on to the account page's "Add it"). A move made before the page's claim
+     was answered (no nonce yet to end) is caught when the claim lands: on a view other than the sign-in,
+     the account page or the place the page loaded on, it ends the login the same way (review r27). The
+     DELETE is sent with `keepalive`, so a move that reloads the page (another board) does not abort it;
    * a provider error or cancel during "sign in another way" (a new document without a ticket; R25-04);
    * Cancel, sign-out, and Create or Add themselves (one use).
 
-   And on the server: any sign-in in this browser that is not its continuation, sign-out, the act
-   window, and the 10-minute lifetime.
+   And on the server: any sign-in in this browser that is not its continuation (a provider sign-in is
+   one only with the tab's continuation token), sign-out, the act window, and the 10-minute lifetime.
 
    The screen names the identity by its display name (if username-shaped) beside the provider's stable id,
    "alice-gh (GitHub #4242)", and so does the account's credential list (review r24).
@@ -146,20 +161,22 @@ pub enum CredKind { ..., External { issuer: Issuer, subject: String } }
    What is left: **someone using the same browser within the short window (3 minutes) after the
    original user reached the create-or-link screen** (or after their last continuation from it), in the
    tab still showing that screen or the account page's prompt. The screen tells them whose login it is
-   and how long ago it was used. Also, within those 3 minutes: an attacker who stops her own page before
-   its script claims the ticket, then plants the unclaimed ticket (2 minutes). One gap in the
-   in-app-leave rule: a person who leaves the screen before the page has claimed its ticket (a fraction
-   of a second after the page loads) leaves the nonce to arrive on the other view, where nothing ends it;
-   the act window bounds it.
+   and how long ago it was used (from the callback, not the last continuation, so it may say more
+   minutes than the window; review r27, R27-05). Also, within those 3 minutes: an attacker who stops her
+   own page before its script claims the ticket, then plants the unclaimed ticket (2 minutes). Another
+   tab of the browser, open or opened later, cannot continue it (review r27, R27-01): it holds no nonce,
+   so it gets no continuation token, and its sign-in ends the login.
 
    That tab brought back by a session restore after a browser restart was real (confirmed in Chromium 156,
    review r24 R24-01: the next person could press Create). With the nonce in memory it brings back nothing.
    Back to a cached create-or-link page after the person left it in the same tab was real too (Chromium 156,
    review r25 R25-01, no warning and Create offered); the `pageshow` handler ends it. Leaving it for another
    view of the app and coming back by "sign in" or Back was real (Chromium 156, review r26 R26-01, no
-   warning and Create offered); leaving the portal ends it. Rounds r23-r26 each found one more way to
-   bring the screen back in the same browser; the act window bounds whatever path is still unfound to 3
-   minutes after the person last acted on it.
+   warning and Create offered); leaving the portal ends it. Another tab's `start?pending=1` taking it,
+   also after its tab was closed, was real (Chromium 156, review r27 R27-01: the other tab got the add
+   prompt and added it to its own account); the continuation token ends it. Rounds r23-r27 each found one
+   more way to bring the screen back in the same browser; the act window bounds whatever path is still
+   unfound to 3 minutes after the person last acted on it.
 5. **No retained authority:** the provider's access/refresh tokens are dropped as soon as the identity is read;
    the requested scopes are the minimum (`openid profile` on Hugging Face; no scopes on GitHub, which still
    allows `GET /user`).

@@ -34,7 +34,7 @@ export function takeEntry(): void {
 }
 
 // ------------------------------------------------------------------ Hugging Face / GitHub (design obs-external-identity)
-// The server's callback sends the browser back to #view=…&ext=pending (an identity no account has: choose)
+// The server's callback sends the browser back to #view=…&ext=pending&n=<nonce> (an identity no account has: choose)
 // or #view=login&ext_error=<code> (a closed set of codes, mapped to words here), or to a project board with
 // claim=1. These are read once and removed from the URL.
 export const EXT_ERRORS: Record<string, string> = {
@@ -48,11 +48,13 @@ export const EXT_ERRORS: Record<string, string> = {
 };
 const [extError, setExtError] = createSignal('');
 const [extPending, setExtPending] = createSignal<ExtPending | null>(null);
-// "a login is waiting to be added" is asked only in the tab that came back from the provider with
-// &ext=pending (kept across its reloads), never after an unrelated sign-in: on a shared browser the
-// waiting login may be someone else's (review r21, R21-02)
+// "a login is waiting to be added" is asked only in the tab that came back from the provider: the server
+// gave that tab a one-time nonce in the fragment (kept across its reloads), and shows, adds or creates the
+// login only with it. A link to #…&ext=pending, or another tab's unrelated sign-in, has no nonce: on a
+// shared browser the waiting login may be someone else's (reviews r21 R21-02, r22 R22-01/02)
 const EXT_TAB_KEY = 'obs-ext-pending';
-const extInThisTab = (): boolean => ssGet(EXT_TAB_KEY) === '1';
+const extNonce = (): string => { const n = ssGet(EXT_TAB_KEY) || ''; return /^[A-Za-z0-9_-]{43}$/.test(n) ? n : ''; };
+const extInThisTab = (): boolean => !!extNonce();
 const forgetExtTab = (): void => ssSet(EXT_TAB_KEY, '');
 const CLAIM_KEY = 'obs-claim-intent';
 /** the anonymous project the person is signing in to keep (survives the round trip to the provider in this tab) */
@@ -64,9 +66,10 @@ function takeExt(): void {
   const project = p.get('project');
   if (!err && p.get('ext') !== 'pending' && !(p.get('claim') === '1' && project)) return;
   if (err && /^ext_[a-z_]+$/.test(err)) setExtError(EXT_ERRORS[err] ?? EXT_ERRORS.ext_failed);
-  if (p.get('ext') === 'pending') ssSet(EXT_TAB_KEY, '1');
+  const nonce = p.get('n') || '';
+  if (p.get('ext') === 'pending' && /^[A-Za-z0-9_-]{43}$/.test(nonce)) ssSet(EXT_TAB_KEY, nonce);
   if (p.get('claim') === '1' && project && /^anon-[a-z0-9-]+$/.test(project)) setClaimIntent(project);
-  p.delete('ext_error'); p.delete('ext'); p.delete('claim');
+  p.delete('ext_error'); p.delete('ext'); p.delete('n'); p.delete('claim');
   const rest = p.toString();
   history.replaceState(null, '', location.pathname + location.search + (rest ? '#' + rest : ''));
 }
@@ -74,16 +77,16 @@ export { extError, extPending };
 export const dismissExtError = (): void => { setExtError(''); };
 export async function refreshExtPending(): Promise<void> {
   if (!extInThisTab()) { setExtPending(null); return; }
-  try { setExtPending(await api.extPending()); } catch { setExtPending(null); forgetExtTab(); }
+  try { setExtPending(await api.extPending(extNonce())); } catch { setExtPending(null); forgetExtTab(); }
 }
 /** the explicit choices of the create-or-link screen */
 export async function extCreate(): Promise<void> {
-  const r = await api.extCreate();
+  const r = await api.extCreate(extNonce());
   setExtPending(null); forgetExtTab();
   await signedIn(r, 'login');
 }
 export async function extLink(what: string): Promise<void> {
-  const r = await api.extLink();
+  const r = await api.extLink(extNonce());
   setExtPending(null); forgetExtTab();
   await signedIn(r, what);
 }
@@ -96,8 +99,11 @@ export const extAge = (p: ExtPending): string => {
   const m = Math.floor((p.age ?? 0) / 60);
   return m < 1 ? 'just now' : m === 1 ? '1 minute ago' : `${m} minutes ago`;
 };
-/** the start link for a provider; `next` is one of the server's fixed names (account, login, board:<anon project>) */
-export const extStartURL = (provider: string, next: string): string => serverURL() + '/auth/ext/' + provider + '/start?next=' + encodeURIComponent(next);
+/** the start link for a provider; `next` is one of the server's fixed names (account, login, board:<anon project>).
+ *  From the tab holding a waiting login (its create-or-link screen, the account page's "Confirm"), the flow is its
+ *  continuation (`pending=1`): coming back, this tab is told the login still waits, with a new nonce (review r22, R22-01). */
+export const extStartURL = (provider: string, next: string): string =>
+  serverURL() + '/auth/ext/' + provider + '/start?next=' + encodeURIComponent(next) + (extInThisTab() && extPending() ? '&pending=1' : '');
 /** claim the anonymous project the person signed in to keep, if this tab holds its token */
 export async function runClaimIntent(): Promise<void> {
   const project = claimIntent();
@@ -123,9 +129,19 @@ export const accountId = (): string | null => me()?.account.id ?? methods()?.acc
 /** what the header shows: the account's email (or first credential), else its id */
 export const accountLabel = (): string | null => methods()?.account?.label || me()?.creds.find((c) => c.kind === 'email')?.label || accountId();
 
+// a 401 can be a request that left with the cookie another tab just rotated (a sign-in again there):
+// the browser already holds the new cookie, so ask once more before saying the session ended (review
+// r22, R22-06). /auth/methods answers 200 signed in or out, so this cannot loop.
+let recheck: Promise<void> | null = null;
 onSignedOut(() => {
-  setMe(null); setMethods((m) => (m ? { ...m, account: null } : m));
-  if (portalView() === 'account') { showToast('your session ended; sign in again'); goLogin(); }
+  recheck ??= (async () => {
+    try {
+      const m = await api.methods();
+      if (m?.account) { setMethods(m); await refreshMe(); return; }
+    } catch { /* fall through: signed out */ }
+    setMe(null); setMethods((m) => (m ? { ...m, account: null } : m));
+    if (portalView() === 'account') { showToast('your session ended; sign in again'); goLogin(); }
+  })().finally(() => { recheck = null; });
 });
 
 export async function refreshMe(): Promise<void> {

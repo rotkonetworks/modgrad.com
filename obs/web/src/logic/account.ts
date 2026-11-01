@@ -36,6 +36,7 @@ const FRIENDLY: Record<string, string> = {
   bad_name: 'Project names are 3 to 40 characters: lowercase letters, digits and hyphens, starting with a letter or digit.',
   last_cred: 'This is the only way into the account. Add another credential before removing it.',
   ext_expired: 'That sign-in took too long or was already used. Start again.',
+  ext_tab: 'That login is waiting in the tab that came back from the provider. Continue there, or start again.',
   signed_in: 'You are signed in. Add this login to your account, or sign out to make a new account.',
 };
 function friendly(status: number, code: string, server: string, retryAfter: string | null): string {
@@ -50,13 +51,14 @@ function friendly(status: number, code: string, server: string, retryAfter: stri
 
 // ------------------------------------------------------------------ transport (swappable)
 export interface Reply { status: number; body: unknown; retryAfter: string | null }
-export type Transport = (method: string, path: string, body?: unknown) => Promise<Reply>;
-const fetchTransport: Transport = async (method, path, body) => {
+export type Transport = (method: string, path: string, body?: unknown, headers?: Record<string, string>) => Promise<Reply>;
+const fetchTransport: Transport = async (method, path, body, extra) => {
   let r: Response;
   try {
+    const headers: Record<string, string> = { ...(extra ?? {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) };
     r = await fetch(dataURL('api/v1/' + path), {
       method,
-      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      headers: Object.keys(headers).length ? headers : undefined,
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: 'same-origin',
     });
@@ -87,8 +89,8 @@ export const zafu = (): ZafuDriver => impl.zafu;
 const signedOutHooks: (() => void)[] = [];
 export const onSignedOut = (fn: () => void): void => { signedOutHooks.push(fn); };
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const r = await impl.transport(method, path, body);
+async function call<T>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<T> {
+  const r = await impl.transport(method, path, body, headers);
   if (r.status >= 200 && r.status < 300) return r.body as T;
   const b = (r.body && typeof r.body === 'object' ? r.body : {}) as { error?: string; code?: string };
   const code = b.code || (r.status === 401 ? 'signed_out' : r.status === 429 ? 'rate_limited' : '');
@@ -123,6 +125,8 @@ export function projectNameProblem(n: string): string | null {
 }
 
 // ------------------------------------------------------------------ endpoints
+/** the header that carries a waiting login's tab nonce (the server's extroutes::NONCE_HEADER) */
+export const EXT_NONCE_HEADER = 'X-Mg-Ext-Nonce';
 export const api = {
   methods: () => call<Methods>('GET', 'auth/methods'),
   me: () => call<Me>('GET', 'me'),
@@ -147,9 +151,11 @@ export const api = {
   revokeSession: (id: string) => call<void>('DELETE', 'me/sessions/' + encodeURIComponent(id)),
   deleteAccount: (confirm: string) => call<void>('DELETE', 'me', { confirm }),
   setHandle: (handle: string | null) => call<{ handle: string | null }>('PATCH', 'me', { handle }),
-  extPending: () => call<ExtPending>('GET', 'auth/ext/pending'),
-  extCreate: () => call<SignedIn>('POST', 'auth/ext/create'),
-  extLink: () => call<SignedIn>('POST', 'auth/ext/link'),
+  // the waiting login is shown, created or added only by the tab the provider sent back, which holds
+  // its one-time nonce (review r22, R22-02)
+  extPending: (nonce: string) => call<ExtPending>('GET', 'auth/ext/pending', undefined, { [EXT_NONCE_HEADER]: nonce }),
+  extCreate: (nonce: string) => call<SignedIn>('POST', 'auth/ext/create', undefined, { [EXT_NONCE_HEADER]: nonce }),
+  extLink: (nonce: string) => call<SignedIn>('POST', 'auth/ext/link', undefined, { [EXT_NONCE_HEADER]: nonce }),
   extCancel: () => call<void>('DELETE', 'auth/ext/pending'),
   profile: (handle: string) => call<Profile>('GET', 'u/' + encodeURIComponent(handle)),
 };

@@ -1,4 +1,4 @@
-import { createSignal, Show } from 'solid-js';
+import { createSignal, For, Show } from 'solid-js';
 import { webauthn } from '@/logic/account';
 import { accountId, available, consumeError, consuming, goAccount, linkAsk, answerLink, extError, dismissExtError, extPending, extCreate, extCancel, claimIntent } from '@/stores/account';
 import { EmailMethod, ExternalButton, externalMethods, PasskeyButton, PasskeyMethod, SshMethod, ZafuMethod } from '@/components/SignInMethods';
@@ -33,7 +33,7 @@ export default function LoginView() {
       <Show when={available() === null}><p class="note">loading…</p></Show>
       <Show when={available()}>
         <Show when={keep().startsWith('anon-')}><p class="note">Sign in to keep <span class="mono">{keep()}</span>. It becomes yours and stops expiring.</p></Show>
-        <Show when={extPending()}>{(p) => <CreateOrLink title={p().title} display={p().display} />}</Show>
+        <Show when={extPending()}>{(p) => <CreateOrLink title={p().title} display={p().display} next={next()} />}</Show>
         <Show when={accountId()}>
           <p class="note">
             Signed in as <span class="mono">{accountId()}</span>. A method used here is added to this account.{' '}
@@ -65,7 +65,7 @@ export default function LoginView() {
 }
 
 /** a login the provider vouched for that no account has: never silent, always a choice (design section 1.4) */
-function CreateOrLink(props: { title: string; display: string }) {
+function CreateOrLink(props: { title: string; display: string; next: string }) {
   const a = useAction();
   const [other, setOther] = createSignal(false);
   return (
@@ -83,6 +83,8 @@ function CreateOrLink(props: { title: string; display: string }) {
       <Show when={other()}>
         <div class="signin">
           <PasskeyButton />
+          {/* a provider started from here continues this login: it comes back to this tab and asks to add it (review r22) */}
+          <For each={externalMethods().filter((m) => m.title !== props.title)}>{(m) => <ExternalButton id={m.id} next={props.next} />}</For>
           <div class="pgrid">
             <div class="pbox"><h3>Email</h3><EmailMethod /></div>
             <div class="pbox"><h3>zafu wallet</h3><ZafuMethod mode="login" /></div>

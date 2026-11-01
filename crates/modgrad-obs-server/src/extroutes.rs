@@ -22,8 +22,12 @@
 //! A pending identity remembers the account its flow started from: one started signed in is only
 //! that account's to add, one started signed out is any account's that signs in next *in this
 //! browser* (the "sign in another way, then add it" choice; the server cannot tell two people in one
-//! browser apart, so the web app asks only in the tab that came back from the provider, and says how
-//! long ago). Sign-out ends both the flow and the pending identity (review r21, R21-02).
+//! browser apart). So it is bound to the tab that came back from the provider: the callback sends
+//! that tab a one-time nonce in the fragment, and showing, adding or creating the identity needs it
+//! in a header ([`NONCE_HEADER`]). Another sign-in hints at it (and hands that tab a new nonce) only
+//! if its flow was started from this site's own page as a continuation (`?pending=1`, recorded in the
+//! flow; review r22, R22-01/02), and the page says how long ago it was started. Sign-out ends both
+//! the flow and the pending identity (review r21, R21-02).
 //!
 //! All network traffic is the broker's ([`crate::broker`]); this process has no egress.
 
@@ -46,6 +50,8 @@ use std::net::SocketAddr;
 pub const FLOW_COOKIE: &str = "__Host-mg_ext";
 /// The pending identity's cookie (same attributes).
 pub const PENDING_COOKIE: &str = "__Host-mg_ext_pending";
+/// The header the tab that came back from the provider sends its pending identity's nonce in.
+pub const NONCE_HEADER: &str = "x-mg-ext-nonce";
 
 fn host_cookie(name: &str, value: &str, max_age: u64) -> HeaderValue {
     HeaderValue::from_str(&format!("{name}={value}; Secure; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}")).expect("cookie is ascii")
@@ -89,6 +95,29 @@ pub(crate) fn end_with_session(st: &AppState, h: &HeaderMap) -> [HeaderValue; 2]
         st.auth.take_challenge(id.as_bytes());
     }
     [flow_cookie("", 0), pending_cookie("", 0)]
+}
+
+/// A one-time nonce for the tab a callback sends back: (the nonce, for the fragment; its hash, kept).
+fn tab_nonce() -> Option<(String, String)> {
+    let n = crate::auth::random_b64url(32).ok()?;
+    let h = crate::auth::hash(&n);
+    Some((n, h))
+}
+
+/// A new nonce for the pending identity `id` (a continuation came back to its tab; the old nonce
+/// ends). None if it is gone.
+fn renew_nonce(st: &AppState, id: &str) -> Option<String> {
+    let (c, until) = st.auth.take_challenge_until(id.as_bytes())?;
+    let Challenge::ExtPending(mut p) = c else {
+        st.auth.restore_challenge(id.as_bytes(), c, until);
+        return None;
+    };
+    let fresh = tab_nonce();
+    if let Some((_, h)) = &fresh {
+        p.tab = h.clone();
+    }
+    st.auth.restore_challenge(id.as_bytes(), Challenge::ExtPending(p), until);
+    fresh.map(|(n, _)| n)
 }
 
 fn ttl_secs(st: &AppState) -> u64 {
@@ -182,6 +211,13 @@ async fn start(AxState(st): AxState<AppState>, Path(slug): Path<String>, Query(q
     let me = session(&st, &h).map(|(a, _)| a);
     // not a URL: a name from a closed set, else the default for who is asking
     let dest = q.get("next").and_then(|n| Dest::parse(n)).unwrap_or(if me.is_some() { Dest::Account } else { Dest::Login });
+    // a continuation of the login waiting in this browser ("sign in another way", "confirm it's
+    // you"): only from this site's own page (a planted link is `none` or cross-site), and recorded
+    // in the flow, not in `next` (review r22, R22-01). Otherwise the flag is ignored.
+    let continues = (q.get("pending").map(String::as_str) == Some("1") && site == Some("same-origin"))
+        .then(|| pending_id(&h))
+        .flatten()
+        .filter(|id| matches!(st.auth.peek_challenge(id.as_bytes()), Some(Challenge::ExtPending(_))));
     let begun = match ext.client.begin(p, &redirect_uri(&st, &h, p)).await {
         Ok(b) => b,
         Err(e) => {
@@ -199,7 +235,7 @@ async fn start(AxState(st): AxState<AppState>, Path(slug): Path<String>, Query(q
         Ok(i) => i,
         Err(e) => return PortalError::from(AccountError::Store(e.to_string())).into_response(),
     };
-    let flow = ExtFlow { issuer: p, state: begun.state, verifier: begun.verifier, nonce: begun.nonce, dest, account: me };
+    let flow = ExtFlow { issuer: p, state: begun.state, verifier: begun.verifier, nonce: begun.nonce, dest, account: me, continues };
     if let Err(e) = st.auth.put_challenge_for(id.as_bytes(), Challenge::ExtFlow(flow), st.auth.portal.ext_ttl) {
         return PortalError::from(e).into_response();
     }
@@ -256,10 +292,15 @@ async fn callback(AxState(st): AxState<AppState>, Path(slug): Path<String>, Quer
         // a known identity signs in (or proves itself again in its own account's session)
         (Some(holder), cur) if cur.as_ref().is_none_or(|(a, _)| *a == holder) => match finish_core(&st, &h, peer, current, kind, false) {
             Ok(f) => {
-                // a pending identity waiting in this browser (this sign-in was the confirmation it
-                // needed): the page asks for it again
-                let waiting = if pending_for(&st, &h, Some(&f.account)).is_ok() { "&ext=pending" } else { "" };
-                back(&st, &h, &format!("{}{waiting}", flow.dest.fragment()), f.cookie.into_iter().chain([clear]).collect())
+                // the pending identity this flow continues (this sign-in was the confirmation it
+                // needed): the page asks for it again, in this tab only, with a new nonce. Any other
+                // sign-in says nothing about a login waiting in the browser: it may be someone
+                // else's (review r22, R22-01)
+                let waiting = match flow.continues.as_deref() {
+                    Some(c) if pending_id(&h).as_deref() == Some(c) && pending_for(&st, &h, Some(&f.account)).is_ok() => renew_nonce(&st, c).map(|n| format!("&ext=pending&n={n}")),
+                    _ => None,
+                };
+                back(&st, &h, &format!("{}{}", flow.dest.fragment(), waiting.unwrap_or_default()), f.cookie.into_iter().chain([clear]).collect())
             }
             Err(e) => failed(&st, &h, err_code(&e)),
         },
@@ -270,7 +311,8 @@ async fn callback(AxState(st): AxState<AppState>, Path(slug): Path<String>, Quer
                 Ok(i) => i,
                 Err(_) => return failed(&st, &h, "ext_failed"),
             };
-            let pending = ExtPending { identity, dest: flow.dest, account: flow.account.clone(), started: modgrad_obs::now_unix() };
+            let Some((nonce, tab)) = tab_nonce() else { return failed(&st, &h, "ext_failed") };
+            let pending = ExtPending { identity, dest: flow.dest, account: flow.account.clone(), started: modgrad_obs::now_unix(), tab };
             if st.auth.put_challenge_for(pid.as_bytes(), Challenge::ExtPending(pending), st.auth.portal.ext_ttl).is_err() {
                 return failed(&st, &h, "ext_failed");
             }
@@ -279,7 +321,9 @@ async fn callback(AxState(st): AxState<AppState>, Path(slug): Path<String>, Quer
                 st.auth.take_challenge(old.as_bytes());
             }
             let view = if cur.is_some() { "account" } else { "login" };
-            back(&st, &h, &format!("#view={view}&ext=pending"), vec![clear, pending_cookie(&pid, ttl_secs(&st))])
+            // the nonce goes to this tab only (a fragment: never sent to a server, and the page
+            // removes it from the URL); see [`pending_of`]
+            back(&st, &h, &format!("#view={view}&ext=pending&n={nonce}"), vec![clear, pending_cookie(&pid, ttl_secs(&st))])
         }
     }
 }
@@ -293,11 +337,18 @@ fn err_code(e: &PortalError) -> &'static str {
     }
 }
 
-/// This browser's pending identity, if the request may see it: one started from an account's
-/// session is that account's only (another account signed in here gets 409 and cannot add it, nor
-/// can a signed-out browser create an account with it; review r21, R21-02).
+/// This browser's pending identity, if the request may see it: it comes from the tab that came
+/// back from the provider (its nonce, [`NONCE_HEADER`]; else 403 `ext_tab`, review r22, R22-02),
+/// and one started from an account's session is that account's only (another account signed in
+/// here gets 409 and cannot add it, nor can a signed-out browser create an account with it; review
+/// r21, R21-02).
 fn pending_of(st: &AppState, h: &HeaderMap) -> Result<(String, ExtPending), PortalError> {
-    pending_for(st, h, session(st, h).map(|(a, _)| a).as_deref())
+    let (id, p) = pending_for(st, h, session(st, h).map(|(a, _)| a).as_deref())?;
+    let sent = h.get(NONCE_HEADER).and_then(|v| v.to_str().ok()).filter(|n| n.len() == 43);
+    if sent.is_none_or(|n| crate::auth::hash(n) != p.tab) {
+        return Err(perr(StatusCode::FORBIDDEN, "ext_tab", "this login is waiting in the tab that came back from the provider; continue there, or start again"));
+    }
+    Ok((id, p))
 }
 
 /// [`pending_of`] for the account `me` (the callback: the request's cookie may just have been rotated).

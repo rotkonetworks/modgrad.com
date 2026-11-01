@@ -371,6 +371,8 @@ pub fn verify_id_token(token: &str, jwks: &Value, issuer: &str, client_id: &str,
         return Err("the ID token's nonce is not this flow's".into());
     }
     let sub = c["sub"].as_str().filter(|s| !s.is_empty() && s.len() <= 255).ok_or("the ID token has no subject")?;
-    let display = c["preferred_username"].as_str().or(c["name"].as_str()).map(String::from);
+    // the username, else the free-text name, whichever is not blank once cleaned (review r22, R22-04)
+    let shown = |k: &str| c[k].as_str().filter(|v| !crate::auth::clean_display(v).is_empty());
+    let display = shown("preferred_username").or_else(|| shown("name")).map(String::from);
     Ok(Claims { sub: sub.into(), display })
 }

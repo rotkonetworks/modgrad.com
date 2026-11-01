@@ -401,7 +401,8 @@ impl Auth {
         let acct = db.accounts.get_mut(account).ok_or(AccountError::NotFound("account"))?;
         acct.auto = false;
         let ua: String = ua.chars().filter(|c| !c.is_control()).take(200).collect();
-        db.sessions.insert(hash(&cookie), Session { account: account.into(), created: now, last_seen: now, expires: now + self.portal.session_days * 86400.0, ua, cred: cred.map(CredKind::key), proven: None, proven_cred: None, written: now });
+        let family = random_b64url(16).map_err(store)?;
+        db.sessions.insert(hash(&cookie), Session { account: account.into(), created: now, last_seen: now, expires: now + self.portal.session_days * 86400.0, ua, cred: cred.map(CredKind::key), proven: None, proven_cred: None, family, written: now });
         self.persist(&mut db).map_err(store)?;
         Ok(cookie)
     }
@@ -443,30 +444,41 @@ impl Auth {
         Some((s.account.clone(), s.proven_cred.clone().or_else(|| s.cred.clone()), now - s.proven.unwrap_or(s.created) < REAUTH_SECS))
     }
 
-    /// A credential of the session's own account was just proven in it.
-    pub fn mark_proven(&self, cookie: &str, cred: &CredKind) -> Result<(), AccountError> {
-        let mut db = self.db.write().unwrap();
-        if let Some(s) = db.sessions.get_mut(&hash(cookie)) {
-            s.proven = Some(Self::now());
-            s.proven_cred = Some(cred.key());
-        }
-        self.persist(&mut db).map_err(store)
-    }
-
     /// A credential of the session's own account was just proven in it: the session gets a new
     /// cookie, fresh, and the old cookie ends (review r21, R21-01). A copy of the old cookie (stolen,
     /// stale) therefore never becomes fresh, whatever made its owner prove a credential again. Same
-    /// account, same opening credential; not a sign-out, so no project epoch moves (signed URLs the
-    /// owner minted stay). None if the old cookie names no live session.
+    /// account, opening credential, start time and family (review r22, R22-03/06); not a sign-out,
+    /// so no project epoch moves (signed URLs the owner minted stay). The old cookie is kept as
+    /// retired for [`RETIRED_SECS`], only so that a sign-out already in flight with it still ends the
+    /// family. None if the old cookie names no live session. If the store cannot be written, the
+    /// rotation stands in memory and the new cookie is returned: the browser holds a valid cookie
+    /// and stays signed in (R22-06; on a restart before the next write the old cookie is back, stale).
     pub fn rotate_session(&self, cookie: &str, ua: &str, cred: &CredKind) -> Result<Option<String>, AccountError> {
         let new = random_b64url(32).map_err(store)?;
+        let fresh_family = random_b64url(16).map_err(store)?;
         let now = Self::now();
         let mut db = self.db.write().unwrap();
-        let Some(old) = db.sessions.remove(&hash(cookie)).filter(|s| s.expires > now) else { return Ok(None) };
+        let old_hash = hash(cookie);
+        let Some(mut old) = db.sessions.remove(&old_hash).filter(|s| s.expires > now) else { return Ok(None) };
+        if old.family.is_empty() {
+            old.family = fresh_family;
+        }
         let ua: String = ua.chars().filter(|c| !c.is_control()).take(200).collect();
-        db.sessions.insert(hash(&new), Session { created: now, last_seen: now, expires: now + self.portal.session_days * 86400.0, ua, proven: Some(now), proven_cred: Some(cred.key()), written: now, ..old });
-        self.persist(&mut db).map_err(store)?;
+        db.retired.insert(old_hash, crate::auth::Retired { account: old.account.clone(), family: old.family.clone(), expires: now + RETIRED_SECS });
+        db.sessions.insert(hash(&new), Session { last_seen: now, expires: now + self.portal.session_days * 86400.0, ua, proven: Some(now), proven_cred: Some(cred.key()), written: now, ..old });
+        if let Err(e) = self.persist(&mut db) {
+            tracing::warn!("auth store (session rotation kept in memory): {e}");
+        }
         Ok(Some(new))
+    }
+
+    /// End every session of a family (one cookie at a time is live in it; a session stored before
+    /// review r22 has no family and ends alone) and forget its retired cookies.
+    fn end_family(db: &mut crate::auth::Db, account: &str, family: &str, only: &str) {
+        db.sessions.retain(|h, s| !(s.account == account && if s.family.is_empty() { h == only } else { s.family == family }));
+        if !family.is_empty() {
+            db.retired.retain(|_, r| r.family != family);
+        }
     }
 
     /// Signed raw URLs a session minted for the account's projects outlive it by up to their
@@ -480,12 +492,22 @@ impl Auth {
         }
     }
 
-    /// Sign out the session behind a cookie. The account's projects' epoch moves (every signed
-    /// URL for them dies, review r14-07).
+    /// Sign out the session behind a cookie, with its family: the cookie may have been rotated
+    /// a moment ago (a sign-out in flight; the cookie is then retired, [`RETIRED_SECS`]), and the
+    /// session it became ends too (review r22, R22-03). The account's projects' epoch moves (every
+    /// signed URL for them dies, review r14-07).
     pub fn end_session(&self, cookie: &str) -> Result<(), AccountError> {
+        let now = Self::now();
         let mut db = self.db.write().unwrap();
-        if let Some(s) = db.sessions.remove(&hash(cookie)) {
-            Self::bump_account_epochs(&db, &s.account);
+        let h = hash(cookie);
+        let found = match db.sessions.get(&h) {
+            Some(s) => Some((s.account.clone(), s.family.clone())),
+            None => db.retired.get(&h).filter(|r| r.expires > now).map(|r| (r.account.clone(), r.family.clone())),
+        };
+        db.retired.remove(&h);
+        if let Some((account, family)) = found {
+            Self::end_family(&mut db, &account, &family, &h);
+            Self::bump_account_epochs(&db, &account);
             self.persist(&mut db).map_err(store)?;
         }
         Ok(())
@@ -494,8 +516,8 @@ impl Auth {
     /// Sign out one of an account's sessions by its `ses_…` id.
     pub fn end_session_id(&self, account: &str, id: &str) -> Result<(), AccountError> {
         let mut db = self.db.write().unwrap();
-        let h = db.sessions.iter().find(|(h, s)| s.account == account && handle("ses", h) == id).map(|(h, _)| h.clone()).ok_or(AccountError::NotFound("session"))?;
-        db.sessions.remove(&h);
+        let (h, family) = db.sessions.iter().find(|(h, s)| s.account == account && handle("ses", h) == id).map(|(h, s)| (h.clone(), s.family.clone())).ok_or(AccountError::NotFound("session"))?;
+        Self::end_family(&mut db, account, &family, &h);
         Self::bump_account_epochs(&db, account);
         self.persist(&mut db).map_err(store)?;
         Ok(())
@@ -853,6 +875,11 @@ impl Auth {
 /// How recently a session must have proven a credential to add or remove
 /// one, mint a spending token or delete the account.
 pub const REAUTH_SECS: f64 = 600.0;
+
+/// How long a cookie retired by a session rotation still ends its family when a sign-out is sent
+/// with it (a request that was in flight when the session rotated; review r22, R22-03). Short, as a
+/// stolen copy of the old cookie can do this much too: sign the owner out, nothing more.
+pub const RETIRED_SECS: f64 = 300.0;
 
 /// Seconds a released handle (changed or its account deleted) is kept from others.
 pub const HANDLE_COOLDOWN: f64 = 30.0 * 86400.0;
@@ -1213,6 +1240,41 @@ mod tests {
     }
 
     #[test]
+    fn review_r22_session_families() {
+        let a = Auth::memory(AuthConfig::default());
+        let me = a.sign_in(None, email("me@x.org")).unwrap().account;
+        let e = email("me@x.org");
+        // a rotated cookie is retired for a while: a sign-out with it ends the family
+        let c1 = a.new_session_with(&me, "", Some(&e)).unwrap();
+        let other = a.new_session_with(&me, "", Some(&e)).unwrap();
+        let c2 = a.rotate_session(&c1, "", &e).unwrap().unwrap();
+        let c3 = a.rotate_session(&c2, "", &e).unwrap().unwrap();
+        assert!(a.session(&c1).is_none() && a.session(&c2).is_none());
+        a.end_session(&c1).unwrap();
+        assert!(a.session(&c3).is_none(), "the oldest retired cookie still names the family");
+        assert!(a.session(&other).is_some(), "another family stays");
+        assert!(a.db.read().unwrap().retired.is_empty(), "the family's retired cookies are forgotten");
+        // past RETIRED_SECS it names nothing
+        let d1 = a.new_session_with(&me, "", Some(&e)).unwrap();
+        let d2 = a.rotate_session(&d1, "", &e).unwrap().unwrap();
+        a.db.write().unwrap().retired.values_mut().for_each(|r| r.expires -= RETIRED_SECS + 1.0);
+        a.end_session(&d1).unwrap();
+        assert!(a.session(&d2).is_some());
+        // a session stored before r22 (no family) ends alone, and gets a family when it rotates
+        let l1 = a.new_session_with(&me, "", Some(&e)).unwrap();
+        let l2 = a.new_session_with(&me, "", Some(&e)).unwrap();
+        for c in [&l1, &l2] {
+            a.db.write().unwrap().sessions.get_mut(&hash(c)).unwrap().family.clear();
+        }
+        a.end_session(&l1).unwrap();
+        assert!(a.session(&l1).is_none() && a.session(&l2).is_some());
+        let l3 = a.rotate_session(&l2, "", &e).unwrap().unwrap();
+        assert!(!a.db.read().unwrap().sessions[&hash(&l3)].family.is_empty());
+        a.end_session(&l2).unwrap();
+        assert!(a.session(&l3).is_none());
+    }
+
+    #[test]
     fn review_r7_account_rules() {
         let a = Auth::memory(AuthConfig::default());
         let me = a.sign_in(None, email("me@x.org")).unwrap().account;
@@ -1223,8 +1285,8 @@ mod tests {
         assert!(a.session_state(&c).unwrap().2);
         a.db.write().unwrap().sessions.get_mut(&hash(&c)).unwrap().created -= REAUTH_SECS + 1.0;
         assert!(!a.session_state(&c).unwrap().2);
-        a.mark_proven(&c, &email("me@x.org")).unwrap();
-        assert!(a.session_state(&c).unwrap().2);
+        let n = a.rotate_session(&c, "", &email("me@x.org")).unwrap().unwrap();
+        assert!(a.session_state(&c).is_none() && a.session_state(&n).unwrap().2);
         // a spending token goes with the credential that minted it
         a.sign_in(Some(&me), email("two@x.org")).unwrap();
         a.create_project(&me, "r7-lab", Visibility::Private, false).unwrap();

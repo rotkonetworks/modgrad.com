@@ -125,6 +125,18 @@ async fn email_sign_in(t: &T, address: &str, cookie: Option<&str>) -> (StatusCod
     (c, set_cookie(&h), v)
 }
 
+/// [`signed_in`], with the `Set-Cookie` the sign-in answered with (the only kind of response that
+/// sets the session cookie: review r22, R22-03).
+async fn signed_in_raw(t: &T, address: &str) -> (String, String, String) {
+    let before = t.mail.0.lock().unwrap().len();
+    let (c, _, v) = call(t, "POST", "/api/v1/auth/email", as_cookie(None), json!({ "email": address })).await;
+    assert_eq!(c, StatusCode::ACCEPTED, "{v}");
+    let m = nth_mail(t, before).await;
+    let (c, h, v) = call(t, "POST", "/api/v1/auth/email/consume", as_cookie(None), json!({ "token": link_token(&m, "email") })).await;
+    assert_eq!(c, StatusCode::OK, "{v}");
+    (set_cookie(&h).expect("a session cookie"), v["account"]["id"].as_str().unwrap().to_string(), h.get("set-cookie").unwrap().to_str().unwrap().to_string())
+}
+
 async fn signed_in(t: &T, address: &str) -> (String, String) {
     let (c, cookie, v) = email_sign_in(t, address, None).await;
     assert_eq!(c, StatusCode::OK, "{v}");
@@ -450,10 +462,10 @@ async fn methods_passkeys_and_app_paths() {
     assert_eq!(c, StatusCode::OK);
     assert_eq!((m["email"].as_bool(), m["zafu"].as_bool(), m["passkey"].as_bool()), (Some(true), Some(true), Some(true)));
     assert!(m["ssh"].is_null() && m["account"].is_null());
-    let (cookie, id) = signed_in(&t, "me@x.org").await;
+    let (cookie, id, sc) = signed_in_raw(&t, "me@x.org").await;
     let (_, h, m) = call(&t, "GET", "/api/v1/auth/methods", as_cookie(Some(&cookie)), Value::Null).await;
     assert_eq!(m["account"]["id"].as_str(), Some(id.as_str()));
-    let sc = h.get("set-cookie").unwrap().to_str().unwrap();
+    assert!(h.get("set-cookie").is_none(), "a read never sends the request's cookie back (review r22, R22-03)");
     assert!(sc.contains("HttpOnly") && sc.contains("SameSite=Lax") && sc.contains("Path=/") && sc.contains("Max-Age=2592000") && !sc.contains("Secure"), "{sc}");
     // passkey options: the bare WebAuthn options objects
     let (c, _, o) = call(&t, "POST", "/api/v1/auth/passkey/register/options", as_cookie(Some(&cookie)), Value::Null).await;
@@ -633,11 +645,9 @@ async fn whoami_for_services_next_to_the_server() {
 #[tokio::test]
 async fn mounted_under_a_path_prefix() {
     let t = app_full("prefix", PortalConfig::default(), Some("http://obs.test/app/"));
-    let (cookie, _) = signed_in(&t, "me@x.org").await;
+    let (cookie, _, sc) = signed_in_raw(&t, "me@x.org").await;
     let m = t.mail.0.lock().unwrap()[0].clone();
     assert!(m.body.contains("http://obs.test/app/login#email="), "{}", m.body);
-    let (_, h, _) = call(&t, "GET", "/api/v1/me", as_cookie(Some(&cookie)), Value::Null).await;
-    let sc = h.get("set-cookie").unwrap().to_str().unwrap();
     assert!(sc.contains("; Path=/app;") && !sc.contains("Secure"), "{sc}");
     // CSRF: the page's Origin is http://obs.test, without the path
     let (c, _, v) = call(&t, "POST", "/api/v1/me/projects", as_cookie(Some(&cookie)), json!({ "name": "lab-two" })).await;

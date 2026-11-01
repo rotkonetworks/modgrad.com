@@ -52,6 +52,10 @@ pub struct ExtFlow {
     pub dest: Dest,
     /// The session's account when it started: only that session completes it.
     pub account: Option<String>,
+    /// The pending identity this flow continues: started from the create-or-link screen or the
+    /// account page while that identity waited (`?pending=1`, from this site's own page). Only
+    /// then does a sign-in that ends in an account say a login is waiting (review r22, R22-01).
+    pub continues: Option<String>,
 }
 
 /// An identity a provider proved that no account holds yet, waiting for the explicit choice.
@@ -65,6 +69,10 @@ pub struct ExtPending {
     pub account: Option<String>,
     /// When the provider's answer came back (unix seconds), for "started N minutes ago".
     pub started: f64,
+    /// The hash of the one-time nonce given only to the tab that came back from the provider
+    /// (in the fragment it was sent back to): showing, adding and creating need it, so neither a
+    /// planted link nor another tab's unrelated sign-in can bring the prompt up (review r22, R22-02).
+    pub tab: String,
 }
 
 /// Why a callback failed, as a closed set of codes for the fragment (never free text).

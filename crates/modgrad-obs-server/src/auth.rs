@@ -249,20 +249,58 @@ pub struct VerifiedIdentity {
 }
 
 impl VerifiedIdentity {
-    /// The credential this identity is. The display name is cleaned (no control characters, no
-    /// invisible format characters such as bidi overrides, review r21; 100 chars).
+    /// The credential this identity is. The display name is cleaned ([`clean_display`]); one that
+    /// is empty or renders blank is replaced by the provider's subject, so the "add this login?"
+    /// prompt never shows an empty name (review r22, R22-04).
     pub fn cred(&self) -> CredKind {
-        let display = self.display.as_ref().map(|d| d.chars().filter(|c| !c.is_control() && !invisible_format(*c)).take(100).collect::<String>()).filter(|d| !d.is_empty());
+        let display = self.display.as_deref().map(clean_display).filter(|d| !d.is_empty()).or_else(|| Some(clean_display(&self.subject)).filter(|d| !d.is_empty()));
         CredKind::External { issuer: self.issuer, subject: self.subject.clone(), display }
     }
 }
 
-/// Unicode format characters (category Cf) that change how the text around them is shown without
-/// being seen: bidi embeddings, overrides, isolates and marks, zero-width characters, the soft
-/// hyphen, the BOM and the interlinear annotation marks. A provider's display name is free text
-/// (review r21, R21-02: it is shown on the "add this login?" prompt).
-fn invisible_format(c: char) -> bool {
-    matches!(c as u32, 0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+/// A provider's display name as shown to people (it is free text: review r21, R21-02; r22, R22-04).
+/// Dropped: controls (Cc), every format character (Cf: bidi controls, zero-width characters,
+/// shorthand and Egyptian format controls, …), unassigned and private-use code points, and the rest
+/// of Unicode's Default_Ignorable_Code_Point (Hangul fillers, variation selectors, the combining
+/// grapheme joiner, …); the categories come from the Unicode tables of `unicode-properties`, not
+/// a list kept here. Any run of whitespace becomes one space, ends trimmed, at most 100 chars. A
+/// name that would still render blank (spaces and the braille blank only) is "".
+pub fn clean_display(s: &str) -> String {
+    use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
+    let mut out = String::new();
+    let mut space = false;
+    for c in s.chars() {
+        if matches!(c.general_category(), G::Control | G::Format | G::Surrogate | G::PrivateUse | G::Unassigned) || default_ignorable_extra(c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(c);
+    }
+    if out.chars().all(|c| c == ' ' || blank_glyph(c)) {
+        return String::new();
+    }
+    out.chars().take(100).collect::<String>().trim_end().to_string()
+}
+
+/// Default_Ignorable_Code_Point (DerivedCoreProperties.txt) is Other_Default_Ignorable_Code_Point,
+/// Variation_Selector and Cf, less a few; Cf and the unassigned ones are dropped by category in
+/// [`clean_display`], these are the rest (Unicode 17 PropList.txt: Other_Default_Ignorable_Code_Point
+/// and Variation_Selector, assigned code points).
+fn default_ignorable_extra(c: char) -> bool {
+    matches!(c as u32, 0x034F | 0x115F..=0x1160 | 0x17B4..=0x17B5 | 0x180B..=0x180D | 0x180F | 0x3164 | 0xFE00..=0xFE0F | 0xFFA0 | 0xE0100..=0xE01EF)
+}
+
+/// Characters that are not whitespace or default-ignorable but are drawn as nothing: a name made
+/// of these and spaces is blank.
+fn blank_glyph(c: char) -> bool {
+    matches!(c, '\u{2800}')
 }
 
 /// An in-app notice of a change to the account's sign-in methods (design §1.5): accounts without
@@ -392,9 +430,24 @@ pub struct Session {
     /// The key of the credential proven at `proven`: what a token minted now is tied to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proven_cred: Option<String>,
+    /// The session's lineage: a rotation (a credential proven again, review r21) gives a new cookie
+    /// in the same family, and signing out or revoking ends the family (review r22, R22-03). Empty
+    /// for sessions stored before r22: such a session is a family of its own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub family: String,
     /// `last_seen` as last written to disk.
     #[serde(skip)]
     pub(crate) written: f64,
+}
+
+/// A cookie a rotation retired, for a short while ([`crate::account::RETIRED_SECS`]): a sign-out
+/// sent with it (a request already in flight when the session rotated) still ends its family
+/// (review r22, R22-03). It opens nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Retired {
+    pub account: String,
+    pub family: String,
+    pub expires: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -456,6 +509,8 @@ pub(crate) struct Db {
     pub released_handles: BTreeMap<String, (String, f64)>,
     /// challenge hash -> (what for, expires); never written to disk
     pub challenges: HashMap<String, (Challenge, f64)>,
+    /// retired session-cookie hash -> its family, for a sign-out still in flight; never written to disk
+    pub retired: HashMap<String, Retired>,
 }
 
 impl Db {
@@ -466,6 +521,7 @@ impl Db {
         self.ssh_tokens.retain(|_, t| t.expires > now);
         self.released_handles.retain(|_, (_, until)| *until > now);
         self.challenges.retain(|_, (_, e)| *e > now);
+        self.retired.retain(|_, r| r.expires > now);
     }
 
     /// The account holding a credential with this [`CredKind::key`].

@@ -656,7 +656,11 @@ async fn methods(AxState(st): AxState<AppState>, h: HeaderMap) -> Response {
         Some(e) => e.providers().await.into_iter().map(|i| json!({ "id": i.slug(), "title": i.title() })).collect(),
         None => vec![],
     };
-    let mut r = axum::Json(json!({
+    // no Set-Cookie here or in `me`: a response only sets the cookie the server just issued. One
+    // that slid the request's own cookie could arrive after a rotation in another tab and put the
+    // dead cookie back over the new one (review r22, R22-03). The server slides `expires`; the
+    // browser's copy lasts `session_days` from its last issue (sign-in or rotation).
+    axum::Json(json!({
         "email": st.portal.mailer.delivers(),
         "zafu": true,
         "passkey": true,
@@ -664,14 +668,11 @@ async fn methods(AxState(st): AxState<AppState>, h: HeaderMap) -> Response {
         "external": external,
         "account": me.as_ref().map(|(a, _)| me_summary(&st, a)),
     }))
-    .into_response();
-    // the browser's copy of the cookie slides with the server's
-    if let Some((_, c)) = me {
-        r.headers_mut().insert(header::SET_COOKIE, session_cookie(&st, &h, &c));
-    }
-    r
+    .into_response()
 }
 
+/// `POST /api/v1/auth/logout`: the session ends with its family, also when the cookie sent was
+/// rotated a moment ago (review r22, R22-03).
 async fn logout(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
     if let Some(c) = cookie(&h) {
         st.auth.end_session(&c)?;
@@ -1000,7 +1001,8 @@ async fn me(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
     // an account without an email address is held to the anonymous allowance: say so, and how
     // to get the free tier
     let note = small.then_some("the small allowance until an email address is added to this account (then the free tier applies)");
-    let mut r = axum::Json(json!({
+    // no Set-Cookie: see `methods` (review r22, R22-03)
+    Ok(axum::Json(json!({
         "account": { "id": a.id, "created": a.created, "handle": a.handle },
         "creds": creds,
         "notices": a.notices.iter().rev().map(|n| json!({ "at": n.at, "text": n.text })).collect::<Vec<_>>(),
@@ -1010,9 +1012,7 @@ async fn me(AxState(st): AxState<AppState>, h: HeaderMap) -> PResult {
         // storage against the account's limit ([`crate::quota`]); limit null = unlimited
         "usage": { "bytes": used, "limit_bytes": limit, "note": note },
     }))
-    .into_response();
-    r.headers_mut().insert(header::SET_COOKIE, session_cookie(&st, &h, &c));
-    Ok(r)
+    .into_response())
 }
 
 /// `DELETE /api/v1/me {confirm: <account id>}`: the account, its sessions

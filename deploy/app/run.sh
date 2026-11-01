@@ -68,7 +68,7 @@ podman run -d \
   --mail jmap \
   --ssh 0.0.0.0:2222 --ssh-host "$SSH_HOST" \
   --mcp \
-  --quota-account-mb 5120 --quota-anon-mb 200 --quota-runs-per-project 100 \
+  --quota-account-mb 1024 --quota-any-account --quota-anon-mb 200 --quota-runs-per-project 100 \
   --anon-retention-days 30 --retention-dry-run \
   --trust-proxy 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7
 

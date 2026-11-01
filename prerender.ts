@@ -102,8 +102,8 @@ const indexDesc = {
 };
 const pagePaths: string[] = [];
 for (const [base, pages, label] of [["/docs", docs, "Docs"], ["/research", research, "Research"]] as const) {
+  // the index duplicates its first page (canonical points there), so it is not in the sitemap
   emit(base, withBody(variant(`${label} — modgrad`, indexDesc[base], `${base}/${pages[0].slug}`), pages[0]));
-  pagePaths.push(base);
   for (const p of pages) {
     emit(`${base}/${p.slug}`, withBody(variant(`${p.title} — modgrad`, p.description || DEFAULT_DESC, `${base}/${p.slug}`), p));
     pagePaths.push(`${base}/${p.slug}`);
@@ -127,4 +127,4 @@ const sitemap =
   `\n</urlset>\n`;
 writeFileSync(join(dist, "sitemap.xml"), sitemap);
 
-console.log(`prerendered ${pagePaths.length + 3} routes, ${Object.keys(redirects).length} redirects + sitemap`);
+console.log(`prerendered ${pagePaths.length + 5} routes, ${Object.keys(redirects).length} redirects + sitemap`);

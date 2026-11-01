@@ -68,6 +68,38 @@ function DocsView(props: { c: Collection }) {
 
       {/* content */}
       <main class="min-w-0">
+        {/* below lg the sidebar is hidden: the same list, folded */}
+        <details class="lg:hidden mb-8 border border-line rounded">
+          <summary class="cursor-pointer px-4 py-2.5 text-[.9rem] font-550">{c().label}: all pages</summary>
+          <nav class="px-4 pb-3 flex flex-col gap-4">
+            <For each={sections()}>
+              {(sec) => (
+                <div>
+                  <div class="eyebrow mb-1.5">{sec.title}</div>
+                  <ul class="flex flex-col gap-0.5">
+                    <For each={sec.pages}>
+                      {(p) => (
+                        <li>
+                          <A
+                            href={`${c().base}/${p.slug}`}
+                            class="block py-1 text-[.9rem]"
+                            onClick={(e) => e.currentTarget.closest("details")?.removeAttribute("open")}
+                            classList={{
+                              "text-dim": (params.slug ?? c().pages[0]?.slug) !== p.slug,
+                              "text-base font-550": (params.slug ?? c().pages[0]?.slug) === p.slug,
+                            }}
+                          >
+                            {p.title}
+                          </A>
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                </div>
+              )}
+            </For>
+          </nav>
+        </details>
         <Show
           when={page()}
           fallback={

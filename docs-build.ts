@@ -17,6 +17,8 @@ export const COLLECTIONS = {
 export type Collection = keyof typeof COLLECTIONS;
 
 const md = new MarkdownIt({ html: false, linkify: true, typographer: true });
+// only link text that carries its scheme: a bare "app.modgrad.com" would become http://
+md.linkify.set({ fuzzyLink: false });
 
 export type TocItem = { level: number; text: string; id: string };
 export type DocPage = {

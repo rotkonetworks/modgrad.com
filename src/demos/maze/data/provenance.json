@@ -1,5 +1,5 @@
 {
-  "sdk_commit": "09e6fa89fdf9bb66a59260ff80bde162840c34fc",
+  "sdk_commit": "8a0adfed0b33fb924a49ebe65a1571e175b895ef",
   "sdk_dirty_files": 0,
   "exporter": "crates/modgrad-wasm/examples/maze_demo_export.rs",
   "engine": "crates/modgrad-wasm (wasm32-unknown-unknown, release, wasm-bindgen 0.2.129)",

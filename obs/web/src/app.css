@@ -578,3 +578,10 @@ header.top a.explorelink.on { border-bottom-color: var(--accent); }
 .ecard-meta a { color: var(--ink); }
 .portal .pdesc { display: flex; gap: 4px; margin-top: 3px; }
 .portal .pdesc input[type=text] { font: 12px var(--sans); flex: 1 1 18em; }
+/* the front page with nothing to show yet (components/Welcome.tsx) */
+.welcome { max-width: 640px; padding: 18px 20px; }
+.welcome .wsub { font-size: 16px; margin: 0 0 6px; }
+.welcome-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 10px; }
+.welcome-actions .btn { font: 13px var(--sans); color: var(--ink); background: var(--bg); border: 1px solid var(--muted); padding: 5px 12px; text-decoration: none; }
+.welcome-actions .btn:first-child { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.welcome-actions .btn:hover { background: var(--hl); color: var(--ink); }

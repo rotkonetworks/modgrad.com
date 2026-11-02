@@ -19,6 +19,7 @@ import { wireDnd } from '@/board/dnd';
 import Header, { currentTab } from '@/components/Header';
 import { DropZone, DropReport } from '@/components/Drop';
 import Waiting from '@/components/Waiting';
+import Welcome from '@/components/Welcome';
 import { Popover, ToastView, Palette } from '@/components/Overlays';
 import { pickedEntries, pickedCount } from '@/components/SeriesBrowser';
 import BoardView, { openImport } from '@/views/BoardView';
@@ -140,6 +141,8 @@ export default function App() {
           <Match when={portalView() === 'claim'}><ClaimView /></Match>
           <Match when={portalView() === 'explore'}><ExploreView /></Match>
           <Match when={!ready()}><div class="note">loading…</div></Match>
+          {/* nothing to show yet (no board in the URL, no public runs): the ways in, not an empty dashboard */}
+          <Match when={!boardProject() && !waitingFor() && S.runs.length === 0}><Welcome /></Match>
           <Match when={currentTab() === 'board'}><BoardView /></Match>
           <Match when={currentTab() === 'samples'}><SamplesView /></Match>
           <Match when={currentTab() === 'evals'}><EvalsView /></Match>

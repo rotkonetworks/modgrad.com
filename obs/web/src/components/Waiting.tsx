@@ -36,6 +36,7 @@ export default function Waiting() {
       return (
         <div class="live-wait" role="status">
           <div><b>Listening</b> for {what()}. Graphs appear here when the first row arrives.</div>
+          <div>Want to see what a board looks like first? <a href="#view=explore">Look at a public board</a>.</div>
           <h3 class="wsub">Using wandb?</h3>
           <div>Run your wandb script unchanged with these settings:</div>
           <CopyLine text={wandb} what="the wandb settings" />

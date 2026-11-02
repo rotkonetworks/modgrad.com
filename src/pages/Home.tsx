@@ -27,7 +27,7 @@ export default function Home() {
         </div>
       </section>
 
-      {/* evidence: one result per card, each with its demo */}
+      {/* evidence: one result per card, each with its demo or research note */}
       <section class="container-page pt-20" aria-labelledby={evidence.id}>
         <h2 id={evidence.id} class={h2}>{evidence.h2}</h2>
         <div class="mt-8 grid gap-5 md:grid-cols-3">

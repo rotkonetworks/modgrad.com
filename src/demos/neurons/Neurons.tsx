@@ -2,7 +2,7 @@ import { A } from "@solidjs/router";
 import { For, Show, createMemo, createSignal, onMount } from "solid-js";
 import { useDocMeta } from "@/lib/meta";
 import ChessBoard from "@/demos/ChessBoard";
-import { boardUrl } from "@/demos/registry";
+import { NEURONS_WIP, boardUrl, demoBySlug } from "@/demos/registry";
 import measured from "./data/measured.json";
 import dataUrl from "./data/neurons.json?url";
 
@@ -68,9 +68,12 @@ function Histogram(props: { g: Growth }) {
           <div class="absolute top-0 bottom-0 w-px bg-[var(--text-mute)]" style={{ left: `${zeroAt()}%` }} />
         </Show>
       </div>
-      <div class="mt-1 flex justify-between text-[.72rem] text-mute tabular-nums">
+      <div class="mt-1 relative flex justify-between text-[.72rem] text-mute tabular-nums">
         <span>{props.g.hist.min.toFixed(2)}</span>
-        <Show when={zeroAt() !== null}><span>0</span></Show>
+        {/* The 0 label sits under the zero line; hidden when it would collide with an end label. */}
+        <Show when={zeroAt() !== null && zeroAt()! > 12 && zeroAt()! < 88}>
+          <span class="absolute top-0 -translate-x-1/2" style={{ left: `${zeroAt()}%` }}>0</span>
+        </Show>
         <span>{props.g.hist.max.toFixed(2)}</span>
       </div>
     </div>
@@ -80,7 +83,7 @@ function Histogram(props: { g: Growth }) {
 export default function Neurons() {
   useDocMeta(() => ({
     title: "What a chess neuron sees",
-    description: "Twelve neurons of a small chess CTM: the positions that push each one up and down, how that formed over training, and whether a one-line description survives a near-miss check.",
+    description: demoBySlug("neurons")!.description,
     path: "/demos/neurons",
   }));
   const [data, setData] = createSignal<Data | null>(null);
@@ -97,7 +100,8 @@ export default function Neurons() {
   return (
     <section class="container-page pt-12 pb-20 sm:pt-16">
       <A href="/demos" class="text-[.9rem] text-mute hover:text-dim">← Demos</A>
-      <h1 class="mt-3 text-[clamp(1.9rem,4.6vw,2.9rem)] leading-[1.06] font-650 tracking-[-0.03em]">What a chess neuron sees</h1>
+      <p role="note" class="mt-4 card miss text-[.95rem] font-600 max-w-[66ch]">{NEURONS_WIP}</p>
+      <h1 class="mt-5 text-[clamp(1.9rem,4.6vw,2.9rem)] leading-[1.06] font-650 tracking-[-0.03em]">What a chess neuron sees</h1>
       <p class="mt-4 text-[1.06rem] text-dim max-w-[66ch] leading-relaxed">
         A small CTM with {measured.neurons} neurons, trained to imitate a simple chess player. It picks that player's move {pct(measured.final_match)} of the time (chance {pct(measured.match_chance)}). For twelve of its neurons: the positions that push each one up and down, how that changed over training, and whether a one-line description of it survives a near-miss check.
       </p>
@@ -229,7 +233,7 @@ export default function Neurons() {
           <a href="https://already-clean.goodfire.com/" class="text-accent underline underline-offset-4" rel="noopener">Neural Networks Are Already Clean</a>.
         </p>
         <p>
-          Built by <span class="font-mono">scripts/build-neurons-data.py</span> from the SDK's per-neuron export (<span class="font-mono">episodes inspect</span>, at {measured.sdk_commit.slice(0, 7)}).
+          Built by <span class="font-mono">scripts/build-neurons-data.py</span> from the SDK's per-neuron export (<span class="font-mono">episodes inspect</span>, at {measured.sdk_commit.slice(0, 7)}). The script and that SDK commit are not published yet.
         </p>
         <Show when={trained}>
           <p><a href={trained!} class="text-accent underline underline-offset-4">See how it was trained →</a></p>

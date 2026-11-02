@@ -2,7 +2,7 @@ import { A } from "@solidjs/router";
 import { For, Show, createMemo, createSignal, onMount } from "solid-js";
 import { useDocMeta } from "@/lib/meta";
 import ChessBoard from "@/demos/ChessBoard";
-import { boardUrl } from "@/demos/registry";
+import { boardUrl, demoBySlug } from "@/demos/registry";
 import { boardAt, heldPlies, loadStore, recall, type Arm, type Board, type GameMeta, type Store } from "./recall";
 import measured from "./data/measured.json";
 import movesUrl from "./data/moves.bin?url";
@@ -137,7 +137,7 @@ function ArmPanel(props: { s: Store; arm: Arm; cue: Board; game: number; ply: nu
 export default function Magnus() {
   useDocMeta(() => ({
     title: "The Magnus test",
-    description: "Show a memory one position from 10,000 stored chess games and it names the game. A learned 64-bit key against raw boards, both in 32 bytes a game, live in your browser.",
+    description: demoBySlug("magnus")!.description,
     path: "/demos/magnus",
   }));
   const [data, setData] = createSignal<{ store: Store; cues: Cues } | null>(null);
@@ -178,7 +178,7 @@ export default function Magnus() {
       <A href="/demos" class="text-[.9rem] text-mute hover:text-dim">← Demos</A>
       <h1 class="mt-3 text-[clamp(1.9rem,4.6vw,2.9rem)] leading-[1.06] font-650 tracking-[-0.03em]">The Magnus test</h1>
       <p class="mt-4 text-[1.06rem] text-dim max-w-[62ch] leading-relaxed">
-        Strong players can name a game from one position. This memory holds 10,000 Lichess games in 32 bytes each. Show it a position and it names the game it came from: who played, when, and how it ended.
+        Can a memory name a game from one position? This memory holds 10,000 Lichess games in 32 bytes each. Show it a position and it names the game it came from: who played, when, and how it ended.
       </p>
 
       <div class="mt-8 flex flex-wrap items-center gap-x-5 gap-y-3">
@@ -284,13 +284,13 @@ export default function Magnus() {
             Chance is 1 in 10,000. The encoder (426,560 weights, 1.7 MB) is shared by all games and not counted in the 32 bytes. It was trained on other games from the same month, never on these.
           </p>
           <p>
-            This is the smaller of the two stores in the pre-registered test (100,000 games do not fit in a page), at 32 bytes a game, with the encoder from the first training seed; with 100,000 games the learned key's accuracy is lower (0.745 against 0.866 on the pre-registered measure). The other settings are in the results.
+            This is the smaller of the two stores in the pre-registered test (100,000 games do not fit in a page), at 32 bytes a game, with the encoder from the first training seed; with 100,000 games the learned key's accuracy is lower: 0.745 against 0.866 on the pre-registered measure, which picks a far position's player out of 8 candidates (at this store of 10,000 games: learned key 0.866, random codes 0.595, raw boards 0.379). The other settings are in the results.
           </p>
           <p>
             Data: the Lichess open database, January 2013 (CC0). Player names are replaced by keyed hashes. "Magnus" names the idea; the players are anonymous Lichess players.
           </p>
           <p>
-            Measured by <span class="font-mono">scripts/measure-magnus.ts</span> on {measured.measured}; the export is <span class="font-mono">magnus_export</span> in the SDK at {measured.sdk_commit.slice(0, 7)}. The pre-registered test and its full results:{" "}
+            Measured by <span class="font-mono">scripts/measure-magnus.ts</span> on {measured.measured}; the export is <span class="font-mono">magnus_export</span> in the SDK at {measured.sdk_commit.slice(0, 7)} (the script and that SDK commit are not published yet). The pre-registered test and its full results:{" "}
             <A href="/research/results" class="text-accent underline underline-offset-4">Results</A>.
           </p>
           <Show when={trained}>

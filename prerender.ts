@@ -8,7 +8,7 @@ import { buildDocs, buildResearch, type DocPage } from "./docs-build";
 import { redirects } from "./src/data/redirects";
 import { siteCopy } from "./src/data/copy";
 import { evidence, hero, open, status, track } from "./src/data/landing";
-import { demos } from "./src/demos/registry";
+import { DEMOS_DESCRIPTION, DEMOS_INTRO, demos, listedDemos } from "./src/demos/registry";
 
 const dist = join(dirname(fileURLToPath(import.meta.url)), "dist");
 let template = readFileSync(join(dist, "index.html"), "utf-8");
@@ -70,17 +70,19 @@ emit("/", variant(siteCopy.title, DEFAULT_DESC, "/").replace('<div id="app"></di
 
 // demos: the hub and one page per demo, their text written into <div id="app"> as for the home page
 const withText = (html: string, body: string) => html.replace('<div id="app"></div>', `<div id="app"><main data-prerender>${body}</main></div>`);
-const hubDesc = "Our models, running in your browser: a chess memory that names a game from one position, a maze solver, and a look at single neurons. Every number on these pages comes from a committed script.";
+const hubDesc = DEMOS_DESCRIPTION;
 emit(
   "/demos",
   withText(
     variant("Demos — modgrad", hubDesc, "/demos"),
-    `<h1>Our models, running in your browser.</h1>${p("Each demo runs the trained model on your machine. The number on each card is measured on what the page ships, by a script in the repository.")}` +
-      demos.map((d) => `<h2><a href="/demos/${d.slug}">${h(d.title)}</a></h2>${p(d.line)}${p(`${d.number}: ${d.numberNote}`)}`).join(""),
+    `<h1>Our models, running in your browser.</h1>${p(DEMOS_INTRO)}` +
+      listedDemos().map((d) => `<h2><a href="/demos/${d.slug}">${h(d.title)}</a></h2>${p(d.line)}${p(`${d.number}: ${d.numberNote}`)}`).join(""),
   ),
 );
 for (const d of demos) {
-  emit(`/demos/${d.slug}`, withText(variant(`${d.title} — modgrad`, d.description, `/demos/${d.slug}`), `<h1>${h(d.title)}</h1>${d.text.map(p).join("")}`));
+  const html = withText(variant(`${d.title} — modgrad`, d.description, `/demos/${d.slug}`), `<h1>${h(d.title)}</h1>${d.text.map(p).join("")}`);
+  // an unlisted demo stays reachable by its URL but is kept out of search results
+  emit(`/demos/${d.slug}`, d.listed ? html : html.replace("</head>", `<meta name="robots" content="noindex">\n</head>`));
 }
 
 // community / contact
@@ -123,7 +125,8 @@ for (const [from, to] of Object.entries(redirects)) {
 }
 
 // sitemap.xml
-const urls = ["/", "/demos", ...demos.map((d) => `/demos/${d.slug}`), "/contact", ...pagePaths];
+// unlisted demos (reachable by URL only) are left out of the sitemap
+const urls = ["/", "/demos", ...listedDemos().map((d) => `/demos/${d.slug}`), "/contact", ...pagePaths];
 const sitemap =
   `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
   urls.map((u) => `  <url><loc>${SITE}${u}</loc></url>`).join("\n") +

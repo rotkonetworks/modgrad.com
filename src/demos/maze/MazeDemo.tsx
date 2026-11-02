@@ -277,10 +277,10 @@ export default function MazeDemo() {
       <A href="/demos" class="text-[.9rem] text-mute hover:text-dim">← Demos</A>
       <h1 class="mt-3 text-[clamp(1.9rem,4.6vw,2.9rem)] leading-[1.06] font-650 tracking-[-0.03em]">Maze solver</h1>
       <p class="mt-4 text-[1.06rem] text-dim max-w-[64ch] leading-relaxed">
-        A Continuous Thought Machine that runs the same small network at every pixel of the maze, for {TICKS} internal ticks. It was trained only on {sideLabel("11s")} mazes. Watch where its path estimate changes at each tick, then the route it walks on its own estimate. Nothing here reads the walls except the model.
+        A Continuous Thought Machine that runs the same small network at every pixel of the maze, for {TICKS} internal ticks. It was trained only on {sideLabel("11s")} mazes. Watch where its path estimate changes at each tick, then the route it walks on its own estimate. The model alone decides the route; the page reads the walls only to check it.
       </p>
       <p class="mt-3 text-[.92rem] text-mute max-w-[72ch] leading-relaxed">
-        This is an easier version of the CTM paper's maze task: the model marks which squares are on the path, learning from a label on every square, instead of writing the route out as moves. A plain recurrent network trained the same way (DeepThinking-style, not a CTM; our maze_dt run) also solves {sideLabel("11s")} mazes; the CTM's edge is size: at the pre-registered budget of 4 ticks per side it marks the exact path in {pct(M["25a"].exact_mean["100"])} of 25×25 and {pct(M["33a"].exact_mean["132"])} of 33×33 mazes, against that network's 66.6% and 37.2% (3-seed means).
+        This is an easier version of the CTM paper's maze task: the model marks which squares are on the path, learning from a label on every square, instead of writing the route out as moves. A plain recurrent network trained the same way (DeepThinking-style, not a CTM; our maze_dt run) also solves {sideLabel("11s")} mazes. The CTM's edge is on bigger mazes, and modest: at the pre-registered budget of 4 ticks per side it marks the exact path in {pct(M["25a"].exact_mean["100"])} of 25×25 and {pct(M["33a"].exact_mean["132"])} of 33×33 mazes, against that network's 66.6% and 37.2% (3-seed means).
       </p>
 
       <div class="mt-8 grid gap-6 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] items-start">
@@ -379,14 +379,15 @@ export default function MazeDemo() {
         <p class="mt-2 text-dim text-[.95rem] leading-relaxed">
           Every maze in each set, none seen in training. The answer for a budget is the route walked on the most certain tick within it. Each cell is the mean of the three training seeds, with seeds 0 / 1 / 2 below. The pre-registered budget is 4 ticks per side of the maze; 160 is the most we tested, and larger mazes are still improving there.
         </p>
-        <table class="mt-4 w-full text-[.95rem] tabular-nums">
+        <div class="table-scroll mt-4">
+        <table class="w-full text-[.95rem] tabular-nums">
           <thead>
             <tr class="text-left text-mute text-[.82rem] border-b border-line">
               <th class="py-2 font-500">Maze</th>
-              <th class="py-2 font-500 text-right">Mazes</th>
-              <th class="py-2 font-500 text-right">40 ticks</th>
-              <th class="py-2 font-500 text-right">4 per side (registered)</th>
-              <th class="py-2 font-500 text-right">160 (most tested)</th>
+              <th class="py-2 pl-4 font-500 text-right">Mazes</th>
+              <th class="py-2 pl-4 font-500 text-right">40 ticks</th>
+              <th class="py-2 pl-4 font-500 text-right">4 per side (registered)</th>
+              <th class="py-2 pl-4 font-500 text-right">160 (most tested)</th>
             </tr>
           </thead>
           <tbody>
@@ -394,10 +395,10 @@ export default function MazeDemo() {
               {(n) => (
                 <tr class="border-b border-line">
                   <td class="py-2">{sideLabel(n)}{n === "11s" ? " (trained size)" : ""}</td>
-                  <td class="py-2 text-right">{M[n].n.toLocaleString("en")}</td>
+                  <td class="py-2 pl-4 text-right">{M[n].n.toLocaleString("en")}</td>
                   <For each={["40", String(4 * M[n].side), "160"]}>
                     {(t, i) => (
-                      <td class="py-2 text-right align-top">
+                      <td class="py-2 pl-4 text-right align-top">
                         <div class={i() === 1 ? "font-650" : "font-500"}>{pct(M[n].mean[t])}<Show when={i() === 1}><span class="text-mute text-[.72rem] font-400"> at {t}</span></Show></div>
                         <div class="text-[.72rem] text-mute whitespace-nowrap">
                           <For each={M[n].solve_by_seed}>
@@ -412,13 +413,14 @@ export default function MazeDemo() {
             </For>
           </tbody>
         </table>
+        </div>
         <div class="mt-4 flex flex-col gap-2 text-[.86rem] text-mute leading-relaxed">
           <p>
             The model has {measured.model.params.toLocaleString("en")} weights and trained with 20 to 40 ticks; bigger mazes need more ticks than it trained with. The page opens on training seed 0, the first of the three; all three are here. The 11×11, 25×25 and 33×33 means are the results page's numbers; its 17×17 figure is a different set (start and goal 4 to 16 steps apart).
             {" "}The {sideLabel("11s")} mazes have start and goal 4 to 16 steps apart; the others any distance from 4.
           </p>
           <p>
-            Measured with the same Rust code this page runs, compiled natively, by <span class="font-mono">maze_demo_export</span> in the SDK at {measured.sdk_commit.slice(0, 7)}; <span class="font-mono">scripts/measure-maze.ts</span> checks the WebAssembly build against it on every maze for every seed ({CHECKED.toLocaleString("en")} runs, {MISMATCHES} differences). Full results:{" "}
+            Measured with the same Rust code this page runs, compiled natively, by <span class="font-mono">maze_demo_export</span> in the SDK at {measured.sdk_commit.slice(0, 7)}; <span class="font-mono">scripts/measure-maze.ts</span> checks the WebAssembly build against it on every maze for every seed ({CHECKED.toLocaleString("en")} runs, {MISMATCHES} differences). The SDK commit and the script are not published yet. Full results:{" "}
             <A href="/research/results" class="text-accent underline underline-offset-4">Results</A>.
           </p>
           <Show when={trained}>

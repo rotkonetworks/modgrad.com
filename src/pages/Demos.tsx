@@ -2,7 +2,7 @@ import { A, useParams } from "@solidjs/router";
 import { For, Show, Suspense, createMemo, lazy, type Component } from "solid-js";
 import { Dynamic } from "solid-js/web";
 import { useDocMeta } from "@/lib/meta";
-import { demos, demoBySlug } from "@/demos/registry";
+import { DEMOS_DESCRIPTION, DEMOS_INTRO, demoBySlug, listedDemos } from "@/demos/registry";
 import "@/demos/demos.css";
 
 // One chunk per demo: its code and data load only when its page opens.
@@ -15,7 +15,7 @@ const pages: Record<string, Component> = {
 export function DemoHub() {
   useDocMeta(() => ({
     title: "Demos",
-    description: "Our models, running in your browser: a chess memory that names a game from one position, and more. Every number on these pages comes from a committed script.",
+    description: DEMOS_DESCRIPTION,
     path: "/demos",
   }));
   return (
@@ -25,10 +25,10 @@ export function DemoHub() {
         Our models, running in your browser.
       </h1>
       <p class="mt-5 text-[1.08rem] text-dim max-w-[58ch] leading-relaxed">
-        Each demo runs the trained model on your machine. The number on each card is measured on what the page ships, by a script in the repository.
+        {DEMOS_INTRO}
       </p>
-      <div class="mt-10 grid gap-5 md:grid-cols-2 lg:grid-cols-3">
-        <For each={demos}>
+      <div class="mt-10 grid gap-5 md:grid-cols-2">
+        <For each={listedDemos()}>
           {(d) => (
             <A href={`/demos/${d.slug}`} class="card card-hover group flex flex-col gap-3">
               <span class="eyebrow">{d.tag}</span>
@@ -47,20 +47,25 @@ export function DemoHub() {
   );
 }
 
+function NoSuchDemo() {
+  useDocMeta(() => ({ title: "No such demo", description: DEMOS_DESCRIPTION, path: "/demos" }));
+  return (
+    <section class="container-page py-20">
+      <h1 class="text-[1.6rem]">No such demo.</h1>
+      <p class="mt-4">
+        <A href="/demos" class="text-accent underline underline-offset-4">All demos →</A>
+      </p>
+    </section>
+  );
+}
+
 export function DemoPage() {
   const params = useParams();
   const demo = createMemo(() => demoBySlug(params.name ?? ""));
   return (
     <Show
       when={demo() && pages[demo()!.slug]}
-      fallback={
-        <section class="container-page py-20">
-          <h1 class="text-[1.6rem]">No such demo.</h1>
-          <p class="mt-4">
-            <A href="/demos" class="text-accent underline underline-offset-4">All demos →</A>
-          </p>
-        </section>
-      }
+      fallback={<NoSuchDemo />}
     >
       <Suspense fallback={<div class="container-page pt-20"><div class="skel h-10 w-64" /></div>}>
         <Dynamic component={pages[demo()!.slug]} />

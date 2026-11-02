@@ -14,7 +14,7 @@ export const hero = {
   secondaryHref: "#track",
 } as const;
 
-// Three results, each with the demo that shows it.
+// Three results, each with the demo or research note that shows it.
 export const evidence = {
   id: "evidence",
   h2: "What works today.",
@@ -35,10 +35,10 @@ export const evidence = {
     },
     {
       tag: "interpretability",
-      title: "Shows every neuron, checkpoint by checkpoint",
-      body: "For each neuron of a CTM, at every saved checkpoint: the inputs that push it up and down and how its activity is spread. On a small chess model the clearest neurons track the phase of the game (AUROC up to 0.96). We test our own labels too: none of 12 one-line descriptions survived a one-move near-miss check, so we don't claim to know what the neurons compute yet. In our development SDK; publishing next.",
-      href: "/demos/neurons",
-      link: "See what a chess neuron sees",
+      title: "Records every neuron, checkpoint by checkpoint",
+      body: "Our neuron export records, for every neuron of a CTM at every saved checkpoint, the inputs that push it up and down. With it we tested a claim from Goodfire's essay “Neural Networks Are Already Clean”: that a neuron grows outward from what it already responds to. In two chess training runs it did not, by our pre-registered bar. We don't claim to know what the neurons compute yet. In our development SDK; publishing next.",
+      href: "/research/already-clean",
+      link: "Read the tests and their verdicts",
     },
   ],
 } as const;

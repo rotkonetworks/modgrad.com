@@ -49,7 +49,7 @@ cat > "$OUT/provenance.json" <<JSON
   "choices": {
     "seeds": "all three S2 training seeds are shipped; the page opens on seed 0, the first training seed (a fixed rule, not chosen by results); the headline numbers are the 3-seed means",
     "mazes": "maze_spatial's own held-out eval sets 11s, 17a, 25a, 33a (regenerated with its seeds and exclusions); every maze in each set is measured; the page picks one at random",
-    "ticks": "160, the largest budget of the S2 evaluation; the table also shows 40 and 80",
+    "ticks": "160, the largest budget of the S2 evaluation; the table shows 40, the registered 4 per side, and 160",
     "sets": "17a (any distance >= 4) rather than 17s (distance 4-16) so that 17x17 matches 25a/33a; the results page's 17x17 figure is 17s at 68 ticks"
   }
 }

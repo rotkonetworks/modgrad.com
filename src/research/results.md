@@ -2,14 +2,16 @@
 title: Results
 section: Research
 order: 20
-description: A dated log of modgrad's pre-registered results, newest first, with the verdict each test recorded (YES, NO, INCONCLUSIVE, VOID, or a test's own label), the deciding numbers, and what each one does and does not show.
+description: A dated log of the pre-registered tests behind modgrad's claims, newest first, with the verdict each test recorded (YES, NO, INCONCLUSIVE, VOID, or a test's own label), the deciding numbers, and what each one does and does not show.
 ---
 
 # Results
 
-Newest first. Each test was pre-registered (question, metric, the bar for YES and
-our prediction, written down before it ran) and has its verdict as recorded. The code
-is not published yet.
+Newest first. These are the tests behind this site's claims, not every experiment we
+have run; more work (memory riders, recall, probes) is recorded in the SDK's research
+ledger. Each test here was pre-registered (question, metric, the bar for YES and our
+prediction, written down before it ran) unless its entry says otherwise, and has its
+verdict as recorded. The code is not published yet.
 
 ## Summary
 
@@ -89,7 +91,9 @@ ticks pay in memory if the memory has geography? Each episode writes 24 facts on
 2D sheet so that linked facts sit side by side, and a spatial CTM follows a chain of
 links cell by cell, as the maze CTM spreads along a path. Bar: beat a flat reader by
 10 points at 3 hops (never trained) in every seed, and gain 5 points from 6 to 24
-ticks. Result: +7.2, +7.4 and +9.4 points over the flat reader, and fewer points with
+ticks. Result: +7.2, +7.4 and +9.4 points over the flat reader (but the flat reader
+scored below what the chain-end flag alone gives; against that floor the spatial reader
+is only about +5), and fewer points with
 more ticks (−10.7, −5.0, −1.1), so INCONCLUSIVE by the rule. But no arm learned the
 1-2 hop training task (training accuracy 0.22 to 0.40), so the hypothesis was not
 tested, and more ticks lowered accuracy in every spatial arm. Two changes to the

@@ -7,7 +7,7 @@ import { repos } from "./copy";
 
 export const hero = {
   h1: "AI that remembers, and that you can see inside.",
-  sub: "We are a small research lab working on memory and interpretability. We build Continuous Thought Machines in Rust, publish every test's verdict, misses included, and built the tracker we use to watch it all.",
+  sub: "We are a small research lab working on memory and interpretability. We build Continuous Thought Machines in Rust, publish our test verdicts, misses included, and built the tracker we use to watch it all.",
   primary: "See the demos",
   primaryHref: "/demos",
   secondary: "Track your own runs",
@@ -22,7 +22,7 @@ export const evidence = {
     {
       tag: "reasoning",
       title: "Solves bigger mazes when given more ticks",
-      body: "Trained only on 11×11 mazes, a CTM that marks the path square by square (a simpler setup than the CTM paper's, which writes the route out as moves) solves 99.4% of new 11×11 mazes. A plain recurrent network that is not a CTM does that too. The CTM's edge is on bigger mazes, given more internal ticks than it trained with, and it is modest: at the registered budget of 4 ticks per side it marks the exact path in 71% of 25×25 and 50% of 33×33 mazes, against 67% and 37% for that network. Walking the path it marks, it solves 89% and 77%, and 93% and 81% at 160 ticks, the most we tested (mean of 3 training seeds).",
+      body: "Trained only on 11×11 mazes, a CTM that marks the path square by square (a simpler setup than the CTM paper's, which writes the route out as moves) solves 99.4% of new 11×11 mazes. A plain recurrent network that is not a CTM does that too. The CTM's edge is on bigger mazes, and it is modest: with the same budget for both, 4 ticks per side, it marks the exact path in 71% of 25×25 and 50% of 33×33 mazes, against 67% and 37% for that network. Walking the path it marks, it solves 89% and 77%, and 93% and 81% at 160 ticks, the most we tested (mean of 3 training seeds).",
       href: "/demos/maze",
       link: "Watch it solve a maze",
     },
@@ -47,7 +47,7 @@ export const open = {
   id: "open-science",
   h2: "We publish the misses too.",
   body: [
-    "Each result on our results page was written down before it ran: the question, the bar and the verdict rule. Then we publish the verdict, NO included. Several of our ideas failed that way, and the results page says so.",
+    "The tests behind this site's claims are pre-registered: the question, the bar and the verdict rule are written down before the run. Then we publish the verdict, NO included. Several of our ideas failed that way, and the results page says so.",
   ],
   link: ["All results, with verdicts", "/research/results"],
 } as const;

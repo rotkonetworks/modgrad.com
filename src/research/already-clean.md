@@ -29,7 +29,7 @@ to the entity, but a made-up name does the same (T-offramp). Five came out NO. O
 those moved 51 points in the essay's direction but missed its bar: a shared encoder,
 with the freed budget spent on a wider core, mostly repairs a broken maze model (M-cmp2).
 A normalisation change meant to remove the chess CTM's sink coordinate made it larger
-in every seed (T-sink): the sink is a real unit, not an artifact of the architecture.
+in every seed (T-sink): this normalisation does not remove it, so the sink looks like a unit the network uses.
 The CTM as a memory key fell short of a plain MLP (M3d). And in two training runs, neurons did not measurably grow outward from
 what they already respond to (T-growth, T-growth2); what locality we found follows the
 phase of the game.
@@ -273,8 +273,8 @@ We then tested it (T-sink, pre-registered): a parameter-free LayerNorm on the CT
 state, which makes one dominant coordinate costly, *raised* the sink in all three
 seeds (19.5 / 10.7 / 15.5% → 27.0 / 15.6 / 28.8%). In seed 0 it is still neuron 23
 and still a phase unit; move match rose slightly (+0.7 to +0.8 points); the share of
-neurons passing the growth test did not move (within ±0.8 points). For this unit, the
-architecture does not decide what looks messy.
+neurons passing the growth test did not move (within ±0.8 points). For this unit, the claim
+that architecture decides what looks messy is not supported by this one change.
 
 **Gate sign regimes.** Each neuron's neuron-level model ends in a gate, `v · sigmoid(g)`. We split each
 neuron's readings by the sign of the gate's input and of the value. The essay's

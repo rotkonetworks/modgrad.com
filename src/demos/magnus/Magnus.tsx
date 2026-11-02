@@ -182,7 +182,7 @@ export default function Magnus() {
       </p>
 
       <div class="mt-8 flex flex-wrap items-center gap-x-5 gap-y-3">
-        <div class="seg" role="group" aria-label="How far the position is from what is stored">
+        <div class="seg" role="group" aria-label="How far the position is from the raw store's kept board">
           <button aria-pressed={kind() === "near"} onClick={() => { setKind("near"); pick("near"); }}>Near: 1–4</button>
           <button aria-pressed={kind() === "far"} onClick={() => { setKind("far"); pick("far"); }}>Far: 15–30</button>
         </div>

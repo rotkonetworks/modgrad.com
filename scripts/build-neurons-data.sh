@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Build /demos/neurons from the SDK's T-growth2 seed-0 run: dump every held-out position's
-# neuron values at each checkpoint (`episodes inspect --dump`, branch play-wasm), then
+# neuron values at each checkpoint (`episodes inspect --dump`, SDK branch tasks-episode), then
 # curate and check the cards (scripts/build-neurons-data.py). CPU only.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SITE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-SDK_DIR="${MODGRAD_SDK_DIR:-/steam/rotko/modgrad-play}"
+SDK_DIR="${MODGRAD_SDK_DIR:-/steam/rotko/modgrad}"
 RUN="${RUN:-/steam/rotko/modgrad/benchmarks/t_growth2/seed0}"
 DUMP="${DUMP:-$(mktemp -d)}"
 export MODGRAD_BACKEND=cpu RAYON_NUM_THREADS=4

@@ -24,6 +24,9 @@ export type DrawState = {
   /** Cells of the route walked on the shown tick's mask, from the start. */
   route: [number, number][] | null;
   reached: boolean;
+  /** The shown tick is the answer tick: an unsolved route ends in a red cross there;
+   *  on any other tick its end is a neutral hollow dot. */
+  isAnswer: boolean;
   /** Highlighted pixel under the pointer when drawing walls. */
   hover: number | null;
 };
@@ -123,7 +126,17 @@ export function drawMaze(ctx: CanvasRenderingContext2D, w: number, s: DrawState,
     ctx.stroke();
     ctx.globalAlpha = 1;
   }
-  if (s.route && !s.reached) {
+  if (s.route && !s.reached && !s.isAnswer) {
+    const [x, y] = px(...s.route[s.route.length - 1]);
+    ctx.strokeStyle = th.accent;
+    ctx.lineWidth = Math.max(1.5, cell * 0.14);
+    ctx.fillStyle = th.open;
+    ctx.beginPath();
+    ctx.arc(x, y, Math.max(2.5, cell * 0.38), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  if (s.route && !s.reached && s.isAnswer) {
     const [x, y] = px(...s.route[s.route.length - 1]);
     const q = cell * 0.55;
     ctx.strokeStyle = th.miss;

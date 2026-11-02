@@ -26,6 +26,7 @@
   "final_match": 0.17318832013240334,
   "match_chance": 0.034488309680835175,
   "pass_threshold": 0.75,
+  "selection": "Seed 0 (the first of the run's three seeds), final checkpoint. The feature list, the curation rule (best-AUROC feature per neuron, at most 2 neurons per feature, top 10, plus the sink and the most double-negative neuron) and the near-miss rule (same game, one ply apart, pass at 0.75) were written into this script after an exploratory look at which features the neurons' values correlate with, and before any near-miss result was computed. Nothing was changed after.",
   "cards": [
     {
       "neuron": 61,
@@ -136,5 +137,5 @@
       "pass": false
     }
   ],
-  "sdk_commit": "63ea9545f42a6c6b2b1cfef381fc0eed54b9d8b5"
+  "sdk_commit": "09e6fa89fdf9bb66a59260ff80bde162840c34fc"
 }

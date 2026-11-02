@@ -1,0 +1,12 @@
+{
+  "seed": 0,
+  "params": 27522,
+  "checked": 2600,
+  "mismatches": 0,
+  "ms_per_forward_node": {
+    "11s": 158,
+    "17a": 384,
+    "25a": 817,
+    "33a": 1573
+  }
+}

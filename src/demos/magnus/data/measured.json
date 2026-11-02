@@ -62,10 +62,10 @@
     "mismatches": 0
   },
   "timing_ms": {
-    "load": 16,
-    "recall_median": 0.45,
-    "recall_p99": 2.15
+    "load": 18,
+    "recall_median": 0.48,
+    "recall_p99": 2.42
   },
-  "sdk_commit": "74b2e9b50d82d3cd77c4e13c63bf997141789c58",
+  "sdk_commit": "09e6fa89fdf9bb66a59260ff80bde162840c34fc",
   "measured": "2026-11-02"
 }

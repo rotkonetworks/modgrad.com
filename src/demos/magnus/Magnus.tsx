@@ -144,7 +144,7 @@ export default function Magnus() {
   const [progress, setProgress] = createSignal(0);
   const [error, setError] = createSignal<string | null>(null);
   const [kind, setKind] = createSignal<Kind>("far");
-  const [base, setBase] = createSignal<Arm>("raw");
+  const [base, setBase] = createSignal<Arm>("sketch");
   const [cueIdx, setCueIdx] = createSignal(0);
   const [ply, setPly] = createSignal<number | null>(null);
 
@@ -189,8 +189,8 @@ export default function Magnus() {
         <button class="btn" disabled={!data()} onClick={() => pick(kind())}>New position</button>
         <div class="seg" role="group" aria-label="Compare against">
           <span class="px-3 py-[.42rem] text-[.85rem] text-mute">vs</span>
-          <button aria-pressed={base() === "raw"} onClick={() => setBase("raw")}>Raw board</button>
           <button aria-pressed={base() === "sketch"} onClick={() => setBase("sketch")}>Random key</button>
+          <button aria-pressed={base() === "raw"} onClick={() => setBase("raw")}>Raw board</button>
         </div>
       </div>
       <p class="mt-3 text-[.86rem] text-mute max-w-[70ch]">
@@ -268,7 +268,7 @@ export default function Magnus() {
             </tr>
           </thead>
           <tbody>
-            <For each={[["learned", R.near.arms.learned, R.far.arms.learned], ["raw", R.near.arms.raw, R.far.arms.raw], ["sketch", R.near.arms.sketch, R.far.arms.sketch]] as const}>
+            <For each={[["learned", R.near.arms.learned, R.far.arms.learned], ["sketch", R.near.arms.sketch, R.far.arms.sketch], ["raw", R.near.arms.raw, R.far.arms.raw]] as const}>
               {([arm, n, f]) => (
                 <tr class="border-b border-line">
                   <td class="py-2">{ARM_LABEL[arm]}</td>
@@ -284,7 +284,10 @@ export default function Magnus() {
             Chance is 1 in 10,000. The encoder (426,560 weights, 1.7 MB) is shared by all games and not counted in the 32 bytes. It was trained on other games from the same month, never on these.
           </p>
           <p>
-            Data: the Lichess open database, January 2013 (CC0). Player names are replaced by keyed hashes.
+            This is the smaller of the two stores in the pre-registered test (100,000 games do not fit in a page), at 32 bytes a game, with the encoder from the first training seed; with 100,000 games the learned key's accuracy is lower (0.745 against 0.866 on the pre-registered measure). The other settings are in the results.
+          </p>
+          <p>
+            Data: the Lichess open database, January 2013 (CC0). Player names are replaced by keyed hashes. "Magnus" names the idea; the players are anonymous Lichess players.
           </p>
           <p>
             Measured by <span class="font-mono">scripts/measure-magnus.ts</span> on {measured.measured}; the export is <span class="font-mono">magnus_export</span> in the SDK at {measured.sdk_commit.slice(0, 7)}. The pre-registered test and its full results:{" "}

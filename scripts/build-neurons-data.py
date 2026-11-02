@@ -9,7 +9,9 @@ RUN_DIR  benchmarks/t_growth2/seed0 in the SDK: bc.json, bc.log, neurons.jsonl (
 DUMP_DIR `episodes inspect --dump` output: every held-out position's 128 neuron values
          at the last tick, z_<checkpoint>.f32, [positions x 128], in positions.jsonl order
 
-What it does, all fixed here before looking at the cards:
+What it does. The feature list was chosen after an exploratory look at which features the
+neurons correlate with; the rest (curation, near-miss rule, 0.75 bar) was then fixed here
+before any near-miss result was computed. Not a pre-registered test:
 1. Features of a position, from its board (FEN) and the teacher's next move (the move
    the model is trained to imitate; the model sees the board and the legal moves, not
    which one was played). FEATURES below, each with the line the card shows.
@@ -210,6 +212,11 @@ measured = {
     "eval_match_by_checkpoint": match,
     "final_match": bc["match_by_tick"][-1], "match_chance": bc["match_chance"],
     "pass_threshold": PASS,
+    "selection": ("Seed 0 (the first of the run's three seeds), final checkpoint. The feature list, the curation rule "
+                  "(best-AUROC feature per neuron, at most 2 neurons per feature, top 10, plus the sink and the most "
+                  "double-negative neuron) and the near-miss rule (same game, one ply apart, pass at 0.75) were written "
+                  "into this script after an exploratory look at which features the neurons' values correlate with, "
+                  "and before any near-miss result was computed. Nothing was changed after."),
     "cards": [{"neuron": c["neuron"], "why": c["why"], "headline": c["headline"], "auroc": round(c["auroc"], 4),
                "near_miss_pairs": c["near_miss"]["pairs"], "near_miss_on_side": c["near_miss"]["on_side"],
                "pass": c["near_miss"]["pass"]} for c in cards],

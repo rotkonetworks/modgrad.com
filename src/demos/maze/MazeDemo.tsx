@@ -3,14 +3,18 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import { useDocMeta } from "@/lib/meta";
 import { boardUrl } from "@/demos/registry";
 import { drawMaze, geometry, type Layer, type MazeTheme } from "./draw";
-import { bestTick, parseMazes, routeCells, type Maze, type MazeOut, type MazeSet } from "./mazes";
+import { DX, DY, bestTick, parseMazes, routeCells, type Maze, type MazeOut, type MazeSet } from "./mazes";
 import measured from "./data/measured.json";
 import mazesUrl from "./data/mazes.bin?url";
 
 const TICKS = measured.ticks;
 const SETS = ["11s", "17a", "25a", "33a"] as const;
 type SetName = (typeof SETS)[number];
-const M = measured.sets as Record<SetName, { side: number; cells: number; n: number; solve: Record<string, number> }>;
+type SetStats = { side: number; cells: number; n: number; solve_by_seed: Record<string, number>[]; mean: Record<string, number>; exact_mean: Record<string, number> };
+const M = measured.sets as unknown as Record<SetName, SetStats>;
+const SEEDS = measured.seeds;
+const MISMATCHES = measured.wasm_parity.reduce((a, p) => a + (p.mismatches ?? 0), 0);
+const CHECKED = measured.wasm_parity.reduce((a, p) => a + p.checked, 0);
 const pct = (x: number) => `${(100 * x).toFixed(1)}%`;
 const PLAY_MS = 3600; // one pass over all ticks
 
@@ -47,6 +51,7 @@ export default function MazeDemo() {
   const [runMs, setRunMs] = createSignal(0);
   const [busy, setBusy] = createSignal(true);
   const [engine, setEngine] = createSignal<"loading" | "ready" | "error">("loading");
+  const [seed, setSeed] = createSignal(measured.default_seed);
   const [error, setError] = createSignal<string | null>(null);
   const [tick, setTick] = createSignal(0);
   const [playing, setPlaying] = createSignal(false);
@@ -65,7 +70,7 @@ export default function MazeDemo() {
     if (!worker) return;
     setBusy(true);
     setPlaying(false);
-    worker.postMessage({ id: ++reqId, side: m.side, open: m.open, start: m.start, goal: m.goal, ticks: TICKS });
+    worker.postMessage({ type: "run", id: ++reqId, side: m.side, open: m.open, start: m.start, goal: m.goal, ticks: TICKS });
   };
 
   const pickMaze = (name: SetName) => {
@@ -78,6 +83,7 @@ export default function MazeDemo() {
 
   onMount(() => {
     worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+    worker.postMessage({ type: "seed", seed: seed() });
     worker.onmessage = (e) => {
       const msg = e.data;
       if (msg.type === "ready") setEngine("ready");
@@ -112,6 +118,15 @@ export default function MazeDemo() {
     });
   });
 
+  const pickSeed = (s: number) => {
+    if (s === seed() || !worker) return;
+    setSeed(s);
+    setEngine("loading");
+    worker.postMessage({ type: "seed", seed: s });
+    const m = maze();
+    if (m) { setOut(null); run(m); }
+  };
+
   // run whenever the maze changes (debounced for drawing)
   let debounce = 0;
   createEffect(() => {
@@ -145,6 +160,30 @@ export default function MazeDemo() {
     if (!o) return null;
     const b = bestTick(o.entropy, o.ticks);
     return { tick: b, solved: o.solved[b] };
+  });
+  // shown once playback has reached the answer tick (or stopped)
+  const answerShown = () => !!answer() && (!playing() || tick() >= answer()!.tick);
+  // is the goal reachable at all? (a drawn maze may wall it off)
+  const reachable = createMemo(() => {
+    const m = maze();
+    if (!m) return true;
+    const k = (m.side - 1) / 2;
+    const seen = new Uint8Array(k * k);
+    const q: [number, number][] = [m.start];
+    seen[m.start[0] * k + m.start[1]] = 1;
+    while (q.length) {
+      const [y, x] = q.pop()!;
+      if (y === m.goal[0] && x === m.goal[1]) return true;
+      for (let d = 0; d < 4; d++) {
+        const ny = y + DY[d], nx = x + DX[d];
+        if (ny < 0 || nx < 0 || ny >= k || nx >= k || seen[ny * k + nx]) continue;
+        const gap = (2 * y + 1 + DY[d]) * m.side + 2 * x + 1 + DX[d];
+        if (!m.open[gap] || !m.open[(2 * ny + 1) * m.side + 2 * nx + 1]) continue;
+        seen[ny * k + nx] = 1;
+        q.push([ny, nx]);
+      }
+    }
+    return false;
   });
 
   // colour scale for the change layer: the 98th percentile of |Δp| over the run
@@ -200,7 +239,8 @@ export default function MazeDemo() {
       route = routeCells(m.start, o.routes[t]);
       reached = o.solved[t];
     }
-    drawMaze(ctx, w, { side: m.side, open: m.open, start: m.start, goal: m.goal, p, pPrev, act, layer: layer(), changeScale: changeScale(), route, reached, hover: drawMode() ? hover() : null }, theme());
+    const isAnswer = !!answer() && t === answer()!.tick && answerShown() && reachable();
+    drawMaze(ctx, w, { side: m.side, open: m.open, start: m.start, goal: m.goal, p, pPrev, act, layer: layer(), changeScale: changeScale(), route, reached, isAnswer, hover: drawMode() ? hover() : null }, theme());
   }
   createEffect(() => {
     maze(); out(); tick(); layer(); hover(); drawMode();
@@ -239,6 +279,9 @@ export default function MazeDemo() {
       <p class="mt-4 text-[1.06rem] text-dim max-w-[64ch] leading-relaxed">
         A Continuous Thought Machine that runs the same small network at every pixel of the maze, for {TICKS} internal ticks. It was trained only on {sideLabel("11s")} mazes. Watch where its path estimate changes at each tick, then the route it walks on its own estimate. Nothing here reads the walls except the model.
       </p>
+      <p class="mt-3 text-[.92rem] text-mute max-w-[72ch] leading-relaxed">
+        This is an easier version of the CTM paper's maze task: the model marks which squares are on the path, learning from a label on every square, instead of writing the route out as moves. A plain recurrent network trained the same way (DeepThinking-style, not a CTM; our maze_dt run) also solves {sideLabel("11s")} mazes; the CTM's edge is size: at the pre-registered budget of 4 ticks per side it marks the exact path in {pct(M["25a"].exact_mean["100"])} of 25×25 and {pct(M["33a"].exact_mean["132"])} of 33×33 mazes, against that network's 66.6% and 37.2% (3-seed means).
+      </p>
 
       <div class="mt-8 grid gap-6 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] items-start">
         <div class="card min-w-0">
@@ -270,7 +313,7 @@ export default function MazeDemo() {
               <span><span class="inline-block w-2.5 h-2.5 rounded-sm align-middle mr-1.5" style={{ background: "#f59e0b" }} />where the path estimate changed at this tick</span>
               <span><span class="inline-block w-2.5 h-2.5 rounded-sm align-middle mr-1.5 opacity-50" style={{ background: "var(--accent)" }} />path estimate</span>
             </Show>
-            <span><span class="inline-block w-4 h-1 rounded align-middle mr-1.5" style={{ background: "var(--accent)" }} />route walked on this tick's estimate</span>
+            <span><span class="inline-block w-4 h-1 rounded align-middle mr-1.5" style={{ background: "var(--accent)" }} />route walked on this tick's estimate (a hollow dot where it stops short)</span>
           </div>
         </div>
 
@@ -279,6 +322,12 @@ export default function MazeDemo() {
             <div class="flex flex-wrap gap-2">
               <button class="btn btn-primary" disabled={!sets()} onClick={() => pickMaze(setName())}>New maze</button>
               <button class="btn" disabled={!out() || busy()} onClick={() => { setTick(0); setPlaying(true); }}>Replay ticks</button>
+            </div>
+            <div>
+              <p class="eyebrow text-[.8rem]">Training seed</p>
+              <div class="seg mt-2" role="group" aria-label="training seed">
+                <For each={SEEDS}>{(s) => <button aria-pressed={seed() === s} onClick={() => pickSeed(s)}>{s}</button>}</For>
+              </div>
             </div>
             <div>
               <p class="eyebrow text-[.8rem]">Size</p>
@@ -311,11 +360,13 @@ export default function MazeDemo() {
 
           <div class="card">
             <p class="eyebrow text-[.8rem]">Its answer</p>
-            <Show when={answer()} fallback={<div class="skel h-12 mt-2" />}>
-              <p class="mt-2 text-[1.05rem] fade-in">
-                <span class={answer()!.solved ? "ok font-600" : "miss font-600"}>{answer()!.solved ? "✓ Solved" : "✗ Not solved"}</span>
-                <span class="text-dim"> · the route on its most certain tick, {answer()!.tick + 1}</span>
-              </p>
+            <Show when={answerShown()} fallback={<div class="skel h-12 mt-2" />}>
+              <Show when={reachable()} fallback={<p class="mt-2 text-[1.05rem] fade-in">No route exists in this maze.</p>}>
+                <p class="mt-2 text-[1.05rem] fade-in">
+                  <span class={answer()!.solved ? "ok font-600" : "miss font-600"}>{answer()!.solved ? "✓ Solved" : "✗ Not solved"}</span>
+                  <span class="text-dim"> · the route on its most certain tick, {answer()!.tick + 1}</span>
+                </p>
+              </Show>
               <p class="mt-1 text-[.84rem] text-mute">Computed on your device in {(runMs() / 1000).toFixed(2)} s.</p>
               <Show when={custom()}><p class="mt-1 text-[.84rem] text-mute">Your maze is not in the measured set below.</p></Show>
             </Show>
@@ -326,7 +377,7 @@ export default function MazeDemo() {
       <div class="mt-12 max-w-[760px]">
         <h2 class="text-[1.35rem] tracking-[-0.02em]">How often it solves the mazes this page offers</h2>
         <p class="mt-2 text-dim text-[.95rem] leading-relaxed">
-          Every maze in each set, none seen in training. The answer for a budget is the route walked on the most certain tick within it.
+          Every maze in each set, none seen in training. The answer for a budget is the route walked on the most certain tick within it. Each cell is the mean of the three training seeds, with seeds 0 / 1 / 2 below. The pre-registered budget is 4 ticks per side of the maze; 160 is the most we tested, and larger mazes are still improving there.
         </p>
         <table class="mt-4 w-full text-[.95rem] tabular-nums">
           <thead>
@@ -334,8 +385,8 @@ export default function MazeDemo() {
               <th class="py-2 font-500">Maze</th>
               <th class="py-2 font-500 text-right">Mazes</th>
               <th class="py-2 font-500 text-right">40 ticks</th>
-              <th class="py-2 font-500 text-right">80 ticks</th>
-              <th class="py-2 font-500 text-right">160 ticks</th>
+              <th class="py-2 font-500 text-right">4 per side (registered)</th>
+              <th class="py-2 font-500 text-right">160 (most tested)</th>
             </tr>
           </thead>
           <tbody>
@@ -344,9 +395,18 @@ export default function MazeDemo() {
                 <tr class="border-b border-line">
                   <td class="py-2">{sideLabel(n)}{n === "11s" ? " (trained size)" : ""}</td>
                   <td class="py-2 text-right">{M[n].n.toLocaleString("en")}</td>
-                  <td class="py-2 text-right">{pct(M[n].solve["40"])}</td>
-                  <td class="py-2 text-right">{pct(M[n].solve["80"])}</td>
-                  <td class="py-2 text-right font-600">{pct(M[n].solve["160"])}</td>
+                  <For each={["40", String(4 * M[n].side), "160"]}>
+                    {(t, i) => (
+                      <td class="py-2 text-right align-top">
+                        <div class={i() === 1 ? "font-650" : "font-500"}>{pct(M[n].mean[t])}<Show when={i() === 1}><span class="text-mute text-[.72rem] font-400"> at {t}</span></Show></div>
+                        <div class="text-[.72rem] text-mute whitespace-nowrap">
+                          <For each={M[n].solve_by_seed}>
+                            {(bs, i) => <>{i() ? " / " : ""}<span class={i() === seed() ? "text-dim underline underline-offset-2" : ""}>{(100 * bs[t]).toFixed(1)}</span></>}
+                          </For>
+                        </div>
+                      </td>
+                    )}
+                  </For>
                 </tr>
               )}
             </For>
@@ -354,11 +414,11 @@ export default function MazeDemo() {
         </table>
         <div class="mt-4 flex flex-col gap-2 text-[.86rem] text-mute leading-relaxed">
           <p>
-            The model has {measured.model.params.toLocaleString("en")} weights and trained with 20 to 40 ticks; bigger mazes need more ticks than it trained with. These weights are the training seed that did best on large mazes, of three; the mean over the three is in the results.
+            The model has {measured.model.params.toLocaleString("en")} weights and trained with 20 to 40 ticks; bigger mazes need more ticks than it trained with. The page opens on training seed 0, the first of the three; all three are here. The 11×11, 25×25 and 33×33 means are the results page's numbers; its 17×17 figure is a different set (start and goal 4 to 16 steps apart).
             {" "}The {sideLabel("11s")} mazes have start and goal 4 to 16 steps apart; the others any distance from 4.
           </p>
           <p>
-            Measured with the same Rust code this page runs, compiled natively, by <span class="font-mono">maze_demo_export</span> in the SDK at {measured.sdk_commit.slice(0, 7)}; <span class="font-mono">scripts/measure-maze.ts</span> checks the WebAssembly build against it maze by maze ({measured.wasm_parity.mismatches} differences). Full results:{" "}
+            Measured with the same Rust code this page runs, compiled natively, by <span class="font-mono">maze_demo_export</span> in the SDK at {measured.sdk_commit.slice(0, 7)}; <span class="font-mono">scripts/measure-maze.ts</span> checks the WebAssembly build against it on every maze for every seed ({CHECKED.toLocaleString("en")} runs, {MISMATCHES} differences). Full results:{" "}
             <A href="/research/results" class="text-accent underline underline-offset-4">Results</A>.
           </p>
           <Show when={trained}>

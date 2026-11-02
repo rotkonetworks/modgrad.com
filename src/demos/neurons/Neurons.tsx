@@ -217,7 +217,10 @@ export default function Neurons() {
 
       <div class="mt-10 max-w-[760px] flex flex-col gap-2 text-[.86rem] text-mute leading-relaxed">
         <p>
-          None of the twelve headlines needs to hold: they are the single property, from a short fixed list, that best separates each neuron's values. The positions are the model's {measured.positions.toLocaleString("en")} held-out ones; "next" is the move the imitated player made, which the model does not see.
+          The property list was chosen after an exploratory look at which properties the neurons correlate with; the selection rule and the near-miss bar (0.75) were then fixed before any near-miss result was computed. This is not a pre-registered test. The rule: for each neuron, the listed property that best separates its values; at most two neurons per property, the ten clearest, plus the sink and the neuron most often in the double-negative regime. Training seed 0, the first of three, at its final checkpoint.
+        </p>
+        <p>
+          None of the twelve headlines needs to hold: they are the single property, from the list above, that best separates each neuron's values. The positions are the model's {measured.positions.toLocaleString("en")} held-out ones; "next" is the move the imitated player made, which the model does not see.
         </p>
         <p>
           We also tested whether neurons grow toward related inputs during training; they did not, by our pre-registered bar (

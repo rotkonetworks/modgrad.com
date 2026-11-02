@@ -36,7 +36,7 @@ export const evidence = {
     {
       tag: "interpretability",
       title: "Records every neuron, checkpoint by checkpoint",
-      body: "Our neuron export records, for every neuron of a CTM at every saved checkpoint, the inputs that push it up and down. With it we tested a claim from Goodfire's essay “Neural Networks Are Already Clean”: that a neuron grows outward from what it already responds to. In two chess training runs it did not, by our pre-registered bar. We don't claim to know what the neurons compute yet. In our development SDK; publishing next.",
+      body: "Our neuron export records, for every neuron of a CTM at every saved checkpoint, the inputs that push it up and down. With it we tested a claim from Goodfire's essay “Neural Networks Are Already Clean”: that a neuron grows outward from what it already responds to. In two chess training runs it did not, by our pre-registered bar. We don't claim to know what the neurons compute yet. In our development SDK, not published yet.",
       href: "/research/already-clean",
       link: "Read the tests and their verdicts",
     },

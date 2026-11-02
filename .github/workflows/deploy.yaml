@@ -26,9 +26,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3 (pinned by commit: these steps hold DEPLOY_KEY)
 
-      - uses: actions/setup-node@v3
+      - uses: actions/setup-node@3235b876344d2a9aa001b8d1453c930bba69e610 # v3 (pinned by commit: these steps hold DEPLOY_KEY)
         with:
           node-version: ${{ env.NODE_VERSION }}
 
@@ -50,12 +50,12 @@ jobs:
           # image is built below, on this runner (the host has 2 cores and ~1 GB)
           tar czf site.tar.gz dist/ server/ deploy/
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3 (pinned by commit: these steps hold DEPLOY_KEY)
 
       # modgrad-server + CLI (native) and the dashboard with its wasm, in one
       # image; layers and the cargo cache mounts persist in the Actions cache
       - name: Build app image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6 (pinned by commit: these steps hold DEPLOY_KEY)
         with:
           context: .
           file: deploy/obs/Containerfile
@@ -69,7 +69,7 @@ jobs:
         run: docker save localhost/${{ env.APP_CONTAINER }}:${{ env.APP_SRC }} | gzip > app-image.tar.gz && ls -lh app-image.tar.gz
 
       - name: Upload site
-        uses: appleboy/scp-action@v0.1.5
+        uses: appleboy/scp-action@5878fc908fe21ff5041828e0e01da8a0f89f18c5 # v0.1.5 (pinned by commit: these steps hold DEPLOY_KEY)
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
@@ -78,7 +78,7 @@ jobs:
           target: /home/${{ secrets.DEPLOY_USER }}/
 
       - name: Deploy containers
-        uses: appleboy/ssh-action@v1.0.0
+        uses: appleboy/ssh-action@55dabf81b49d4120609345970c91507e2d734799 # v1.0.0 (pinned by commit: these steps hold DEPLOY_KEY)
         env:
           JMAP_URL: ${{ secrets.JMAP_URL }}
           JMAP_USER: ${{ secrets.JMAP_USER }}
@@ -130,25 +130,33 @@ jobs:
             # form (From = JMAP_USER). The secrets go in by name (-e VAR), not on the
             # command line. HTTP/3 is off (no --h3): QUIC would need a UDP port and a
             # certificate on this host.
-            # SSH door: published on the host's port APP_SSH_PORT. It is reachable
-            # from outside only once the OPERATOR forwards that TCP port to this
-            # host in the firewall / haproxy (plain TCP, not HTTP). Until then the
-            # sign-in page shows an `ssh -p 2222 modgrad.com login` that does not connect.
+            # SSH door: published on the host's loopback port APP_SSH_PORT only. It is
+            # reachable from outside once the OPERATOR forwards a public TCP port to
+            # 127.0.0.1:APP_SSH_PORT (haproxy tcp mode, or the firewall; plain TCP, not
+            # HTTP). Until then the sign-in page shows an `ssh -p 2222 modgrad.com login`
+            # that does not connect.
             MODGRAD_JMAP_URL="${JMAP_URL%/}/.well-known/jmap" \
             MODGRAD_JMAP_USER="$JMAP_USER" \
             MODGRAD_JMAP_PASS="$JMAP_PASS" \
             podman run -d \
               --name ${{ env.APP_CONTAINER }} \
               --network ${{ env.NETWORK }} \
-              -p ${{ env.APP_SSH_PORT }}:2222 \
+              -p 127.0.0.1:${{ env.APP_SSH_PORT }}:2222 \
               -v ${{ env.APP_VOLUME }}:/data \
               -e MODGRAD_JMAP_URL -e MODGRAD_JMAP_USER -e MODGRAD_JMAP_PASS \
+              --memory 700m --memory-swap 700m --pids-limit 512 \
+              --cap-drop ALL --security-opt no-new-privileges \
               --restart unless-stopped \
               "$APP_IMAGE" \
               --public-url ${{ env.APP_PUBLIC_URL }} \
               --mail jmap \
               --ssh 0.0.0.0:2222 \
-              --mcp
+              --mcp \
+              --quota-account-mb 1024 --quota-any-account --quota-anon-mb 200 --quota-runs-per-project 100 \
+              --anon-retention-days 30 --retention-dry-run \
+              --trust-proxy 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7
+            # (free-tier sizes: placeholders until decided; docs/design/obs-storage.md §2.3)
+            # retention only logs what it would delete until --retention-dry-run is removed
             # nginx resolves modgrad-app when it starts: refuse to go on (and leave
             # the running nginx alone) if the app did not come up
             sleep 3
@@ -169,9 +177,7 @@ jobs:
             podman run -d \
               --name ${{ env.API_CONTAINER }} \
               --network ${{ env.NETWORK }} \
-              -e JMAP_URL="$JMAP_URL" \
-              -e JMAP_USER="$JMAP_USER" \
-              -e JMAP_PASS="$JMAP_PASS" \
+              -e JMAP_URL -e JMAP_USER -e JMAP_PASS \
               -e MAIL_FROM="noreply@rotko.net" \
               -e MAIL_TO="modgrad@rotko.net" \
               -e PORT="${{ env.API_PORT }}" \
@@ -221,8 +227,13 @@ jobs:
               podman logs --tail 50 ${{ env.APP_CONTAINER }}
               exit 1
             fi
-            curl -fs http://127.0.0.1:${{ env.CONTAINER_PORT }}/app/ | grep -q 'id="app"' || {
+            # `/` answers curl's */* with the plain-text quickstart; ask for HTML like a browser
+            curl -fs -H 'Accept: text/html' http://127.0.0.1:${{ env.CONTAINER_PORT }}/app/ | grep -q 'id="app"' || {
               echo "modgrad-app dashboard not served at /app/"
+              exit 1
+            }
+            curl -fs http://127.0.0.1:${{ env.CONTAINER_PORT }}/app/llms.txt | grep -q 'QUICKSTART' || {
+              echo "modgrad-app quickstart not served at /app/llms.txt"
               exit 1
             }
 

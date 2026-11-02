@@ -27,27 +27,17 @@
 //! them in [`RunData::skipped`].
 //!
 //! No network, no background threads. Dependencies: serde, serde_json,
-//! base64, and the sibling no_std crate modgrad-obs-analysis (kernels).
+//! base64, and the sibling no_std crates modgrad-obs-analysis (kernels) and
+//! modgrad-obs-format (line types and the one streaming JSONL parser).
 //!
 
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-/// Maximum number of f32 elements accepted by one [`Run::log_array`] call
-/// (256 Ki elements = 1 MiB raw, ~1.4 MiB as base64). Larger arrays must be
-/// reduced first, e.g. with [`downsample`].
-pub const MAX_ARRAY_ELEMS: usize = 256 * 1024;
-
-/// Reserved metric keys that [`Run::log`] refuses.
-pub const RESERVED_KEYS: [&str; 2] = ["step", "t"];
 
 #[derive(Debug)]
 pub enum ObsError {
@@ -58,6 +48,8 @@ pub enum ObsError {
     ShapeMismatch { key: String, shape: Vec<usize>, len: usize },
     /// A metric key collides with `step` or `t`.
     ReservedKey(String),
+    /// An array declared more than [`MAX_SHAPE_DIMS`] dimensions (review r13).
+    TooManyDims { key: String, dims: usize, cap: usize },
 }
 
 impl std::fmt::Display for ObsError {
@@ -68,6 +60,7 @@ impl std::fmt::Display for ObsError {
                 write!(f, "array {key}: {elems} elements exceeds cap {cap}; use modgrad_obs::downsample")
             }
             ObsError::ShapeMismatch { key, shape, len } => write!(f, "array {key}: shape {shape:?} != len {len}"),
+            ObsError::TooManyDims { key, dims, cap } => write!(f, "array {key}: {dims} dimensions exceeds the cap of {cap}; reshape (drop size-1 dimensions)"),
             ObsError::ReservedKey(k) => write!(f, "metric key {k:?} is reserved"),
         }
     }
@@ -78,6 +71,12 @@ impl From<io::Error> for ObsError {
         ObsError::Io(e)
     }
 }
+
+/// Distinct metric keys one run may have. Readers build a column per key
+/// over the run's rows, so keys x rows is what a read costs; a run that
+/// adds a new key on every row made a 214 KB write cost 4.7 GB to read
+/// (review r10).
+pub const MAX_RUN_KEYS: usize = 4096;
 
 /// Provenance written into `config.json` under `meta`.
 #[derive(Debug, Clone, Serialize, Default)]
@@ -142,6 +141,68 @@ pub struct Run {
     /// Run summary (W&B semantics): last value of every logged scalar,
     /// overridable with [`Run::summary`]. Written to `summary.json`.
     summary: Map<String, Value>,
+    /// Every metric (`m:`) and array (`a:`) key the run has, persisted in
+    /// [`KEYS_FILE`]: what [`MAX_RUN_KEYS`] counts. Kept apart from the
+    /// summary, which is only written at finish (review r11: a reopen or a
+    /// restart reset a count taken from the summary).
+    keys: std::collections::BTreeSet<String>,
+    /// Whether `summary` and `keys` have been read from the run directory. A reopened run
+    /// ([`Run::open_existing`]) reads neither until a call needs them (review r13: a store of
+    /// 2,200 idle runs held every run's summary map and key set, 740 MB, and could not start).
+    loaded: bool,
+    /// `summary` has changes not yet in `summary.json` ([`Run::persist_summary`]).
+    summary_dirty: bool,
+}
+
+/// The run's key set (see [`Run::key_count_with`]).
+pub const KEYS_FILE: &str = ".keys.json";
+
+fn write_keys(dir: &Path, keys: &std::collections::BTreeSet<String>) -> io::Result<()> {
+    let tmp = dir.join(".keys.json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(keys)?)?;
+    std::fs::rename(tmp, dir.join(KEYS_FILE))
+}
+
+/// Key sets that were scanned but could not be written to [`KEYS_FILE`] (a full or read-only
+/// disk), kept so a reopened writer does not scan the run's files again (review r14: every
+/// reopen of such a run re-read its whole history). At most [`UNSAVED_KEYS`] runs, so this is
+/// bounded however many runs fail; one set is at most [`MAX_RUN_KEYS`] keys.
+static UNSAVED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::collections::BTreeSet<String>>>> = std::sync::OnceLock::new();
+const UNSAVED_KEYS: usize = 8;
+
+fn unsaved() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, std::collections::BTreeSet<String>>> {
+    UNSAVED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Remove the temp files a writer leaves when the process dies between writing and renaming
+/// (`config.json.tmp`, `summary.json.tmp`, [`KEYS_FILE`]`.tmp`). For a store at startup, before
+/// any writer is open (review r14: they accumulated after every `kill -9`).
+pub fn sweep_writer_tmp(dir: &Path) -> usize {
+    ["config.json.tmp", "summary.json.tmp", ".keys.json.tmp"].iter().filter(|f| std::fs::remove_file(dir.join(f)).is_ok()).count()
+}
+
+/// Every metric and array key in a run directory, from its files (a run
+/// from before [`KEYS_FILE`]).
+fn scan_keys(dir: &Path) -> std::collections::BTreeSet<String> {
+    use std::io::BufRead;
+    #[derive(Deserialize)]
+    struct K {
+        key: String,
+    }
+    let mut out = std::collections::BTreeSet::new();
+    // line by line: a run's whole history is not read into memory for its keys (review r13)
+    let lines = |f: &str| std::fs::File::open(dir.join(f)).map(|f| std::io::BufReader::new(f).lines().map_while(Result::ok)).into_iter().flatten();
+    for l in lines("metrics.jsonl") {
+        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&l) {
+            out.extend(m.keys().filter(|k| !RESERVED_KEYS.contains(&k.as_str())).map(|k| format!("m:{k}")));
+        }
+    }
+    for l in lines("arrays.jsonl") {
+        if let Ok(k) = serde_json::from_str::<K>(&l) {
+            out.insert(format!("a:{}", k.key));
+        }
+    }
+    out
 }
 
 /// One logged value, mirroring W&B's value types: a scalar goes to the
@@ -231,21 +292,70 @@ fn write_line(f: &mut File, mut line: String) -> io::Result<()> {
     f.flush()
 }
 
+/// Fill `buf` from `f` at `offset` without moving a cursor anyone else uses. `pread` on unix; a
+/// seek and read elsewhere (the crate is also built for `wasm32-unknown-unknown`, where this is
+/// never reached at run time but must compile: review r14, the wasm build failed from a clean tree).
+#[cfg(unix)]
+fn read_exact_at(f: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(f, buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at(f: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = f;
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_exact(buf)
+}
+
 /// If `p` ends in a partial line (a crash mid-write), truncate it back to
 /// its last newline so the next append starts on a fresh line. Returns the
 /// number of bytes dropped.
 pub fn repair_tail(p: &Path) -> io::Result<u64> {
-    let bytes = match std::fs::read(p) {
-        Ok(b) => b,
+    let f = match OpenOptions::new().read(true).write(true).open(p) {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     };
-    if bytes.is_empty() || bytes.last() == Some(&b'\n') {
+    // from the end in blocks: only the torn tail is read, never the file (review r13: a startup
+    // over many runs read every history whole)
+    let len = f.metadata()?.len();
+    let mut buf = [0u8; 8192];
+    let (mut end, mut keep) = (len, 0u64);
+    if len > 0 {
+        let mut last = [0u8; 1];
+        read_exact_at(&f, &mut last, len - 1)?;
+        if last[0] == b'\n' {
+            return Ok(0);
+        }
+    }
+    while end > 0 {
+        let start = end.saturating_sub(buf.len() as u64);
+        let n = (end - start) as usize;
+        read_exact_at(&f, &mut buf[..n], start)?;
+        if let Some(i) = buf[..n].iter().rposition(|&b| b == b'\n') {
+            keep = start + i as u64 + 1;
+            break;
+        }
+        end = start;
+    }
+    if len == 0 {
         return Ok(0);
     }
-    let keep = bytes.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0);
-    OpenOptions::new().write(true).open(p)?.set_len(keep as u64)?;
-    Ok((bytes.len() - keep) as u64)
+    f.set_len(keep)?;
+    Ok(len - keep)
+}
+
+/// Repair the torn tails of a run directory's JSONL files and return their lengths
+/// ([`JSONL_FILES`] order): what [`Run::committed`] would say, without opening the run.
+pub fn repaired_lengths(dir: &Path) -> io::Result<[u64; 3]> {
+    let mut out = [0u64; 3];
+    for (o, f) in out.iter_mut().zip(JSONL_FILES) {
+        let p = dir.join(f);
+        repair_tail(&p)?;
+        *o = std::fs::metadata(&p).map_or(0, |m| m.len());
+    }
+    Ok(out)
 }
 
 /// The JSONL files of a run, in the order used by [`Run::committed`] and
@@ -271,7 +381,11 @@ pub fn metric_line(step: u64, t: f64, kv: &[(&str, f64)]) -> Result<String, ObsE
 #[allow(clippy::too_many_arguments)]
 pub fn array_line(step: u64, t: f64, key: &str, kind: &str, shape: &[usize], data: &[f32], labels: Option<&[f32]>, edges: Option<&[f64]>) -> Result<String, ObsError> {
     let mismatch = || ObsError::ShapeMismatch { key: key.into(), shape: shape.to_vec(), len: data.len() };
-    if shape.iter().product::<usize>() != data.len() {
+    // before anything is built from the shape: readers multiply by it (review r13)
+    if shape.len() > MAX_SHAPE_DIMS {
+        return Err(ObsError::TooManyDims { key: key.into(), dims: shape.len(), cap: MAX_SHAPE_DIMS });
+    }
+    if shape_len(shape) != Some(data.len()) {
         return Err(mismatch());
     }
     let cap = if kind == "histogram" { MAX_HISTOGRAM_BINS } else { MAX_ARRAY_ELEMS };
@@ -298,8 +412,34 @@ pub fn array_line(step: u64, t: f64, key: &str, kind: &str, shape: &[usize], dat
     Ok(line.to_string())
 }
 
+/// `text` is cut at [`MAX_EVENT_TEXT`] bytes (at a character boundary, with a marker saying how
+/// much went): readers hold the newest 200 events whole (review r13).
 pub fn event_line(step: u64, t: f64, text: &str) -> String {
+    let cut;
+    let text = if text.len() > MAX_EVENT_TEXT {
+        let mut end = MAX_EVENT_TEXT - 64;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        cut = format!("{}… [{} more bytes cut]", &text[..end], text.len() - end);
+        cut.as_str()
+    } else {
+        text
+    };
     json!({ "step": step, "t": round6(t), "text": text }).to_string()
+}
+
+/// Whether a sample `meta` is within [`MAX_SAMPLE_META_BYTES`] serialised and [`MAX_META_DEPTH`]
+/// deep (review r13). Checked before it is written; the depth walk stops at the limit.
+pub fn meta_within_limits(v: &Value) -> bool {
+    fn deep(v: &Value, d: usize) -> bool {
+        match v {
+            Value::Array(a) => d < MAX_META_DEPTH && a.iter().all(|x| deep(x, d + 1)),
+            Value::Object(o) => d < MAX_META_DEPTH && o.values().all(|x| deep(x, d + 1)),
+            _ => true,
+        }
+    }
+    deep(v, 0) && serde_json::to_vec(v).is_ok_and(|b| b.len() <= MAX_SAMPLE_META_BYTES)
 }
 
 /// Text samples (generations) of a run: one line of [`SAMPLES_FILE`] each.
@@ -307,25 +447,6 @@ pub fn event_line(step: u64, t: f64, text: &str) -> String {
 /// without samples never get the file, and readers of the other three
 /// files are unchanged.
 pub const SAMPLES_FILE: &str = "samples.jsonl";
-
-/// One text sample: what an SFT or RL run generated for a prompt at a step.
-/// `key` names the stream (`train`, `eval/gsm8k`, ...; empty is written as
-/// `"default"`); compare-across-steps matches samples by `(key, prompt)`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Sample {
-    #[serde(default)]
-    pub key: String,
-    #[serde(default)]
-    pub prompt: String,
-    pub completion: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reward: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub score: Option<f64>,
-    /// Anything else (sampling settings, ids, judge output), shown verbatim.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meta: Option<Value>,
-}
 
 /// One `samples.jsonl` line. Non-finite reward/score are left out; a
 /// `meta` that is not an object is wrapped as `{"value": meta}`.
@@ -341,7 +462,17 @@ pub fn sample_line(step: u64, t: f64, s: &Sample) -> String {
             m.insert(k.into(), json!(x));
         }
     }
-    match &s.meta {
+    // a `meta` over the limits is replaced by a note: the writer cannot refuse here, and the
+    // ingest layer has already (review r13)
+    let wrapped;
+    let meta = match &s.meta {
+        Some(v) if !meta_within_limits(v) => {
+            wrapped = json!({ "dropped": "meta over 64 KiB or 16 levels deep" });
+            Some(&wrapped)
+        }
+        other => other.as_ref(),
+    };
+    match meta {
         None | Some(Value::Null) => {}
         Some(v @ Value::Object(_)) => {
             m.insert("meta".into(), v.clone());
@@ -444,7 +575,7 @@ impl Run {
         std::fs::create_dir_all(dir)?;
         let cfg = json!({ "name": name, "config": config, "meta": meta });
         let tmp = dir.join("config.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg)?)?;
+        std::fs::write(&tmp, serde_json::to_vec(&cfg)?)?;
         std::fs::rename(tmp, dir.join("config.json"))?;
         for f in JSONL_FILES {
             repair_tail(&dir.join(f))?;
@@ -458,6 +589,9 @@ impl Run {
             t0: Instant::now(),
             start_unix: meta.start_unix,
             summary: Map::new(),
+            keys: Default::default(),
+            loaded: true,
+            summary_dirty: false,
         })
     }
 
@@ -470,11 +604,6 @@ impl Run {
         for f in JSONL_FILES {
             repair_tail(&dir.join(f))?;
         }
-        let summary = std::fs::read(dir.join("summary.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v["summary"].as_object().cloned())
-            .unwrap_or_default();
         let behind = (now_unix() - start_unix).max(0.0);
         Ok(Run {
             metrics: open_append(&dir.join("metrics.jsonl"))?,
@@ -484,8 +613,89 @@ impl Run {
             dir: dir.to_path_buf(),
             t0: Instant::now().checked_sub(std::time::Duration::from_secs_f64(behind)).unwrap_or_else(Instant::now),
             start_unix,
-            summary,
+            summary: Map::new(),
+            keys: Default::default(),
+            loaded: false,
+            summary_dirty: false,
         })
+    }
+
+    /// Read the summary and the key set from the run directory, once.
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        self.summary = std::fs::read(self.dir.join("summary.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["summary"].as_object().cloned())
+            .unwrap_or_default();
+        self.keys = match std::fs::read(self.dir.join(KEYS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+            Some(k) => k,
+            None => {
+                // scanned once, then kept: every restart re-scanning every run was a slow start
+                // anyone could trigger (review r12)
+                let remembered = unsaved().get(&self.dir).cloned();
+                match remembered {
+                    Some(k) => k,
+                    None => {
+                        let k = scan_keys(&self.dir);
+                        if write_keys(&self.dir, &k).is_err() {
+                            // the scan is remembered in memory, a few runs' worth (review r14)
+                            let mut u = unsaved();
+                            if u.len() < UNSAVED_KEYS {
+                                u.insert(self.dir.clone(), k.clone());
+                            }
+                        }
+                        k
+                    }
+                }
+            }
+        };
+    }
+
+    /// An estimate of the bytes this writer holds in memory: its key set and summary map (zero
+    /// before they are loaded), plus a fixed cost for the handles. For the server's store
+    /// to bound its open writers by bytes, not by count (review r14: 130 runs of 4,096 long keys and
+    /// 64 KiB summaries were 692 MB under a count bound of 128). Erring high is the safe side.
+    pub fn resident_bytes(&self) -> usize {
+        fn value_bytes(v: &Value) -> usize {
+            32 + match v {
+                Value::String(s) => s.len(),
+                Value::Array(a) => a.iter().map(|x| 8 + value_bytes(x)).sum(),
+                Value::Object(m) => m.iter().map(|(k, x)| 56 + k.len() + value_bytes(x)).sum(),
+                _ => 0,
+            }
+        }
+        let keys: usize = self.keys.iter().map(|k| 56 + k.len()).sum();
+        let summary: usize = self.summary.iter().map(|(k, v)| 56 + k.len() + value_bytes(v)).sum();
+        4096 + keys + summary
+    }
+
+    /// Write the summary to `summary.json` if it changed since the last write, keeping a
+    /// finished run finished. For a writer about to be dropped from a bounded set of open runs
+    /// (review r13); the in-memory summary is otherwise only written by `finish`, `summary` and
+    /// [`Run::flush_summary`].
+    pub fn persist_summary(&mut self) -> io::Result<()> {
+        if !self.summary_dirty {
+            return Ok(());
+        }
+        let prev = std::fs::read(self.dir.join("summary.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        match prev.filter(|p| p["finished"] == true) {
+            Some(p) => {
+                let mut v = json!({ "summary": self.summary, "elapsed_s": p["elapsed_s"], "finished": true });
+                if !p["end_unix"].is_null() {
+                    v["end_unix"] = p["end_unix"].clone();
+                }
+                let tmp = self.dir.join("summary.json.tmp");
+                std::fs::write(&tmp, serde_json::to_vec(&v)?)?;
+                std::fs::rename(tmp, self.dir.join("summary.json"))?;
+                self.summary_dirty = false;
+                Ok(())
+            }
+            None => self.write_summary(None),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -504,6 +714,10 @@ impl Run {
         write_lines(&mut self.events, &b.events)?;
         if !b.samples.is_empty() {
             write_lines(self.samples_file()?, &b.samples)?;
+        }
+        if !b.last.is_empty() {
+            self.ensure_loaded();
+            self.summary_dirty = true;
         }
         for (k, v) in &b.last {
             self.summary.insert(k.clone(), if v.is_finite() { json!(v) } else { Value::Null });
@@ -546,7 +760,33 @@ impl Run {
             c.insert(k.clone(), v.clone());
         }
         let tmp = self.dir.join("config.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg)?)?;
+        std::fs::write(&tmp, serde_json::to_vec(&cfg)?)?;
+        std::fs::rename(tmp, path)
+    }
+
+    /// Merge the keys of `patch` (a JSON object) into `config.json`'s
+    /// `meta.extra` (display name, tags, notes, ...), atomically; a `null`
+    /// value removes the key. W&B `run.name = ...` / `run.tags = ...`.
+    pub fn update_meta_extra(&mut self, patch: &Value) -> io::Result<()> {
+        let Value::Object(p) = patch else { return Ok(()) };
+        let path = self.dir.join("config.json");
+        let mut cfg: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        if !cfg["meta"].is_object() {
+            cfg["meta"] = json!({});
+        }
+        if !cfg["meta"]["extra"].is_object() {
+            cfg["meta"]["extra"] = json!({});
+        }
+        let e = cfg["meta"]["extra"].as_object_mut().unwrap();
+        for (k, v) in p {
+            if v.is_null() {
+                e.remove(k);
+            } else {
+                e.insert(k.clone(), v.clone());
+            }
+        }
+        let tmp = self.dir.join("config.json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&cfg)?)?;
         std::fs::rename(tmp, path)
     }
 
@@ -597,6 +837,8 @@ impl Run {
     /// As [`Run::log_scalars`] with an explicit `t` (seconds since run start).
     pub fn log_with_time(&mut self, step: u64, t: f64, kv: &[(&str, f64)]) -> Result<(), ObsError> {
         let line = metric_line(step, t, kv)?;
+        self.ensure_loaded();
+        self.summary_dirty = true;
         for (k, v) in kv {
             self.summary.insert((*k).to_string(), if v.is_finite() { json!(v) } else { Value::Null });
         }
@@ -664,6 +906,7 @@ impl Run {
     /// last-value summary for `key`. Persisted to `summary.json`
     /// immediately (atomic rename) and again at [`Run::finish`].
     pub fn summary(&mut self, key: &str, value: impl Serialize) -> io::Result<()> {
+        self.ensure_loaded();
         self.summary.insert(key.to_string(), serde_json::to_value(value)?);
         self.write_summary(None)
     }
@@ -671,16 +914,44 @@ impl Run {
     /// Persist the current summary to `summary.json` now (atomic rename)
     /// without marking the run finished. For short-lived writers (the MCP
     /// `log` tool) that append a few rows and exit.
-    pub fn flush_summary(&self) -> io::Result<()> {
+    pub fn flush_summary(&mut self) -> io::Result<()> {
+        self.ensure_loaded();
         self.write_summary(None)
     }
 
+    /// Distinct keys the run would have with `new` added (`m:<metric>`,
+    /// `a:<array>`): checked against [`MAX_RUN_KEYS`] before a write.
+    pub fn key_count_with(&mut self, new: &[String]) -> usize {
+        self.ensure_loaded();
+        let mut extra: Vec<&String> = new.iter().filter(|k| !self.keys.contains(*k)).collect();
+        extra.sort();
+        extra.dedup();
+        self.keys.len() + extra.len()
+    }
+
+    /// Record keys a write is about to add; persisted when the set grew.
+    /// Call before writing the rows: a crash in between over-counts, which
+    /// is harmless, where the other order under-counted (review r12).
+    pub fn add_keys(&mut self, new: &[String]) -> io::Result<()> {
+        self.ensure_loaded();
+        let before = self.keys.len();
+        self.keys.extend(new.iter().cloned());
+        if self.keys.len() == before {
+            return Ok(());
+        }
+        write_keys(&self.dir, &self.keys)?;
+        unsaved().remove(&self.dir);
+        Ok(())
+    }
+
     /// Current in-memory summary.
-    pub fn summary_map(&self) -> &Map<String, Value> {
+    pub fn summary_map(&mut self) -> &Map<String, Value> {
+        self.ensure_loaded();
         &self.summary
     }
 
-    fn write_summary(&self, end: Option<f64>) -> io::Result<()> {
+    fn write_summary(&mut self, end: Option<f64>) -> io::Result<()> {
+        self.ensure_loaded();
         let mut v = json!({ "summary": self.summary, "elapsed_s": round6(self.elapsed()) });
         if let Some(e) = end {
             v["end_unix"] = json!(self.start_unix + e);
@@ -688,8 +959,10 @@ impl Run {
             v["finished"] = json!(true);
         }
         let tmp = self.dir.join("summary.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
-        std::fs::rename(tmp, self.dir.join("summary.json"))
+        std::fs::write(&tmp, serde_json::to_vec(&v)?)?;
+        std::fs::rename(tmp, self.dir.join("summary.json"))?;
+        self.summary_dirty = false;
+        Ok(())
     }
 
     /// Free-text event (phase change, checkpoint written, anomaly …).
@@ -731,7 +1004,7 @@ impl Run {
 
     /// W&B-style `run.finish()`: write the final `summary.json`
     /// (atomically: temp file + rename) and close the run.
-    pub fn finish(self) -> io::Result<()> {
+    pub fn finish(mut self) -> io::Result<()> {
         let e = self.elapsed();
         self.write_summary(Some(e))
     }
@@ -750,6 +1023,8 @@ impl Run {
     }
 
     fn merge_summary(&mut self, extra: &impl Serialize) -> io::Result<()> {
+        self.ensure_loaded();
+        self.summary_dirty = true;
         match serde_json::to_value(extra)? {
             Value::Object(m) => self.summary.extend(m),
             Value::Null => {}
@@ -765,52 +1040,10 @@ fn round6(x: f64) -> f64 {
     (x * 1e6).round() / 1e6
 }
 
-pub fn encode_f32(data: &[f32]) -> String {
-    let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
-    B64.encode(bytes)
-}
-
-pub fn decode_f32(b64: &str) -> Option<Vec<f32>> {
-    let bytes = B64.decode(b64).ok()?;
-    if bytes.len() % 4 != 0 {
-        return None;
-    }
-    Some(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
-}
-
 /// Analysis kernels shared with the wasm dashboard (re-exported).
 pub use modgrad_obs_analysis::{downsample, pca3, select_columns, top_variance_columns};
 
 // ---------------------------------------------------------------- reader
-
-#[derive(Debug, Clone)]
-pub struct MetricRow {
-    pub step: u64,
-    pub t: f64,
-    pub values: BTreeMap<String, f64>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ArrayRecord {
-    pub step: u64,
-    pub t: f64,
-    pub key: String,
-    pub shape: Vec<usize>,
-    pub data: Vec<f32>,
-    /// `"tensor"` or `"histogram"`.
-    pub kind: String,
-    /// Histogram bin edges (`len == data.len() + 1`).
-    pub edges: Option<Vec<f64>>,
-    /// Per-point labels for `kind == "points"`.
-    pub labels: Option<Vec<f32>>,
-}
-
-#[derive(Debug, Clone)]
-pub struct EventRecord {
-    pub step: u64,
-    pub t: f64,
-    pub text: String,
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct RunData {
@@ -917,9 +1150,9 @@ fn num(v: &Value) -> f64 {
 
 /// One parsed `arrays.jsonl` line (`None` if malformed).
 pub fn array_record(v: &Value) -> Option<ArrayRecord> {
-    let shape: Vec<usize> = v.get("shape")?.as_array()?.iter().map(|x| x.as_u64().map(|u| u as usize)).collect::<Option<_>>()?;
+    let shape: Vec<usize> = v.get("shape")?.as_array().filter(|a| a.len() <= MAX_SHAPE_DIMS)?.iter().map(|x| x.as_u64().map(|u| u as usize)).collect::<Option<_>>()?;
     let data = decode_f32(v.get("b64")?.as_str()?)?;
-    if shape.iter().product::<usize>() != data.len() {
+    if shape_len(&shape) != Some(data.len()) {
         return None;
     }
     Some(ArrayRecord {
@@ -943,7 +1176,7 @@ pub fn read_samples(dir: &Path) -> io::Result<Vec<Value>> {
 /// Number of complete samples (newline count of [`SAMPLES_FILE`]): cheap
 /// enough for an index entry.
 pub fn count_samples(dir: &Path) -> usize {
-    std::fs::read(dir.join(SAMPLES_FILE)).map(|b| b.iter().filter(|&&c| c == b'\n').count()).unwrap_or(0)
+    stream::count_lines(&dir.join(SAMPLES_FILE))
 }
 
 /// Read a run directory written by [`Run`].
@@ -953,59 +1186,53 @@ pub fn read_run(dir: &Path) -> io::Result<RunData> {
 
 /// Read a run, each JSONL file only up to the given committed byte length
 /// ([`JSONL_FILES`] order) — a consistent snapshot while a writer appends.
+/// Everything is loaded; a reader that needs less uses [`read_run_parts`]
+/// (review r12).
 pub fn read_run_limited(dir: &Path, limits: Option<[u64; 3]>) -> io::Result<RunData> {
-    let lim = |i: usize| limits.map(|l| l[i]);
-    let mut rd = RunData { dir: dir.to_path_buf(), ..Default::default() };
-    rd.config = std::fs::read(dir.join("config.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or(Value::Null);
-    rd.summary = std::fs::read(dir.join("summary.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
-
-    let (lines, s) = read_jsonl_limited(&dir.join("metrics.jsonl"), lim(0))?;
-    rd.skipped += s;
-    for v in lines {
-        let Some(step) = v.get("step").and_then(|s| s.as_u64()) else {
-            rd.skipped += 1;
-            continue;
-        };
-        let t = v.get("t").map(num).unwrap_or(f64::NAN);
-        let values = v
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| !RESERVED_KEYS.contains(&k.as_str()))
-            .filter(|(_, v)| v.is_number() || v.is_null())
-            .map(|(k, v)| (k.clone(), num(v)))
-            .collect();
-        rd.metrics.push(MetricRow { step, t, values });
-    }
-
-    let (lines, s) = read_jsonl_limited(&dir.join("arrays.jsonl"), lim(1))?;
-    rd.skipped += s;
-    for v in lines {
-        match array_record(&v) {
-            Some(r) => rd.arrays.push(r),
-            None => rd.skipped += 1,
-        }
-    }
-
-    let (lines, s) = read_jsonl_limited(&dir.join("events.jsonl"), lim(2))?;
-    rd.skipped += s;
-    for v in lines {
-        match (v.get("step").and_then(|x| x.as_u64()), v.get("text").and_then(|x| x.as_str())) {
-            (Some(step), Some(text)) => {
-                rd.events.push(EventRecord { step, t: v.get("t").map(num).unwrap_or(f64::NAN), text: text.into() })
-            }
-            _ => rd.skipped += 1,
-        }
-    }
-    Ok(rd)
+    read_run_parts(dir, limits, &Parts::all())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn writers_bound_dims_event_text_and_meta() {
+        let shape = vec![1usize; MAX_SHAPE_DIMS + 1];
+        assert!(matches!(array_line(0, 0.0, "k", "tensor", &shape, &[1.0], None, None), Err(ObsError::TooManyDims { .. })));
+        assert!(array_line(0, 0.0, "k", "tensor", &shape[..MAX_SHAPE_DIMS], &[1.0], None, None).is_ok());
+        let line = event_line(1, 0.0, &"é".repeat(MAX_EVENT_TEXT));
+        assert!(line.len() < MAX_EVENT_TEXT + 200 && line.contains("more bytes cut"));
+        assert_eq!(event_line(1, 0.0, "short"), r#"{"step":1,"t":0.0,"text":"short"}"#);
+        let big = Sample { completion: "c".into(), meta: Some(json!({"z": vec![0; 40_000]})), ..Default::default() };
+        assert!(sample_line(1, 0.0, &big).contains("dropped"));
+    }
+
     use super::*;
+
+    /// Review r14-09: a key scan that cannot be written to `.keys.json` is remembered in memory, so
+    /// the next reopen of the writer does not read the run's history again; and the writer's own
+    /// temp files are swept.
+    #[test]
+    fn an_unsaved_key_scan_is_remembered_and_writer_temp_files_are_swept() {
+        let d = tmpdir("unsaved");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.json"), br#"{"name":"r","config":{},"meta":{"start_unix":1.0}}"#).unwrap();
+        std::fs::write(d.join("metrics.jsonl"), b"{\"step\":0,\"t\":0,\"a\":1,\"b\":2}\n").unwrap();
+        // `.keys.json` is a non-empty directory: reading it fails, and so does the rename onto it
+        std::fs::create_dir_all(d.join(KEYS_FILE).join("x")).unwrap();
+        let mut run = Run::open_existing(&d).unwrap();
+        assert_eq!(run.key_count_with(&[]), 2, "scanned from the history");
+        drop(run);
+        std::fs::write(d.join("metrics.jsonl"), b"").unwrap();
+        let mut again = Run::open_existing(&d).unwrap();
+        assert_eq!(again.key_count_with(&[]), 2, "the scan was remembered, not repeated");
+        // writer temp files
+        for f in ["config.json.tmp", "summary.json.tmp", ".keys.json.tmp"] {
+            std::fs::write(d.join(f), b"x").unwrap();
+        }
+        assert_eq!(sweep_writer_tmp(&d), 3);
+        assert_eq!(sweep_writer_tmp(&d), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("modgrad-obs-test-{tag}-{}", std::process::id()));
@@ -1200,6 +1427,10 @@ mod tests {
 }
 
 pub mod export;
+pub mod stream;
+/// The line types, caps and f32 codec live in the no_std format crate (one parser, native and wasm).
+pub use modgrad_obs_format::{ArrayRecord, EventRecord, MAX_ARRAY_ELEMS, MAX_EVENT_TEXT, MAX_META_DEPTH, MAX_SAMPLE_META_BYTES, MAX_SHAPE_DIMS, sample_meta_ok, MetricRow, RESERVED_KEYS, Sample, decode_f32, encode_f32, shape_len};
+pub use stream::{ArraySel, EventSel, MetricSel, Parts, read_run_parts};
 pub mod legacy;
 pub mod sink;
 pub mod spark;
@@ -1207,3 +1438,4 @@ pub use sink::{OpenSink, RunAt, Sink};
 pub mod textlog;
 pub mod mcp;
 pub mod net;
+pub mod onboard;

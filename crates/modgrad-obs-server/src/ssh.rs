@@ -38,7 +38,7 @@ use modgrad_obs::spark;
 use russh::keys::{HashAlg, PrivateKey, PublicKey, ssh_key};
 use russh::server::{Auth as SshAuth, Handler, Msg, Session};
 use russh::{Channel, ChannelId, ChannelMsg, ChannelOpenFailure, MethodKind, MethodSet};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
@@ -128,6 +128,8 @@ pub async fn serve(lis: tokio::net::TcpListener, key: PrivateKey, st: AppState, 
         ..Default::default()
     });
     let conns = Arc::new(Semaphore::new(cfg.max_conns));
+    // per address too: one client must not hold every slot with idle pre-auth sockets
+    let per_ip: Arc<Mutex<HashMap<std::net::IpAddr, usize>>> = Arc::default();
     let door = Arc::new(Door { st, cfg, public: public.trim_end_matches('/').to_string(), per_key: Mutex::default() });
     loop {
         let (sock, peer) = match lis.accept().await {
@@ -142,11 +144,21 @@ pub async fn serve(lis: tokio::net::TcpListener, key: PrivateKey, st: AppState, 
             tracing::warn!("ssh: {peer}: connection limit ({}) reached; dropped", door.cfg.max_conns);
             continue;
         };
-        let (door, rcfg) = (door.clone(), rcfg.clone());
+        {
+            let mut m = per_ip.lock().unwrap();
+            let n = m.entry(peer.ip()).or_default();
+            if *n >= MAX_CONNS_PER_IP {
+                tracing::warn!("ssh: {peer}: {MAX_CONNS_PER_IP} connections from this address already; dropped");
+                continue;
+            }
+            *n += 1;
+        }
+        let (door, rcfg, per_ip) = (door.clone(), rcfg.clone(), per_ip.clone());
         tokio::spawn(async move {
             let _permit = permit;
+            let _slot = IpSlot(per_ip, peer.ip());
             let authed = Arc::new(AtomicBool::new(false));
-            let h = Conn { door: door.clone(), fp: None, line: None, project: None, channels: Arc::new(AtomicUsize::new(0)), authed: authed.clone() };
+            let h = Conn { door: door.clone(), fp: None, line: None, project: None, channels: Arc::new(AtomicUsize::new(0)), authed: authed.clone(), peer: peer.ip().to_string() };
             // the version exchange happens in here: bound it like auth
             let session = match tokio::time::timeout(door.cfg.auth_timeout, russh::server::run_stream(rcfg, sock, h)).await {
                 Ok(Ok(s)) => s,
@@ -172,6 +184,23 @@ pub async fn serve(lis: tokio::net::TcpListener, key: PrivateKey, st: AppState, 
     }
 }
 
+/// Connections one address may hold at once.
+pub const MAX_CONNS_PER_IP: usize = 16;
+
+/// A per-address connection slot, given back when the connection ends.
+struct IpSlot(Arc<Mutex<HashMap<std::net::IpAddr, usize>>>, std::net::IpAddr);
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.1);
+            }
+        }
+    }
+}
+
 /// One connection.
 struct Conn {
     door: Arc<Door>,
@@ -182,6 +211,8 @@ struct Conn {
     project: Option<String>,
     channels: Arc<AtomicUsize>,
     authed: Arc<AtomicBool>,
+    /// The client's address (rate limits on new keys).
+    peer: String,
 }
 
 impl Handler for Conn {
@@ -195,6 +226,19 @@ impl Handler for Conn {
     async fn auth_publickey(&mut self, _user: &str, key: &PublicKey) -> Result<SshAuth, Self::Error> {
         let fp = fingerprint(key);
         let line = key.to_openssh().ok();
+        // a small-order Ed25519 key would be one identity anyone can use (review r7)
+        if let Some(k) = key.key_data().ed25519()
+            && !crate::webauthn::ed25519_key_ok(k.as_ref())
+        {
+            tracing::info!("ssh: {}: weak Ed25519 key refused", self.peer);
+            return Ok(SshAuth::Reject { proceed_with_methods: None, partial_success: false });
+        }
+        // each new key is an account and a project: a few per address (IPv6: per /64) per hour
+        let by = self.peer.parse().map(crate::portal::ip_key).unwrap_or_else(|_| self.peer.clone());
+        if !self.door.st.auth.ssh_key_known(&fp) && !self.door.st.portal.allow("ssh-new-key", &by, crate::portal::NEW_KEYS_PER_IP, modgrad_obs::now_unix()) {
+            tracing::info!("ssh: {}: new key {fp} refused: too many new keys from this address", self.peer);
+            return Ok(SshAuth::Reject { proceed_with_methods: None, partial_success: false });
+        }
         match self.door.st.auth.ssh_key_project_with(&fp, line.as_deref()) {
             Ok((project, new)) => {
                 if new {
@@ -225,6 +269,14 @@ impl Handler for Conn {
             reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
             return Ok(());
         };
+        // looked up at sign-in; checked again per channel: a key removed on the web (or whose
+        // account was deleted) must not keep a connection's access (review r4b)
+        if let Some(p) = &project
+            && !self.door.st.auth.ssh_key_routes_to(&fp, p)
+        {
+            reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+            return Ok(());
+        }
         if self.channels.fetch_add(1, Ordering::Relaxed) >= self.door.cfg.max_channels {
             self.channels.fetch_sub(1, Ordering::Relaxed);
             reply.reject(ChannelOpenFailure::ResourceShortage).await;
@@ -290,8 +342,12 @@ impl Door {
     /// Through [`crate::Authed`] as the key's project. Overload and timeouts
     /// are retried a few times: an HTTP client retries a 503 itself, but
     /// nobody is there to retry for a pipe.
-    async fn ingest_retry(&self, project: &str, req: IngestRequest) -> Result<AuthedResponse, String> {
+    async fn ingest_retry(&self, fp: &str, project: &str, req: IngestRequest) -> Result<AuthedResponse, String> {
         use crate::http::ApiError;
+        // the key may have been removed (or its account deleted) since this connection signed in
+        if !self.st.auth.ssh_key_routes_to(fp, project) {
+            return Err("this SSH key no longer belongs to the project (it was removed); reconnect".into());
+        }
         let mut wait = Duration::from_millis(200);
         for attempt in 1.. {
             let e = match self.st.authed().oneshot(AuthedRequest { token: None, cred: Some(Cred::Project(project.to_string())), req: req.clone() }).await {
@@ -386,7 +442,7 @@ async fn run_channel(door: &Door, mut ch: Channel<Msg>, fp: &str, line: &str, pr
         (_, ["login"]) => login(door, &ch, fp, line).await,
         (_, ["help" | "-h" | "--help" | "usage"]) => out(door, &ch, door.usage()).await.map(|_| 0),
         _ if project.is_none() => err(door, &ch, format!("modgrad: {}\n", crate::AuthError::Unconfirmed)).await.map(|_| 1),
-        _ => run_verb(door, &mut ch, project.unwrap_or_default(), command.is_none(), pty, &words).await,
+        _ => run_verb(door, &mut ch, fp, project.unwrap_or_default(), command.is_none(), pty, &words).await,
     };
     // a gone channel just drops (no exit status to deliver)
     if let Ok(code) = code {
@@ -395,14 +451,14 @@ async fn run_channel(door: &Door, mut ch: Channel<Msg>, fp: &str, line: &str, pr
 }
 
 /// The verbs that need the key's project.
-async fn run_verb(door: &Door, ch: &mut Channel<Msg>, project: &str, no_command: bool, pty: bool, words: &[&str]) -> Exit {
+async fn run_verb(door: &Door, ch: &mut Channel<Msg>, fp: &str, project: &str, no_command: bool, pty: bool, words: &[&str]) -> Exit {
     let ch_ref = &*ch;
     match (no_command, words) {
         // an interactive login (`ssh <server>` from a terminal) is not a log
         (true, _) if pty => err(door, ch_ref, door.usage().replace('\n', "\r\n")).await.map(|_| 0),
-        (_, []) => ingest(door, ch, project, None).await,
-        (_, ["run"]) => ingest(door, ch, project, None).await,
-        (_, ["run", name]) => ingest(door, ch, project, Some(name)).await,
+        (_, []) => ingest(door, ch, fp, project, None).await,
+        (_, ["run"]) => ingest(door, ch, fp, project, None).await,
+        (_, ["run", name]) => ingest(door, ch, fp, project, Some(name)).await,
         (_, ["token"]) => token(door, ch_ref, project).await,
         (_, ["runs"]) => runs(door, ch_ref, project).await,
         (_, ["tail", run]) => tail(door, ch_ref, project, run).await,
@@ -471,14 +527,14 @@ impl Lines {
 /// A verb's exit status, or [`Gone`].
 type Exit = Result<u32, Gone>;
 
-async fn ingest(door: &Door, ch: &mut Channel<Msg>, project: &str, name: Option<&str>) -> Exit {
+async fn ingest(door: &Door, ch: &mut Channel<Msg>, fp: &str, project: &str, name: Option<&str>) -> Exit {
     let name = name.map(String::from).unwrap_or_else(|| crate::v1::auto_name(modgrad_obs::now_unix(), &crate::v1::suffix()));
     let Some(id) = run_id(project, &name) else {
         err(door, ch, format!("modgrad: bad run name {name:?}: use 1-2 '/'-separated parts of [A-Za-z0-9_.-]\n")).await?;
         return Ok(2);
     };
     let create = IngestRequest::CreateRun { name: id.clone(), project: None, config: json!({}), meta: Some(json!({ "via": "ssh" })) };
-    let run = match door.ingest_retry(project, create).await {
+    let run = match door.ingest_retry(fp, project, create).await {
         Ok(a) => a.run,
         Err(e) => {
             err(door, ch, format!("modgrad: cannot create run {id}: {e}\n")).await?;
@@ -498,8 +554,8 @@ async fn ingest(door: &Door, ch: &mut Channel<Msg>, project: &str, name: Option<
             }
             Some(ChannelMsg::Eof) => {
                 lines.flush(&mut recs);
-                send_rows(door, ch, project, &run, recs, &mut warned).await?;
-                if let Err(e) = door.ingest_retry(project, IngestRequest::Finish { run: run.clone(), summary: json!({ "exit_code": 0 }) }).await {
+                send_rows(door, ch, fp, project, &run, recs, &mut warned).await?;
+                if let Err(e) = door.ingest_retry(fp, project, IngestRequest::Finish { run: run.clone(), summary: json!({ "exit_code": 0 }) }).await {
                     err(door, ch, format!("modgrad: could not finish {run}: {e}\n")).await?;
                 }
                 return Ok(0);
@@ -508,15 +564,15 @@ async fn ingest(door: &Door, ch: &mut Channel<Msg>, project: &str, name: Option<
             Some(ChannelMsg::Close) | None => return Err(Gone),
             _ => {}
         }
-        send_rows(door, ch, project, &run, recs, &mut warned).await?;
+        send_rows(door, ch, fp, project, &run, recs, &mut warned).await?;
     }
 }
 
-async fn send_rows(door: &Door, ch: &Channel<Msg>, project: &str, run: &str, records: Vec<Record>, warned: &mut bool) -> Result<(), Gone> {
+async fn send_rows(door: &Door, ch: &Channel<Msg>, fp: &str, project: &str, run: &str, records: Vec<Record>, warned: &mut bool) -> Result<(), Gone> {
     if records.is_empty() {
         return Ok(());
     }
-    if let Err(e) = door.ingest_retry(project, IngestRequest::Rows { run: run.to_string(), records }).await {
+    if let Err(e) = door.ingest_retry(fp, project, IngestRequest::Rows { run: run.to_string(), records }).await {
         // tell the user once; their output keeps flowing either way
         if !std::mem::replace(warned, true) {
             err(door, ch, format!("modgrad: rows not stored: {e}\n")).await?;
@@ -555,7 +611,7 @@ async fn token(door: &Door, ch: &Channel<Msg>, project: &str) -> Exit {
 
 async fn runs(door: &Door, ch: &Channel<Msg>, project: &str) -> Exit {
     let prefix = format!("{project}/");
-    let list = match door.st.read.clone().oneshot(ReadRequest::ListRuns { filter: Some(prefix.clone()) }).await {
+    let list = match door.st.read.clone().oneshot(ReadRequest::ListRuns { filter: Some(prefix.clone()), only: None }).await {
         Ok(ReadResponse::Runs(r)) => r,
         Ok(_) => Vec::new(),
         Err(e) => {
@@ -563,19 +619,34 @@ async fn runs(door: &Door, ch: &Channel<Msg>, project: &str) -> Exit {
             return Ok(1);
         }
     };
-    let mut rows: Vec<&Value> = list.iter().filter(|r| r["id"].as_str().is_some_and(|id| id.starts_with(&prefix))).collect();
-    rows.sort_by(|a, b| a["meta"]["start_unix"].as_f64().unwrap_or(0.0).total_cmp(&b["meta"]["start_unix"].as_f64().unwrap_or(0.0)));
+    // typed rows: the fields the table shows, not a tree per entry (review r13)
+    #[derive(serde::Deserialize, Default)]
+    struct Meta {
+        start_unix: Option<f64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Row {
+        id: String,
+        #[serde(default)]
+        meta: Meta,
+        last_step: Option<u64>,
+        #[serde(default)]
+        n_rows: u64,
+        #[serde(default)]
+        finished: bool,
+    }
+    let mut rows: Vec<Row> = list.iter().filter_map(|r| serde_json::from_str::<Row>(r).ok()).filter(|r| r.id.starts_with(&prefix)).collect();
+    rows.sort_by(|a, b| a.meta.start_unix.unwrap_or(0.0).total_cmp(&b.meta.start_unix.unwrap_or(0.0)));
     if rows.is_empty() {
         out(door, ch, format!("no runs yet in {project}; start one with: python train.py 2>&1 | ssh <server>\n")).await?;
         return Ok(0);
     }
-    let w = rows.iter().filter_map(|r| r["id"].as_str()).map(|id| id.len() - prefix.len()).max().unwrap_or(3).max(3);
+    let w = rows.iter().map(|r| r.id.len() - prefix.len()).max().unwrap_or(3).max(3);
     let mut s = format!("{:w$}  {:>8}  {:>7}  {:8}  dashboard\n", "run", "step", "rows", "status");
     for r in rows {
-        let id = r["id"].as_str().unwrap_or("");
-        let step = r["last_step"].as_u64().map_or("-".into(), |s| s.to_string());
-        let status = if r["finished"] == true { "finished" } else { "running" };
-        s.push_str(&format!("{:w$}  {step:>8}  {:>7}  {status:8}  {}\n", &id[prefix.len()..], r["n_rows"].as_u64().unwrap_or(0), run_url(&door.public, id)));
+        let step = r.last_step.map_or("-".into(), |s| s.to_string());
+        let status = if r.finished { "finished" } else { "running" };
+        s.push_str(&format!("{:w$}  {step:>8}  {:>7}  {status:8}  {}\n", &r.id[prefix.len()..], r.n_rows, run_url(&door.public, &r.id)));
     }
     s.push_str(&format!("project board: {}/#project={project}\n", door.public));
     out(door, ch, s).await?;

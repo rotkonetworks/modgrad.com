@@ -12,15 +12,20 @@
 //   events   {run, events: [{step, t, text}], unix}
 //   samples  {run, samples: [{step, t, key, prompt, completion, ...}], n, unix}   n = run's total (SSE only)
 //   summary  {run, finished, summary, unix}
+//   committed {run, stream, committed, finished}   the stream is now `committed` bytes long (offsets only;
+//                                          the wasm reader fetches the new range itself)
 //   resync   {run?}                        state may be stale: refetch
 //
 // Transport: Server-Sent Events from GET api/v1/stream; when EventSource is missing or the stream
-// fails to open (or errors repeatedly), it falls back to polling: api/index for the run list and
+// fails to open (or errors repeatedly), it falls back to polling. With `manifests` (the dashboard's
+// manifest catalogue) the poll reads api/v1/manifests pages and turns a changed committed length into
+// the same offsets-only `committed` event the stream sends; without it, api/index for the run list and
 // api/v1/runs/<id>/history?from= for the runs passed to watch(). Both paths emit the same events.
 import type { Run } from '@/logic/types';
 import type { Sample } from '@/logic/samples';
+import { fetchCatalogue } from '@/logic/catalogue';
 
-const KINDS = ['hello', 'run', 'rows', 'events', 'samples', 'summary', 'resync'] as const;
+const KINDS = ['hello', 'run', 'rows', 'events', 'samples', 'summary', 'committed', 'resync'] as const;
 export type LiveMode = 'idle' | 'connecting' | 'sse' | 'poll';
 export interface Row { step: number; t?: number; [k: string]: number | undefined }
 export interface HelloEv { runs: { run: string; finished?: boolean; updated_unix?: number | null }[]; unix: number }
@@ -28,12 +33,17 @@ export interface RunEv { run: string; entry?: Run; unix: number }
 export interface RowsEv { run: string; rows: Row[]; unix: number }
 export interface EventsEv { run: string; events: { step: number; t?: number; text: string }[]; unix: number }
 export interface SamplesEv { run: string; samples: Sample[]; n: number; unix: number }
+export interface CommittedEv { run: string; stream: string; committed: number; finished: boolean; unix: number }
 export interface SummaryEv { run: string; finished: boolean; summary: unknown; unix: number }
-export interface LiveOpts { base?: string; project?: string | null; runs?: string[] | null; pollMs?: number; indexMs?: number; openTimeoutMs?: number; fetch?: typeof fetch; EventSource?: typeof EventSource | null }
+export interface LiveOpts { /** poll manifests instead of the index while this says so */ manifests?: () => boolean; base?: string; project?: string | null; runs?: string[] | null; pollMs?: number; indexMs?: number; openTimeoutMs?: number; fetch?: typeof fetch; EventSource?: typeof EventSource | null }
 
 export class LiveClient extends EventTarget {
   base: string; project: string | null; runs: string[] | null; pollMs: number; indexMs: number; openTimeoutMs: number;
   fetch: typeof fetch; ES: typeof EventSource | null | undefined;
+  manifests: (() => boolean) | null;
+  /** polling by manifests: committed lengths seen per run */
+  lastCommitted: Map<string, Record<string, number>> | null = null;
+  manifestPoll = false;
   mode: LiveMode = 'idle';
   watched = new Map<string, number>(); // run -> last step seen (polling)
   known: Set<string> | null = null; // run ids seen (polling)
@@ -52,6 +62,7 @@ export class LiveClient extends EventTarget {
     this.openTimeoutMs = o.openTimeoutMs || 5000;
     this.fetch = o.fetch || ((...a: Parameters<typeof fetch>) => globalThis.fetch(...a));
     this.ES = o.EventSource === undefined ? globalThis.EventSource : o.EventSource;
+    this.manifests = o.manifests || null;
   }
 
   emit(kind: string, detail: unknown): void { this.dispatchEvent(new CustomEvent(kind, { detail })); }
@@ -111,7 +122,37 @@ export class LiveClient extends EventTarget {
 
   startPolling(reason: string): void {
     this.setMode('poll', reason);
+    // the manifest listing: new runs, finished flags and moved committed lengths, no run parsed
+    const tickManifests = async (): Promise<boolean> => {
+      const q = this.project ? '?project=' + encodeURIComponent(this.project) : '';
+      const idx = await fetchCatalogue('api/index' + q, (u) => this.fetch(this.base + u, { cache: 'no-store' }));
+      if (!idx) return false;
+      const unix = Date.now() / 1000;
+      const mine = idx.runs.filter((e) => this.keeps(e.id));
+      const seen = new Map(mine.map((e) => [e.id, e.committed || {}]));
+      if (this.known === null || this.lastCommitted === null) {
+        this.emit('hello', { unix, runs: mine.map((e) => ({ run: e.id, finished: e.finished, updated_unix: e.meta && e.meta.start_unix != null && e.last_t != null ? e.meta.start_unix + e.last_t : null })) });
+      } else {
+        for (const e of mine) {
+          const before = this.lastCommitted.get(e.id);
+          if (!before) { if (!this.known.has(e.id)) this.emit('run', { run: e.id, entry: e, unix }); continue; }
+          for (const s of ['metrics', 'arrays', 'events'] as const) {
+            const now = (e.committed || {})[s] || 0;
+            if (now !== (before[s] || 0)) this.emit('committed', { run: e.id, stream: s, committed: now, finished: !!e.finished, unix });
+          }
+          if (this.lastFinished?.get(e.id) === false && e.finished) this.emit('summary', { run: e.id, finished: true, summary: null, unix });
+        }
+      }
+      this.lastFinished = new Map(mine.map((e) => [e.id, !!e.finished]));
+      this.lastCommitted = seen;
+      this.known = new Set(mine.map((e) => e.id));
+      return true;
+    };
     const tickIndex = async () => {
+      if (this.manifests?.()) {
+        try { this.manifestPoll = await tickManifests(); if (this.manifestPoll) return; } catch { return; /* server away: next tick */ }
+      }
+      this.manifestPoll = false;
       try {
         const q = this.project ? '?project=' + encodeURIComponent(this.project) : '';
         const idx = await this.getJSON<{ runs: Run[] }>('api/index' + q);
@@ -130,6 +171,7 @@ export class LiveClient extends EventTarget {
       } catch { /* server away: try again next tick */ }
     };
     const tickRows = async () => {
+      if (this.manifestPoll) return; // committed events drive the reader; the parsed rows are not read
       for (const [run, last] of this.watched) {
         if (this.lastFinished?.get(run)) continue;
         try {

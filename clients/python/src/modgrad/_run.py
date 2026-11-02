@@ -21,8 +21,8 @@ from ._spool import Spool, SpoolBusy, default_root, dir_for
 from ._types import convert, warn_once
 
 # The server used when neither `url`, MODGRAD_URL nor a project file (.modgrad.json from
-# `modgrad init`) names one. It matches the `modgrad` CLI default; change it here once a hosted
-# modgrad server exists.
+# `modgrad init`) names one. It matches the `modgrad` CLI default: the client is not tied to a
+# host. A hosted server is picked with MODGRAD_URL (https://app.modgrad.com).
 DEFAULT_URL = "http://127.0.0.1:8790"
 
 
@@ -186,17 +186,53 @@ class Summary:
     def __init__(self, run: Optional["Run"] = None):
         object.__setattr__(self, "_run", run)
         object.__setattr__(self, "_data", {})
+        # define_metric(summary=...): key -> {"min": .., "max": .., "sum": .., "n": .., "first": .., "last": ..}
+        object.__setattr__(self, "_agg", {})
+        object.__setattr__(self, "_explicit", set())
+        object.__setattr__(self, "_kinds", {})  # key -> summary kinds; cleared when define_metric changes
 
-    def _auto(self, row: Dict[str, Any]) -> None:
+    def _kinds_of(self, k: str, defs: Dict[str, Dict[str, Any]]) -> List[str]:
+        kinds = self._kinds.get(k)
+        if kinds is None:
+            kinds = self._kinds[k] = _summary_kinds(k, defs)
+        return kinds
+
+    def _auto(self, row: Dict[str, Any], defs: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
         for k, v in row.items():
-            if isinstance(v, float):
-                self._data[k] = v
+            if not isinstance(v, float):
+                continue
+            self._data[k] = v
+            if defs and v == v and self._kinds_of(k, defs):
+                a = self._agg.setdefault(k, {"min": v, "max": v, "sum": 0.0, "n": 0, "first": v})
+                a["min"], a["max"], a["sum"], a["n"], a["last"] = min(a["min"], v), max(a["max"], v), a["sum"] + v, a["n"] + 1, v
+
+    def _aggregates(self, defs: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+        """W&B's summary for metrics with define_metric(summary=...): the key
+        holds {"min": .., "max": .., "mean": .., "first": .., "last": ..} (the
+        kinds asked for; "best" is min or max by `goal`)."""
+        out: Dict[str, Any] = {}
+        for k, a in self._agg.items():
+            if k in self._explicit:
+                continue
+            d: Dict[str, Any] = {}
+            for kind in _summary_kinds(k, defs):
+                if kind == "best":
+                    goal = _metric_def(k, defs).get("goal", "minimize")
+                    d["best"] = a["max"] if str(goal).startswith("max") else a["min"]
+                elif kind == "mean":
+                    d["mean"] = a["sum"] / a["n"] if a["n"] else None
+                elif kind in a:
+                    d[kind] = a[kind]
+            if d:
+                out[k] = d
+        return out
 
     def update(self, d: Optional[Dict[str, Any]] = None, **kw: Any) -> None:
         patch = dict(d or {})
         patch.update(kw)
         patch = _jsonable(patch)
         self._data.update(patch)
+        self._explicit.update(patch)
         if self._run is not None and patch:
             self._run._emit("summary", patch)
 
@@ -218,6 +254,12 @@ class Summary:
     def __delitem__(self, k: str) -> None:
         self._data.pop(k, None)
 
+    def as_dict(self) -> Dict[str, Any]:
+        return dict(self._data)
+
+    def values(self):
+        return self._data.values()
+
     def __contains__(self, k: object) -> bool:
         return k in self._data
 
@@ -238,6 +280,24 @@ class Summary:
 
     def __repr__(self) -> str:
         return f"Summary({self._data!r})"
+
+
+def _metric_def(key: str, defs: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """The define_metric entry for `key`: exact name, else the longest glob
+    (`val/*`) that matches, merged so a glob's step_metric and an exact
+    name's summary both apply."""
+    import fnmatch
+
+    out: Dict[str, Any] = {}
+    for name in sorted((n for n in defs if n != key and "*" in n and fnmatch.fnmatchcase(key, n)), key=len):
+        out.update(defs[name])
+    out.update(defs.get(key, {}))
+    return out
+
+
+def _summary_kinds(key: str, defs: Dict[str, Dict[str, Any]]) -> List[str]:
+    s = _metric_def(key, defs).get("summary")
+    return [x.strip() for x in str(s).split(",") if x.strip() and x.strip() != "none"] if s else []
 
 
 class AlertLevel:
@@ -311,15 +371,20 @@ class Run:
     def __init__(self, *, id: str, name: str, project: Optional[str], config: Dict[str, Any], mode: str, server: str, token: Optional[str],
                  anon: bool, root: Path, meta: Dict[str, Any], start_step: int = 0, tags: Sequence[str] = (), notes: Optional[str] = None,
                  group: Optional[str] = None, job_type: Optional[str] = None, interval: float = 1.0, batch_rows: int = 500,
-                 finish_timeout: Optional[float] = None, retry_max: Optional[float] = None, local: Optional[LocalRun] = None):
+                 finish_timeout: Optional[float] = None, retry_max: Optional[float] = None, local: Optional[LocalRun] = None,
+                 entity: Optional[str] = None, resumed: bool = False, sweep_id: Optional[str] = None):
         self.id = id
-        self.name = name
+        self._name = name
         self.project = project
-        self.entity = None
+        self.entity = entity
         self.mode = mode
-        self.tags = tuple(tags or ())
-        self.notes = notes
+        self._tags = tuple(tags or ())
+        self._notes = notes
         self.group = group
+        self.resumed = resumed
+        self.starting_step = start_step
+        self.sweep_id = sweep_id
+        self.start_time = local.start_unix if local is not None else time.time()
         self.job_type = job_type
         self.server = server
         self.config = Config(None, config)
@@ -378,6 +443,81 @@ class Run:
     @property
     def display_name(self) -> str:
         return self.name
+
+    # name, tags and notes can be set after init (as in W&B); the change goes
+    # into the run's meta (see `_update_meta`)
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @name.setter
+    def name(self, v: str) -> None:
+        self._name = str(v)
+        self._update_meta({"display_name": self._name})
+
+    @property
+    def tags(self) -> Tuple[str, ...]:
+        return self._tags
+
+    @tags.setter
+    def tags(self, v: Sequence[str]) -> None:
+        self._tags = tuple(v or ())
+        self._update_meta({"tags": list(self._tags)})
+
+    @property
+    def notes(self) -> Optional[str]:
+        return self._notes
+
+    @notes.setter
+    def notes(self, v: Optional[str]) -> None:
+        self._notes = v
+        self._update_meta({"notes": v})
+
+    @property
+    def project_url(self) -> Optional[str]:
+        if self._local is not None or not self.server:
+            return None
+        return f"{self.server}/#project={self.project}" if self.project else self.server
+
+    @property
+    def sweep_url(self) -> Optional[str]:
+        return None
+
+    @property
+    def settings(self) -> Any:
+        """A read-only view of the W&B settings scripts commonly read."""
+        from types import SimpleNamespace
+
+        return SimpleNamespace(run_id=self.id, run_name=self.name, project=self.project, entity=self.entity, mode=self.mode,
+                               run_mode="offline-run" if self.offline else "run", files_dir=self.dir, sync_dir=self.dir, root_dir=os.getcwd(),
+                               resume=None, run_tags=self.tags, run_notes=self.notes, run_group=self.group, run_job_type=self.job_type,
+                               base_url=self.server or None, _offline=self.offline, _noop=self.disabled, silent=False)
+
+    def _label(self, *a: Any, **k: Any) -> None:
+        """W&B telemetry hook that integrations call; nothing to record."""
+        return None
+
+    def _update_meta(self, patch: Dict[str, Any]) -> None:
+        """Change name/tags/notes after init. Local runs rewrite config.json's
+        meta. Online, the server takes meta only when it creates the run, so a
+        change reaches it if the run has not been created yet (the usual case:
+        the sender creates it on its first send, up to a second after init);
+        later changes are recorded as a `meta {...}` event instead."""
+        if self._local is not None:
+            if self._live():
+                try:
+                    self._local.update_meta_extra(_jsonable(patch))
+                except Exception as e:  # noqa: BLE001
+                    warn_once("local-meta", f"cannot update {self._local.dir}/config.json ({e})")
+            return
+        if self._spool is None or not self._live():
+            return
+        self._spool.meta.setdefault("meta", {}).update(_jsonable(patch))
+        self._spool.save_meta()
+        if self._spool.meta.get("run"):
+            import json as _json
+
+            self.event("meta " + _json.dumps(_jsonable(patch)))
 
     @property
     def offline(self) -> bool:
@@ -483,7 +623,7 @@ class Run:
         items = []
         if row:
             items.append(("row", {"step": at, "t": t, **row}))
-            self.summary._auto(row)
+            self.summary._auto(row, self.metric_defs)
         for e in events:
             items.append(("event", {"step": at, "t": t, "text": e}))
         if items and self._local is not None:
@@ -509,42 +649,73 @@ class Run:
 
     def define_metric(self, name: str, step_metric: Optional[str] = None, step_sync: Optional[bool] = None, hidden: Optional[bool] = None,
                       summary: Optional[str] = None, goal: Optional[str] = None, overwrite: Optional[bool] = None, **kw: Any) -> Dict[str, Any]:
-        """Stored, not acted on: the dashboard does not use metric definitions yet."""
+        """Stored in the config as `modgrad/metrics` (the dashboard does not
+        use it yet). `summary="min"` (also max, mean, first, last, best with
+        `goal`, comma-separated) puts W&B's `{"min": ..}` into the run summary
+        at finish."""
         d = {k: v for k, v in dict(step_metric=step_metric, step_sync=step_sync, hidden=hidden, summary=summary, goal=goal, **kw).items() if v is not None}
-        self.metric_defs[name] = d
+        if self.metric_defs.get(name) != d:
+            self.metric_defs[name] = d
+            self.summary._kinds.clear()
+            self.config.update({"modgrad/metrics": {k: dict(v) for k, v in self.metric_defs.items()}})
         return d
 
     def watch(self, models: Any, criterion: Any = None, log: Optional[str] = "gradients", log_freq: int = 1000, idx: Any = None, log_graph: bool = False) -> None:
-        """Maps to `modgrad.watch_grads(model, every=log_freq)` when
-        log is "gradients" or "all": per-layer gradient norms, not W&B's
-        histograms. Parameter logging and graphs are not implemented."""
-        if log not in ("gradients", "all"):
+        """Maps to `modgrad.watch_grads(model, every=log_freq)`: per-layer
+        gradient norms for log="gradients", parameter norms for "parameters",
+        both for "all" (`layers/<i>/grad_norm`, `layers/<i>/param_norm`), not
+        W&B's per-tensor histograms. Graphs are not implemented."""
+        if log not in ("gradients", "parameters", "all"):
             return
         from .torch import watch_grads
 
         for m in models if isinstance(models, (list, tuple)) else [models]:
-            watch_grads(m, every=log_freq, run=self)
+            watch_grads(m, every=log_freq, run=self, grads=log != "parameters", params=log in ("parameters", "all"))
 
     def unwatch(self, models: Any = None) -> None:
         from .torch import unwatch_grads
 
         unwatch_grads(self, models)
 
-    def save(self, *a: Any, **k: Any) -> List[str]:
-        """No-op: files are not uploaded yet."""
-        return []
+    def save(self, glob_str: Optional[str] = None, base_path: Optional[str] = None, policy: str = "live") -> List[str]:
+        """W&B `run.save`. Local runs copy the matching files into
+        `<run dir>/files/` (again at finish for policy "live" and "end").
+        Online the server stores no files yet: the names and sizes are
+        recorded as a `files [...]` event."""
+        from ._artifact import save_files
 
-    def log_code(self, *a: Any, **k: Any) -> None:
+        return save_files(self, glob_str, base_path, policy)
+
+    def log_code(self, root: Optional[str] = ".", name: Optional[str] = None, include_fn: Any = None, exclude_fn: Any = None) -> None:
+        """Records the git commit (already in the run's meta); source files are not uploaded."""
         return None
 
-    def log_artifact(self, artifact: Any, *a: Any, **k: Any) -> Any:
-        return artifact
+    def log_artifact(self, artifact_or_path: Any, name: Optional[str] = None, type: Optional[str] = None, aliases: Optional[Sequence[str]] = None,
+                     tags: Optional[Sequence[str]] = None) -> Any:
+        """Stores the artifact's files in the artifact store (see `Artifact`) and records a `artifact log ...` event."""
+        from ._artifact import log_artifact
 
-    def use_artifact(self, artifact: Any, *a: Any, **k: Any) -> Any:
-        return artifact
+        return log_artifact(self, artifact_or_path, name, type, aliases)
 
-    def log_model(self, *a: Any, **k: Any) -> None:
-        return None
+    def use_artifact(self, artifact_or_name: Any, type: Optional[str] = None, aliases: Optional[Sequence[str]] = None, use_as: Optional[str] = None) -> Any:
+        """Looks the artifact up in the artifact store and records a `artifact use ...` event."""
+        from ._artifact import use_artifact
+
+        return use_artifact(self, artifact_or_name, type)
+
+    def log_model(self, path: str, name: Optional[str] = None, aliases: Optional[Sequence[str]] = None) -> None:
+        from ._artifact import log_artifact
+
+        log_artifact(self, path, name, "model", aliases)
+
+    def use_model(self, name: str) -> str:
+        return self.use_artifact(name).download()
+
+    def link_artifact(self, artifact: Any, target_path: str, aliases: Optional[Sequence[str]] = None) -> None:
+        self.event(f"artifact link {getattr(artifact, 'qualified_name', artifact)} -> {target_path}")
+
+    def link_model(self, path: str, registered_model_name: str, name: Optional[str] = None, aliases: Optional[Sequence[str]] = None) -> None:
+        self.log_model(path, name, aliases)
 
     def mark_preempting(self) -> None:
         self.event("preempting")
@@ -564,6 +735,15 @@ class Run:
     def finish(self, exit_code: Optional[int] = None, quiet: Optional[bool] = None) -> None:
         if self._finished or os.getpid() != self._pid:
             return
+        try:
+            agg = self.summary._aggregates(self.metric_defs) if self.metric_defs else {}
+            if agg:
+                self._emit("summary", _jsonable(agg))
+            from ._artifact import save_at_finish
+
+            save_at_finish(self)
+        except Exception as e:  # noqa: BLE001 - never crash at exit
+            warn_once("finish-extra", f"cannot write the final summary aggregates or saved files ({e})")
         self._finished = True
         with _lock:
             if self in _active:
@@ -647,8 +827,9 @@ atexit.register(_atexit)
 sys.excepthook = _excepthook
 
 
-def _resume_step(server: str, run_full: str, token: Optional[str]) -> int:
-    """One past the last step the server has for `run_full` (0 if none)."""
+def _resume_step(server: str, run_full: str, token: Optional[str]) -> Tuple[int, bool]:
+    """One past the last step the server has for `run_full` (0 if none), and
+    whether the server has the run."""
     try:
         if "/" not in run_full and token:
             # a project token places the run; the (idempotent) create names it
@@ -663,23 +844,24 @@ def _resume_step(server: str, run_full: str, token: Optional[str]) -> int:
                 # with a project token and no project name, match <any project>/<id>
                 if e.get("id") == run_full or ("/" not in run_full and str(e.get("id", "")).endswith(tail)):
                     ls = e.get("last_step")
-                    return int(ls) + 1 if ls is not None else 0
+                    return (int(ls) + 1 if ls is not None else 0), True
     except Exception as e:  # noqa: BLE001
         warn_once("resume", f"cannot look up the resumed run's last step ({e}); continuing from step 0")
-    return 0
+    return 0, False
 
 
-def local_root(url: Optional[str], data: Optional[str], pf: Dict[str, Any], mode: str) -> Optional[Path]:
+def local_root(url: Optional[str], data: Optional[str], pf: Dict[str, Any], mode: str, dir: Optional[str] = None) -> Optional[Path]:
     """The obs directory to write a native run into, or None to use a server.
 
     Argument > environment > project file, the first that names either a
     server or a data directory decides: `url=` / `data=`, then `MODGRAD_URL`
     / `MODGRAD_DATA`, then `.modgrad.json` (`server`, or local mode `data`).
     Nothing named means the default server. Offline mode always writes
-    locally, into the data directory resolved the same way (default ./obs)."""
+    locally, into the data directory resolved the same way (default ./obs, or
+    <dir>/obs with `init(dir=)` / WANDB_DIR)."""
     env_data = _env("MODGRAD_DATA", "OBS_DIR")
     file_data = Path(pf["_dir"]) / (pf.get("data") or "obs") if pf.get("_dir") else None
-    root = Path(data) if data else Path(env_data) if env_data else file_data or Path("obs")
+    root = Path(data) if data else Path(env_data) if env_data else file_data or (Path(dir) / "obs" if dir else Path("obs"))
     if mode == "offline":
         local = True
     elif url or data:
@@ -706,9 +888,10 @@ def _shown(p: Path) -> str:
 
 
 def _open_local(root: Path, project: Optional[str], id: Optional[str], name: Optional[str], resume: Any, cfg: Dict[str, Any],
-                meta: Dict[str, Any]) -> Tuple[LocalRun, str, int]:
+                meta: Dict[str, Any]) -> Tuple[LocalRun, str, int, bool]:
     """Create or reopen `<root>/runs/<project>/<id or name>`. Returns the run,
-    its full name (path under runs/) and the step to continue from.
+    its full name (path under runs/), the step to continue from and whether an
+    existing run was resumed.
 
     - `id=` names the run: an existing directory is appended to, and with
       `resume` its steps continue after the last logged step.
@@ -731,14 +914,14 @@ def _open_local(root: Path, project: Optional[str], id: Optional[str], name: Opt
         if cfg:
             run.update_config(cfg)
         last = last_logged_step(d) if resume_on else None
-        return run, full, (last + 1 if last is not None else 0)
+        return run, full, (last + 1 if last is not None else 0), resume_on
     if d.exists():  # a taken name (or a directory of other runs)
         while True:
             alt = f"{full}-{random.getrandbits(16):04x}"
             if not (runs / alt).exists():
                 full, d = alt, runs / alt
                 break
-    return LocalRun.create(d, full, cfg, meta), full, 0
+    return LocalRun.create(d, full, cfg, meta), full, 0, False
 
 
 def parse_parent(spec: str) -> Dict[str, Any]:
@@ -778,6 +961,15 @@ def init(project: Optional[str] = None, entity: Optional[str] = None, config: An
             for r in list(_active):
                 r.finish()
 
+        dir = dir or _env("WANDB_DIR")
+        # under wandb.agent: the sweep's project, and its parameters win over the script's config (as in W&B)
+        from . import _sweep
+
+        sweep_id, sweep_params, sweep_project = _sweep.current()
+        project = project or sweep_project
+        if settings is not None:
+            mode = mode or _setting(settings, "mode")
+            project = project or _setting(settings, "project")
         mode = (mode or _env("MODGRAD_MODE", "WANDB_MODE") or "online").lower()
         if (_env("WANDB_DISABLED") or "").lower() in ("1", "true", "yes"):
             mode = "disabled"
@@ -797,7 +989,7 @@ def init(project: Optional[str] = None, entity: Optional[str] = None, config: An
         # argument > environment > project file (.modgrad.json) > default
         project_arg = project or (None if wrapped else _env("MODGRAD_PROJECT", "WANDB_PROJECT", "OBS_PROJECT"))
         pf = _project.find()
-        lroot = local_root(url, data, pf, mode) if mode != "disabled" else None
+        lroot = local_root(url, data, pf, mode, dir) if mode != "disabled" else None
         env_url = _env("MODGRAD_URL", "OBS_URL")
         server = (url or env_url or pf.get("server") or DEFAULT_URL).rstrip("/")
         file_token = _project.token_for(pf, server)
@@ -811,6 +1003,7 @@ def init(project: Optional[str] = None, entity: Optional[str] = None, config: An
         notes = notes or _env("WANDB_NOTES")
         group = group or _env("WANDB_RUN_GROUP")
         job_type = job_type or _env("WANDB_JOB_TYPE")
+        entity = entity or _env("WANDB_ENTITY")
 
         run_id = _local_name(id) if wrapped else sanitize_id(id) if id else (sanitize_id(name) + "-%04x" % random.getrandbits(16) if name else auto_id())
         cfg = _to_dict(config)
@@ -822,6 +1015,8 @@ def init(project: Optional[str] = None, entity: Optional[str] = None, config: An
         # parent_run / parent_step, which the dashboard's `| stitch` reads; keys in config win
         if ignored.get("fork_from"):
             cfg = {**parse_parent(str(ignored["fork_from"])), **cfg}
+        if sweep_id:
+            cfg = {**cfg, **sweep_params}
 
         # no token: write tokenless when a project was named (dev servers),
         # else use (or create) this machine's anonymous project
@@ -831,34 +1026,45 @@ def init(project: Optional[str] = None, entity: Optional[str] = None, config: An
 
         meta: Dict[str, Any] = {"hostname": socket.gethostname(), "git": _git(), "client": "modgrad-python 0.1.0",
                                 "python": sys.version.split()[0], "argv": sys.argv[:20], "display_name": name or run_id}
-        for k, v in (("tags", tags), ("notes", notes), ("group", group), ("job_type", job_type), ("entity", entity), ("project_name", project)):
+        for k, v in (("tags", tags), ("notes", notes), ("group", group), ("job_type", job_type), ("entity", entity), ("project_name", project),
+                     ("sweep_id", sweep_id)):
             if v:
                 meta[k] = v
 
         if lroot is not None:
             # the project file's project belongs to its server, not to local runs
             lproject = sanitize_id(project_arg) if project_arg else None
-            return _init_local(lroot, lproject, name, id, resume, cfg, meta, mode, tags, notes, group, job_type)
+            run = _init_local(lroot, lproject, name, id, resume, cfg, meta, mode, tags, notes, group, job_type)
+            run.entity, run.sweep_id = entity, sweep_id
+            return run
 
-        start_step = 0
+        start_step, resumed = 0, False
         if resume and id and mode == "online":
             run_full = f"{project}/{run_id}" if project else run_id
             if anon:
                 cached = _auth._load("anon.json").get(server) or {}
                 if cached.get("project"):
                     run_full = f"{cached['project']}/{run_id}"
-            start_step = _resume_step(server, run_full, token)
+            start_step, resumed = _resume_step(server, run_full, token)
 
         root = Path(dir).expanduser() / "modgrad" if dir else default_root()
         run = Run(id=run_id, name=name or run_id, project=send_project, config=cfg, mode=mode, server=server, token=token, anon=anon,
                   root=root, meta=meta, start_step=start_step, tags=tags, notes=notes, group=group, job_type=job_type,
-                  interval=float(_env("MODGRAD_FLUSH_INTERVAL") or 1.0), batch_rows=int(_env("MODGRAD_BATCH_ROWS") or 500))
+                  interval=float(_env("MODGRAD_FLUSH_INTERVAL") or 1.0), batch_rows=int(_env("MODGRAD_BATCH_ROWS") or 500),
+                  entity=entity, resumed=resumed and str(resume).lower() not in ("never", "false", "0"), sweep_id=sweep_id)
         run.project = project
         if cfg:
             run._emit_config(_jsonable(cfg))
         _active.append(run)
         _set_globals(run)
         return run
+
+
+def _setting(settings: Any, key: str) -> Any:
+    """A value from `wandb.Settings(...)` (a dict here) or any object with that attribute."""
+    if isinstance(settings, dict):
+        return settings.get(key)
+    return getattr(settings, key, None)
 
 
 def _init_local(root: Path, project: Optional[str], name: Optional[str], id: Optional[str], resume: Any, cfg: Dict[str, Any],
@@ -872,10 +1078,10 @@ def _init_local(root: Path, project: Optional[str], name: Optional[str], id: Opt
     meta: Dict[str, Any] = {"git": client_meta.get("git"), "hostname": client_meta.get("hostname"), "start_unix": time.time(), "extra": _jsonable(extra)}
     if project:
         meta["project"] = project
-    lrun, full, start_step = _open_local(root, project, id, name, resume, _jsonable(cfg), meta)
+    lrun, full, start_step, resumed = _open_local(root, project, id, name, resume, _jsonable(cfg), meta)
     run_id = full[len(project) + 1:] if project and full.startswith(project + "/") else full
     run = Run(id=run_id, name=name or run_id, project=project, config=cfg, mode=mode, server="", token=None, anon=False, root=root,
-              meta=client_meta, start_step=start_step, tags=tags, notes=notes, group=group, job_type=job_type, local=lrun)
+              meta=client_meta, start_step=start_step, tags=tags, notes=notes, group=group, job_type=job_type, local=lrun, resumed=resumed)
     _active.append(run)
     _set_globals(run)
     at = f" (resumed at step {start_step})" if start_step else ""

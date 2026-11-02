@@ -4,7 +4,9 @@
 //! modgrad init [--server URL] [--token T] [--project P] [--local] [--data DIR] [--mcp claude|cursor] [--json]
 //!     Set up this directory: write .modgrad.json (server, project, token; or
 //!     the local data dir), add it to .gitignore, optionally register the MCP
-//!     server, and print what to run next. Never prompts; safe to re-run.
+//!     server (with a server, `--mcp claude` also writes the Claude Code skill
+//!     .claude/skills/modgrad/SKILL.md), and print what to run next. Never
+//!     prompts; safe to re-run.
 //! modgrad legacy <log.txt> <out_run_dir> [--name N] [--source S]
 //!     Convert a ctmlm_pilot stdout log into the modgrad-obs format.
 //!     Refuses to overwrite a native (non-legacy) run.

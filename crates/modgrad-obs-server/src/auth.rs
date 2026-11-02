@@ -50,7 +50,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
@@ -81,6 +81,12 @@ pub enum AuthError {
     Unconfirmed,
     #[error("auth store: {0}")]
     Store(String),
+    /// A write past a storage limit ([`crate::quota`]; HTTP 413).
+    #[error("{0}")]
+    Quota(String),
+    /// The server's disk is below its free-space floor ([`crate::quota::DiskFloor`]; HTTP 507).
+    #[error("{0}")]
+    DiskFull(String),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +110,9 @@ impl Default for AuthConfig {
 pub struct PortalConfig {
     /// A session expires this many days after it was last seen.
     pub session_days: f64,
+    /// ... and this many days after its family began (its first sign-in; rotations keep the start),
+    /// however active: then a sign-in is needed (review r23, R23-03).
+    pub session_max_days: f64,
     /// `last_seen` is written to disk at most this often.
     pub seen_every: f64,
     pub email_ttl: f64,
@@ -113,13 +122,28 @@ pub struct PortalConfig {
     /// Sign-in emails: (at most, per window) per address and per client IP.
     pub email_per_address: (usize, f64),
     pub email_per_ip: (usize, f64),
+    /// An external-identity flow, and an identity waiting for "create" or "link", live this long
+    /// (design obs-external-identity §4.2; 10 minutes).
+    pub ext_ttl: f64,
+    /// The claim ticket a pending identity's tab is sent back with lives this long: the page spends
+    /// it as it loads (review r23, R23-01; 2 minutes).
+    pub ext_ticket_ttl: f64,
+    /// A pending identity is created or added within this long of the callback (or of a
+    /// continuation sign-in from its tab), else it ends (review r26; 3 minutes, [`crate::extid::ACT_TTL`]).
+    pub ext_act_ttl: f64,
+    /// A provider continuation's one-use token lives this long: the page spends it on the start it
+    /// navigates to at once (review r27, R27-01; 1 minute, [`crate::extid::CONT_TTL`]).
+    pub ext_cont_ttl: f64,
     /// Outstanding challenges kept in memory; beyond this new ones are refused.
     pub max_challenges: usize,
+    /// `GET /api/v1/me` sends the browser its current session cookie again (a new `Max-Age`) at
+    /// most this often (review r23, R23-03).
+    pub cookie_refresh: f64,
 }
 
 impl Default for PortalConfig {
     fn default() -> Self {
-        PortalConfig { session_days: 30.0, seen_every: 600.0, email_ttl: 900.0, ssh_ttl: 600.0, challenge_ttl: 300.0, email_per_address: (3, 900.0), email_per_ip: (10, 3600.0), max_challenges: 10_000 }
+        PortalConfig { session_days: 30.0, session_max_days: 90.0, seen_every: 600.0, email_ttl: 900.0, ssh_ttl: 600.0, challenge_ttl: 300.0, email_per_address: (3, 900.0), email_per_ip: (10, 3600.0), ext_ttl: crate::extid::FLOW_TTL, ext_ticket_ttl: crate::extid::TICKET_TTL, ext_act_ttl: crate::extid::ACT_TTL, ext_cont_ttl: crate::extid::CONT_TTL, max_challenges: 100_000, cookie_refresh: 86400.0 }
     }
 }
 
@@ -136,6 +160,13 @@ pub(crate) struct ProjectTok {
     /// Kept in memory on every use, written with the next change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used: Option<f64>,
+    /// May stand for its owner's account where that costs money (`whoami`,
+    /// the model proxy). Only minted on the web, on request (review r6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spend: bool,
+    /// The credential of the session that minted it: removing it revokes the token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cred: Option<String>,
 }
 
 /// One way to sign in. Serialised with a `kind` tag (`ssh`, `email`,
@@ -177,7 +208,133 @@ pub enum CredKind {
         #[serde(default)]
         label: Option<String>,
     },
+    /// A login at an outside provider (docs/design/obs-external-identity.md §3). Matched by
+    /// `(issuer, subject)` alone; `display` is shown, never matched, and no provider token is kept.
+    External {
+        issuer: Issuer,
+        subject: String,
+        #[serde(default)]
+        display: Option<String>,
+    },
 }
+
+/// The providers that can vouch for a person (closed set; the server config enables each).
+/// Serialised lowercase (`huggingface`, `github`): it is persisted, so the names are pinned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Issuer {
+    HuggingFace,
+    GitHub,
+}
+
+impl Issuer {
+    pub const ALL: [Issuer; 2] = [Issuer::HuggingFace, Issuer::GitHub];
+    /// The persisted name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Issuer::HuggingFace => "huggingface",
+            Issuer::GitHub => "github",
+        }
+    }
+    /// The segment in `/auth/ext/<slug>/…`.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Issuer::HuggingFace => "hf",
+            Issuer::GitHub => "github",
+        }
+    }
+    pub fn from_slug(s: &str) -> Option<Issuer> {
+        Issuer::ALL.into_iter().find(|i| i.slug() == s)
+    }
+    /// For people.
+    pub fn title(self) -> &'static str {
+        match self {
+            Issuer::HuggingFace => "Hugging Face",
+            Issuer::GitHub => "GitHub",
+        }
+    }
+}
+
+/// What a provider proved, and nothing else. Built only by the broker (design §3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerifiedIdentity {
+    pub issuer: Issuer,
+    pub subject: String,
+    pub display: Option<String>,
+}
+
+impl VerifiedIdentity {
+    /// The credential this identity is. The display name is kept only if it is shaped like the
+    /// providers' usernames ([`username_like`]; a free-text name could read as part of the prompt's
+    /// sentence, or overflow it: review r23, R23-04); otherwise, and when it is empty or renders
+    /// blank, the provider's subject is shown, so the "add this login?" prompt never shows an empty
+    /// name (review r22, R22-04). [`CredKind::label`] shows it beside the stable id (review r24, R24-06).
+    pub fn cred(&self) -> CredKind {
+        let display = self.display.as_deref().map(clean_display).filter(|d| username_like(d)).or_else(|| Some(clean_display(&self.subject)).filter(|d| !d.is_empty()));
+        CredKind::External { issuer: self.issuer, subject: self.subject.clone(), display }
+    }
+}
+
+/// A username as GitHub and Hugging Face spell them (`^[A-Za-z0-9][A-Za-z0-9._-]{0,38}$`): what a
+/// provider's display name must look like to be shown (review r23, R23-04).
+pub fn username_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=39).contains(&b.len()) && b[0].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+/// A provider's display name as shown to people (it is free text: review r21, R21-02; r22, R22-04).
+/// Dropped: controls (Cc), every format character (Cf: bidi controls, zero-width characters,
+/// shorthand and Egyptian format controls, …), unassigned and private-use code points, and the rest
+/// of Unicode's Default_Ignorable_Code_Point (Hangul fillers, variation selectors, the combining
+/// grapheme joiner, …); the categories come from the Unicode tables of `unicode-properties`, not
+/// a list kept here. Any run of whitespace becomes one space, ends trimmed, at most 100 chars. A
+/// name that would still render blank (spaces and the braille blank only) is "".
+pub fn clean_display(s: &str) -> String {
+    use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
+    let mut out = String::new();
+    let mut space = false;
+    for c in s.chars() {
+        if matches!(c.general_category(), G::Control | G::Format | G::Surrogate | G::PrivateUse | G::Unassigned) || default_ignorable_extra(c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(c);
+    }
+    if out.chars().all(|c| c == ' ' || blank_glyph(c)) {
+        return String::new();
+    }
+    out.chars().take(100).collect::<String>().trim_end().to_string()
+}
+
+/// Default_Ignorable_Code_Point (DerivedCoreProperties.txt) is Other_Default_Ignorable_Code_Point,
+/// Variation_Selector and Cf, less a few; Cf and the unassigned ones are dropped by category in
+/// [`clean_display`], these are the rest (Unicode 17 PropList.txt: Other_Default_Ignorable_Code_Point
+/// and Variation_Selector, assigned code points).
+fn default_ignorable_extra(c: char) -> bool {
+    matches!(c as u32, 0x034F | 0x115F..=0x1160 | 0x17B4..=0x17B5 | 0x180B..=0x180D | 0x180F | 0x3164 | 0xFE00..=0xFE0F | 0xFFA0 | 0xE0100..=0xE01EF)
+}
+
+/// Characters that are not whitespace or default-ignorable but are drawn as nothing: a name made
+/// of these and spaces is blank.
+fn blank_glyph(c: char) -> bool {
+    matches!(c, '\u{2800}')
+}
+
+/// An in-app notice of a change to the account's sign-in methods (design §1.5): accounts without
+/// email still see them. The last [`MAX_NOTICES`] are kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Notice {
+    pub at: f64,
+    pub text: String,
+}
+pub const MAX_NOTICES: usize = 50;
 
 fn yes() -> bool {
     true
@@ -190,6 +347,7 @@ impl CredKind {
             CredKind::Email { .. } => "email",
             CredKind::Zafu { .. } => "zafu",
             CredKind::Passkey { .. } => "passkey",
+            CredKind::External { issuer, .. } => issuer.as_str(),
         }
     }
     /// What makes two credentials the same one (one account may hold it).
@@ -199,6 +357,7 @@ impl CredKind {
             CredKind::Email { address } => format!("email:{address}"),
             CredKind::Zafu { public_key } => format!("zafu:{}", public_key.to_ascii_lowercase()),
             CredKind::Passkey { cred_id, .. } => format!("passkey:{cred_id}"),
+            CredKind::External { issuer, subject, .. } => format!("ext:{}:{subject}", issuer.as_str()),
         }
     }
     /// Stable public id (`cred_<16 hex>`), for listing and removal.
@@ -212,6 +371,17 @@ impl CredKind {
             CredKind::Email { address } => address.clone(),
             CredKind::Zafu { public_key } => format!("zafu {}…", &public_key[..public_key.len().min(12)]),
             CredKind::Passkey { label, .. } => label.clone().unwrap_or_else(|| "passkey".into()),
+            // the provider's stable id always, and beside it the name if it is username-shaped (a name
+            // stored before review r23 that is not shows the id alone): a look-alike name next to
+            // another id reads as someone else's (review r24, R24-06)
+            CredKind::External { issuer, subject, display } => {
+                let sub = clean_display(subject);
+                let id = if sub.is_empty() { issuer.title().to_string() } else { format!("{} #{sub}", issuer.title()) };
+                match display.as_deref().filter(|d| username_like(d) && *d != sub) {
+                    Some(name) => format!("{name} ({id})"),
+                    None => id,
+                }
+            }
         }
     }
 }
@@ -236,6 +406,13 @@ pub struct Account {
     /// moved into another account (see [`crate::account`]).
     #[serde(default)]
     pub auto: bool,
+    /// The public handle (`/@<handle>`, `GET /api/v1/u/<handle>`), chosen
+    /// by the owner; None = no public profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// Sign-in methods added or removed, newest last, at most [`MAX_NOTICES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<Notice>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +445,11 @@ pub struct Owned {
     pub owner: String,
     pub visibility: Visibility,
     pub created: f64,
+    /// The owner's one-line description (plain text, at most
+    /// [`crate::account::DESCRIPTION_MAX`] characters, no control characters); shown on the
+    /// public profile and in Explore when the project is public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -278,15 +460,46 @@ pub struct Session {
     pub expires: f64,
     #[serde(default)]
     pub ua: String,
+    /// The key of the credential that opened it (removing that credential ends it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cred: Option<String>,
+    /// When a credential of the account was last proven in it (None: at `created`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proven: Option<f64>,
+    /// The key of the credential proven at `proven`: what a token minted now is tied to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proven_cred: Option<String>,
+    /// The session's lineage: a rotation (a credential proven again, review r21) gives a new cookie
+    /// in the same family, and signing out or revoking ends the family (review r22, R22-03). Empty
+    /// for sessions stored before r22: such a session is a family of its own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub family: String,
+    /// When the browser was last sent this cookie (sign-in, rotation or refresh; review r23, R23-03).
+    #[serde(default)]
+    pub issued: f64,
     /// `last_seen` as last written to disk.
     #[serde(skip)]
     pub(crate) written: f64,
+}
+
+/// A cookie a rotation retired, for a short while ([`crate::account::RETIRED_SECS`]): a sign-out
+/// sent with it (a request already in flight when the session rotated) still ends its family
+/// (review r22, R22-03). It opens nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Retired {
+    pub account: String,
+    pub family: String,
+    pub expires: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct EmailTok {
     pub address: String,
     pub expires: f64,
+    /// The account whose session asked for the link, if any: only that
+    /// session may consume it while signed in (and so link the address).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -299,11 +512,17 @@ pub(crate) struct SshTok {
 /// What an outstanding challenge was issued for (kept in memory only).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Challenge {
-    Zafu,
+    /// `account`: the session that asked for it (None: signed out); only that
+    /// session may complete it, so a signed-in verify links only its own wallet.
+    Zafu { account: Option<String> },
     /// `account`: the signed-in account it adds to; `user`: the WebAuthn
     /// user handle (the account id, or a fresh one for a new account).
     PasskeyRegister { account: Option<String>, user: String },
     PasskeyLogin,
+    /// A started external-identity flow (design §4.2); memory only, so a restart drops it.
+    ExtFlow(crate::extid::ExtFlow),
+    /// A proven identity no account holds, waiting for "create" or "link" (design §4.4).
+    ExtPending(crate::extid::ExtPending),
 }
 
 #[derive(Default)]
@@ -328,8 +547,13 @@ pub(crate) struct Db {
     pub email_tokens: BTreeMap<String, EmailTok>,
     /// `ssh login` token hash -> key
     pub ssh_tokens: BTreeMap<String, SshTok>,
-    /// challenge hash -> (what for, expires); never written to disk
-    pub challenges: HashMap<String, (Challenge, f64)>,
+    /// handle -> (account that let it go, until when others may not take it)
+    pub released_handles: BTreeMap<String, (String, f64)>,
+    /// challenge hash -> (what for, expires); never written to disk, so it expires on the monotonic
+    /// clock: a step of the host's wall clock neither reopens nor ends one (review r27, R27-02)
+    pub challenges: HashMap<String, (Challenge, std::time::Instant)>,
+    /// retired session-cookie hash -> its family, for a sign-out still in flight; never written to disk
+    pub retired: HashMap<String, Retired>,
 }
 
 impl Db {
@@ -338,7 +562,10 @@ impl Db {
         self.sessions.retain(|_, s| s.expires > now);
         self.email_tokens.retain(|_, t| t.expires > now);
         self.ssh_tokens.retain(|_, t| t.expires > now);
-        self.challenges.retain(|_, (_, e)| *e > now);
+        self.released_handles.retain(|_, (_, until)| *until > now);
+        let mono = std::time::Instant::now();
+        self.challenges.retain(|_, (_, e)| *e > mono);
+        self.retired.retain(|_, r| r.expires > now);
     }
 
     /// The account holding a credential with this [`CredKind::key`].
@@ -351,9 +578,23 @@ impl Db {
 #[derive(Clone)]
 pub struct Auth {
     pub(crate) db: Arc<RwLock<Db>>,
-    path: Option<PathBuf>,
+    /// Where the store persists ([`crate::meta`]); None = memory only (tests).
+    meta: Option<Arc<crate::meta::Meta>>,
+    /// Storage limits on the write path (off unless [`Auth::with_quota`]).
+    pub quota: Arc<crate::quota::Quota>,
     pub cfg: AuthConfig,
     pub portal: PortalConfig,
+}
+
+/// How long a key pasted on the web waits to be proven over SSH (seconds).
+pub const PASTED_KEY_TTL: f64 = 3600.0;
+
+/// (verified, added) of the SSH credential with this key, if any account holds it.
+fn db_holder_added(db: &Db, key: &str) -> Option<(bool, f64)> {
+    db.holder(key).and_then(|(_, c)| match &c.kind {
+        CredKind::Ssh { verified, .. } => Some((*verified, c.added)),
+        _ => None,
+    })
 }
 
 /// What a bearer token is.
@@ -362,6 +603,21 @@ pub enum Cred {
     None,
     Run(String),
     Project(String),
+}
+
+/// Normalise a requested label for an anonymous project: lower case, with
+/// `_`, `.` and spaces read as `-`; then 1 to 24 of `a-z 0-9 -`, starting
+/// with a letter or digit. The `Err` says what is allowed.
+pub fn anon_label(name: &str) -> Result<String, String> {
+    let l: String = name.trim().chars().map(|c| match c {
+        '_' | '.' | ' ' => '-',
+        c => c.to_ascii_lowercase(),
+    }).collect();
+    let l = l.trim_end_matches('-').to_string();
+    let ok = (1..=24).contains(&l.len())
+        && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && l.as_bytes()[0].is_ascii_alphanumeric();
+    if ok { Ok(l) } else { Err(format!("project name {name:?} must be 1 to 24 of a-z 0-9 '-' (starting with a letter or digit); it becomes anon-<name>-<16 hex>")) }
 }
 
 /// A freshly issued anonymous project.
@@ -459,6 +715,7 @@ fn load(v: &Value) -> io::Result<(Db, u64)> {
     }
     db.email_tokens = section(v, "email_tokens")?;
     db.ssh_tokens = section(v, "ssh_tokens")?;
+    db.released_handles = section(v, "released_handles")?;
     if version < 2 {
         migrate_v1(&mut db, modgrad_obs::now_unix())?;
     }
@@ -475,8 +732,8 @@ fn migrate_v1(db: &mut Db, now: f64) -> io::Result<()> {
         }
         let id = new_account_id()?;
         let cred = Credential { kind: CredKind::Ssh { fingerprint: fp, public_key: None, label: None, verified: true }, added: now, last_used: None };
-        db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![cred], auto: true });
-        db.owned.entry(project).or_insert(Owned { owner: id, visibility: Visibility::Public, created: now });
+        db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![cred], auto: true, handle: None, notices: Vec::new() });
+        db.owned.entry(project).or_insert(Owned { owner: id, visibility: Visibility::Public, created: now, description: None });
     }
     Ok(())
 }
@@ -484,32 +741,62 @@ fn migrate_v1(db: &mut Db, now: f64) -> io::Result<()> {
 impl Auth {
     /// In-memory store (tests).
     pub fn memory(cfg: AuthConfig) -> Auth {
-        Auth { db: Arc::default(), path: None, cfg, portal: PortalConfig::default() }
+        Auth { db: Arc::default(), meta: None, quota: Arc::default(), cfg, portal: PortalConfig::default() }
     }
 
-    /// Load `<root>/.obs-auth.json` (missing = empty). A v1 file is
-    /// migrated and rewritten as v2 (the original is kept next to it as
-    /// `.obs-auth.json.v1`).
+    /// Open the store at `<root>/.obs-meta.sqlite` ([`crate::meta`]). An
+    /// empty store imports `<root>/.obs-auth.json` if there is one (any
+    /// schema version; a v1 file is migrated to v2 and also kept as
+    /// `.obs-auth.json.v1`), then renames that file to
+    /// `.obs-auth.json.migrated`: it is kept, never read again.
     pub fn open(root: &Path, cfg: AuthConfig) -> io::Result<Auth> {
-        let path = root.join(AUTH_FILE);
-        let (db, version) = match std::fs::read(&path) {
-            Ok(b) => {
-                let v: Value = serde_json::from_slice(&b)?;
+        let meta = crate::meta::Meta::open(root)?;
+        let json_path = root.join(AUTH_FILE);
+        let (db, version, imported) = match meta.load()? {
+            Some(v) => {
                 let (db, version) = load(&v)?;
-                if version < SCHEMA_VERSION {
-                    write_private(&path.with_extension("json.v1"), &b)?;
-                }
-                (db, version)
+                (db, version, false)
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (Db::default(), SCHEMA_VERSION),
-            Err(e) => return Err(e),
+            None => match std::fs::read(&json_path) {
+                Ok(b) => {
+                    let v: Value = serde_json::from_slice(&b)?;
+                    let (db, version) = load(&v)?;
+                    if version < SCHEMA_VERSION {
+                        write_private(&json_path.with_extension("json.v1"), &b)?;
+                    }
+                    (db, version, true)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (Db::default(), SCHEMA_VERSION, false),
+                Err(e) => return Err(e),
+            },
         };
-        let a = Auth { db: Arc::new(RwLock::new(db)), path: Some(path), cfg, portal: PortalConfig::default() };
-        if version < SCHEMA_VERSION {
+        let a = Auth { db: Arc::new(RwLock::new(db)), meta: Some(Arc::new(meta)), quota: Arc::default(), cfg, portal: PortalConfig::default() };
+        if version < SCHEMA_VERSION || imported {
             let mut db = a.db.write().unwrap();
             a.persist(&mut db)?;
         }
+        if imported {
+            std::fs::rename(&json_path, json_path.with_extension("json.migrated"))?;
+        }
         Ok(a)
+    }
+
+    /// Refuse new data while the volume holding `root` has under `floor` bytes free (0 = never;
+    /// review r17, R17-03).
+    pub fn with_min_free(self, root: &Path, floor: u64) -> Auth {
+        self.quota.disk.set(root, floor);
+        self
+    }
+
+    /// Enforce storage limits on runs under `<root>/runs` ([`crate::quota`]).
+    pub fn with_quota(mut self, root: &Path, cfg: crate::quota::QuotaConfig) -> Auth {
+        self.quota = Arc::new(crate::quota::Quota::new(root, cfg));
+        self
+    }
+
+    /// The metadata store, when this `Auth` persists (backups, tests).
+    pub fn meta(&self) -> Option<&crate::meta::Meta> {
+        self.meta.as_deref()
     }
 
     /// Replace the sign-in lifetimes and limits (tests shorten them).
@@ -522,10 +809,15 @@ impl Auth {
         self.cfg.dev
     }
 
-    /// Prune, then write the whole store (tmp + rename, mode 0600).
+    /// `POST /api/v1/projects` issues anonymous projects (no `--no-anon`).
+    pub fn anon_projects(&self) -> bool {
+        self.cfg.anon_projects
+    }
+
+    /// Prune, then write what changed to the metadata store.
     pub(crate) fn persist(&self, db: &mut Db) -> io::Result<()> {
         db.prune(modgrad_obs::now_unix());
-        let Some(path) = &self.path else { return Ok(()) };
+        let Some(meta) = &self.meta else { return Ok(()) };
         let v = json!({
             "version": SCHEMA_VERSION,
             "runs": db.runs,
@@ -537,10 +829,21 @@ impl Auth {
             "sessions": db.sessions,
             "email_tokens": db.email_tokens,
             "ssh_tokens": db.ssh_tokens,
+            "released_handles": db.released_handles,
         });
-        let tmp = path.with_extension("json.tmp");
-        write_private(&tmp, &serde_json::to_vec_pretty(&v)?)?;
-        std::fs::rename(tmp, path)
+        meta.save(&v)
+    }
+
+    /// Make a session look `secs` older, so a test can cross the re-sign-in window
+    /// ([`crate::account::REAUTH_SECS`]) without waiting for it.
+    #[doc(hidden)]
+    pub fn backdate_session(&self, cookie: &str, secs: f64) {
+        if let Some(s) = self.db.write().unwrap().sessions.get_mut(&hash(cookie)) {
+            s.created -= secs;
+            if let Some(p) = &mut s.proven {
+                *p -= secs;
+            }
+        }
     }
 
     /// Provision a (non-expiring) project token; returns the plaintext.
@@ -552,12 +855,18 @@ impl Auth {
         Ok(t)
     }
 
-    /// A fresh `anon-<16 hex>` name, if anonymous projects are allowed.
-    fn anon_name(&self) -> Result<String, AuthError> {
+    /// A fresh `anon-<16 hex>` name (`anon-<label>-<16 hex>` with a label
+    /// from [`anon_label`]), if anonymous projects are allowed. The random
+    /// part is always there: the name is what keeps the project unlisted.
+    fn anon_name(&self, label: Option<&str>) -> Result<String, AuthError> {
         if !self.cfg.anon_projects {
             return Err(AuthError::Forbidden("anonymous projects are disabled on this server".into()));
         }
-        Ok(format!("{ANON_PREFIX}{}", random_hex(8).map_err(store_err)?))
+        let hex = random_hex(8).map_err(store_err)?;
+        Ok(match label {
+            Some(l) => format!("{ANON_PREFIX}{l}-{hex}"),
+            None => format!("{ANON_PREFIX}{hex}"),
+        })
     }
 
     /// When an anonymous token issued now expires (None = never).
@@ -569,7 +878,15 @@ impl Auth {
     /// Issue an anonymous project: `anon-<16 hex>`, a project token, and a
     /// claim token (for attaching it to an account later).
     pub fn new_anon_project(&self) -> Result<AnonProject, AuthError> {
-        let project = self.anon_name()?;
+        self.new_anon_project_named(None)
+    }
+
+    /// [`Auth::new_anon_project`] with a readable label:
+    /// `anon-<label>-<16 hex>`; `label` is normalised by [`anon_label`].
+    pub fn new_anon_project_named(&self, label: Option<&str>) -> Result<AnonProject, AuthError> {
+        self.quota.disk.check()?;
+        let label = label.map(anon_label).transpose().map_err(AuthError::Forbidden)?;
+        let project = self.anon_name(label.as_deref())?;
         let token = format!("obsp_{}", random_hex(24).map_err(store_err)?);
         let claim = format!("obsc_{}", random_hex(24).map_err(store_err)?);
         let expires_unix = self.anon_expiry();
@@ -591,9 +908,31 @@ impl Auth {
     /// new key gets an auto account that holds it and owns its project
     /// (public, like every anonymous project). A key added on the web and
     /// not yet confirmed is refused ([`AuthError::Unconfirmed`]).
+    /// Does the SSH key still lead to `project` (not removed, its account not deleted)?
+    pub fn ssh_key_routes_to(&self, fingerprint: &str, project: &str) -> bool {
+        self.db.read().unwrap().ssh_keys.get(fingerprint).is_some_and(|p| p == project)
+    }
+
+    /// Has this SSH key been seen (a project, or an account credential)?
+    pub fn ssh_key_known(&self, fingerprint: &str) -> bool {
+        let db = self.db.read().unwrap();
+        db.ssh_keys.contains_key(fingerprint) || db.holder(&format!("ssh:{fingerprint}")).is_some()
+    }
+
     pub fn ssh_key_project_with(&self, fingerprint: &str, public_key: Option<&str>) -> Result<(String, bool), AuthError> {
         let key = format!("ssh:{fingerprint}");
         {
+            // a key pasted on the web is a claim until proven, for an hour: an unproven claim on
+            // someone else's key (public, so anyone can paste it) must not lock its real owner out
+            // for good (review r5)
+            let stale = matches!(db_holder_added(&self.db.read().unwrap(), &key), Some((false, added)) if modgrad_obs::now_unix() - added > PASTED_KEY_TTL);
+            if stale {
+                let mut db = self.db.write().unwrap();
+                for a in db.accounts.values_mut() {
+                    a.creds.retain(|c| !(c.kind.key() == key && matches!(c.kind, CredKind::Ssh { verified: false, .. })));
+                }
+                let _ = self.persist(&mut db);
+            }
             let db = self.db.read().unwrap();
             let unconfirmed = matches!(db.holder(&key), Some((_, Credential { kind: CredKind::Ssh { verified: false, .. }, .. })));
             if unconfirmed {
@@ -604,7 +943,7 @@ impl Auth {
                 return Ok((p.clone(), false));
             }
         }
-        let project = self.anon_name();
+        let project = self.anon_name(None);
         let mut db = self.db.write().unwrap();
         // fill in the line of a key migrated from v1
         if let Some(line) = public_key {
@@ -624,6 +963,10 @@ impl Auth {
             return Ok((p, false));
         }
         let project = project?;
+        // a web paste may have landed since the check above (review r7)
+        if matches!(db.holder(&key), Some((_, Credential { kind: CredKind::Ssh { verified: false, .. }, .. }))) {
+            return Err(AuthError::Unconfirmed);
+        }
         let now = modgrad_obs::now_unix();
         db.ssh_keys.insert(fingerprint.to_string(), project.clone());
         let owner = match db.holder(&key) {
@@ -631,11 +974,11 @@ impl Auth {
             None => {
                 let id = new_account_id().map_err(store_err)?;
                 let cred = Credential { kind: CredKind::Ssh { fingerprint: fingerprint.into(), public_key: public_key.map(String::from), label: None, verified: true }, added: now, last_used: Some(now) };
-                db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![cred], auto: true });
+                db.accounts.insert(id.clone(), Account { id: id.clone(), created: now, creds: vec![cred], auto: true, handle: None, notices: Vec::new() });
                 id
             }
         };
-        db.owned.insert(project.clone(), Owned { owner, visibility: Visibility::Public, created: now });
+        db.owned.insert(project.clone(), Owned { owner, visibility: Visibility::Public, created: now, description: None });
         self.persist(&mut db).map_err(store_err)?;
         Ok((project, true))
     }
@@ -657,6 +1000,12 @@ impl Auth {
     }
 
     /// Classify a bearer token.
+    /// Is `token` a live project token minted with the spending scope?
+    pub fn token_spends(&self, token: &str) -> bool {
+        let now = modgrad_obs::now_unix();
+        self.db.read().unwrap().projects.get(&hash(token)).is_some_and(|p| p.spend && p.expires_unix.is_none_or(|e| e > now))
+    }
+
     pub fn cred(&self, token: Option<&str>) -> Result<Cred, AuthError> {
         let Some(t) = token else { return Ok(Cred::None) };
         let h = hash(t);
@@ -700,7 +1049,9 @@ impl Auth {
             Cred::Project(p) if id.strip_prefix(p.as_str()).is_some_and(|rest| rest.starts_with('/')) => Ok(()),
             Cred::Project(p) => Err(AuthError::Forbidden(format!("this project token is for project {p:?}; run ids must start with \"{p}/\" (or have no '/')"))),
             Cred::None if self.cfg.dev && !protected => Ok(()),
-            Cred::None if protected => Err(AuthError::Conflict(id.to_string())),
+            // outside --dev a tokenless caller is told 401 whether the run exists or not: 409 for an
+            // existing run was an oracle for guessing private run names (review r17, R17-07)
+            Cred::None if protected && self.cfg.dev => Err(AuthError::Conflict(id.to_string())),
             Cred::None => Err(AuthError::Unauthorized),
         }
     }
@@ -774,7 +1125,8 @@ fn set_run(req: &mut IngestRequest, id: String) {
         | IngestRequest::Rows { run, .. }
         | IngestRequest::Finish { run, .. }
         | IngestRequest::Summary { run, .. }
-        | IngestRequest::Config { run, .. } => *run = id,
+        | IngestRequest::Config { run, .. }
+        | IngestRequest::Meta { run, .. } => *run = id,
         IngestRequest::DeleteProject { .. } => {}
     }
 }
@@ -811,6 +1163,46 @@ impl Service<AuthedRequest> for Authed {
             };
             let exists = read.snapshot().runs.contains_key(&id);
             let anonymous = cred == Cred::None;
+            // merges rewrite a whole file per call: capped always
+            let merged = match &req {
+                IngestRequest::Finish { summary, .. } | IngestRequest::Summary { summary, .. } => Some(crate::quota::check_merge("summary", summary)?),
+                IngestRequest::Config { config, .. } => Some(crate::quota::check_merge("config update", config)?),
+                IngestRequest::CreateRun { config, .. } => Some(crate::quota::check_merge("run config", config)?),
+                IngestRequest::Meta { extra, .. } => Some(crate::quota::check_merge("metadata update", extra)?),
+                _ => None,
+            };
+            // a merge rewrites its whole file: the file itself is capped too, not only each call
+            // (review r3b: repeated finishes with new summary keys grew summary.json without end)
+            // (a finish that adds nothing always goes through)
+            let adds = !matches!(&req, IngestRequest::Finish { summary, .. } if summary.is_null() || summary.as_object().is_some_and(|o| o.is_empty()));
+            if let (true, Some(n), Some(rc)) = (adds, merged, read.snapshot().runs.get(&id)) {
+                let file = match &req {
+                    IngestRequest::Config { .. } | IngestRequest::Meta { .. } => "config.json",
+                    _ => "summary.json",
+                };
+                let have = std::fs::metadata(rc.dir.join(file)).map_or(0, |m| m.len());
+                if have + n as u64 > crate::quota::MAX_MERGED_FILE {
+                    return Err(Box::new(AuthError::Quota(format!("this run's {file} would pass {} KiB; log large or many values as metrics instead", crate::quota::MAX_MERGED_FILE >> 10))) as BoxError);
+                }
+            }
+            // the disk floor: every write but Finish (review r17, R17-03)
+            if !matches!(req, IngestRequest::Finish { .. }) {
+                auth.quota.disk.check()?;
+            }
+            // storage limits: every write but Finish (a full client can still end its run)
+            let p = crate::account::project_of(&id).to_string();
+            // a new run: one creation per project at a time, from the run-cap check until the run
+            // exists (review r4b: parallel creates all passed a cap of 5)
+            let _creating = if exists { None } else { Some(crate::files::project_lock(&p).lock_owned().await) };
+            let exists = exists || read.snapshot().runs.contains_key(&id);
+            if !matches!(req, IngestRequest::Finish { .. }) && !auth.quota.cfg.is_off() {
+                let runs = if exists { 0 } else { read.snapshot().runs.keys().filter(|r| crate::account::project_of(r) == p).count() };
+                // the request's own size counts before it is written, and is reserved at once so
+                // concurrent writes see it (review r3b); the next walk settles the true size
+                let n = crate::quota::approx_bytes(&req).max(merged.unwrap_or(0) as u64);
+                auth.quota.check(&auth, &p, n, !exists, runs)?;
+                auth.quota.note(&p, n);
+            }
             let mut token = None;
             match req {
                 IngestRequest::CreateRun { name, project: body_project, config, meta } => {
@@ -824,6 +1216,11 @@ impl Service<AuthedRequest> for Authed {
                     Ok(AuthedResponse { run: id, created: !exists, token, resp })
                 }
                 other => {
+                    // finishing names a run that exists; it never creates one (review r3b: a loop
+                    // of finishes to new names made runs past every limit)
+                    if !exists && matches!(other, IngestRequest::Finish { .. }) {
+                        return Err(Box::new(crate::error::StateError::UnknownRun(id)) as BoxError);
+                    }
                     if !exists {
                         inner.clone().oneshot(IngestRequest::CreateRun { name: id.clone(), project, config: json!({}), meta: None }).await?;
                     }
@@ -864,7 +1261,9 @@ mod tests {
         assert_eq!(a.check("p/r", &rc), Ok(()));
         assert!(matches!(a.check("p/s", &rc), Err(AuthError::Forbidden(_))));
         assert_eq!(a.cred(Some("nope")), Err(AuthError::Unauthorized));
-        assert_eq!(a.check("p/r", &Cred::None), Err(AuthError::Conflict("p/r".into())));
+        // review r17, R17-07: no token is 401 whether or not the run exists
+        assert_eq!(a.check("p/r", &Cred::None), Err(AuthError::Unauthorized));
+        assert_eq!(a.check("p/never-made", &Cred::None), Err(AuthError::Unauthorized));
     }
 
     #[test]
@@ -902,14 +1301,19 @@ mod tests {
         let pt = a.add_project_token("p").unwrap();
         let rt = a.register_run("p/r", false).unwrap().unwrap();
         let anon = a.new_anon_project().unwrap();
-        let text = std::fs::read_to_string(dir.join(AUTH_FILE)).unwrap();
+        // every file the store writes (the database, its WAL)
+        let mut text = String::new();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            text.push_str(&String::from_utf8_lossy(&std::fs::read(e.unwrap().path()).unwrap()));
+        }
+        assert!(text.contains("p/r"), "the store was written");
         for secret in [&pt, &rt, &anon.token, &anon.claim] {
             assert!(!text.contains(secret.as_str()));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(dir.join(AUTH_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(dir.join(crate::meta::META_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
         }
         let b = Auth::open(&dir, cfg(false)).unwrap();
         assert_eq!(b.cred(Some(&rt)).unwrap(), Cred::Run("p/r".into()));
@@ -950,21 +1354,31 @@ mod tests {
             assert_eq!(o.visibility, Visibility::Public, "migrated projects read as before");
             assert_eq!(a.ssh_key_project(fp).unwrap(), (project.to_string(), false));
         }
-        // rewritten as v2, the v1 original kept; reopening does not migrate twice
-        let text: Value = serde_json::from_slice(&std::fs::read(dir.join(AUTH_FILE)).unwrap()).unwrap();
-        assert_eq!(text["version"], SCHEMA_VERSION);
-        assert_eq!(text["accounts"].as_object().unwrap().len(), 2);
+        // imported into the metadata store as v2; the v1 original kept, the
+        // JSON file renamed away; reopening does not migrate twice
+        let doc = a.meta().unwrap().load().unwrap().unwrap();
+        assert_eq!(doc["version"], SCHEMA_VERSION);
+        assert_eq!(doc["accounts"].as_object().unwrap().len(), 2);
+        assert!(dir.join(".obs-auth.json.v1").exists() && dir.join(".obs-auth.json.migrated").exists() && !dir.join(AUTH_FILE).exists());
         assert!(dir.join(".obs-auth.json.v1").is_file());
         let b = Auth::open(&dir, cfg(false)).unwrap();
+        assert_eq!(b.meta().unwrap().load().unwrap().unwrap()["accounts"].as_object().unwrap().len(), 2, "no second migration");
+        assert_eq!(b.cred(Some(pt)).unwrap(), Cred::Project("anon-1".into()));
         assert_eq!(b.owned("anon-1"), a.owned("anon-1"));
         assert_eq!(b.db.read().unwrap().accounts.len(), 2);
         // the line of a migrated key is filled on its next connect
         b.ssh_key_project_with("SHA256:key1", Some("ssh-ed25519 AAAA k1")).unwrap();
         let acct = b.account(&b.owned("anon-1").unwrap().owner).unwrap();
         assert!(matches!(&acct.creds[0].kind, CredKind::Ssh { public_key: Some(l), .. } if l == "ssh-ed25519 AAAA k1"));
-        // a newer file is refused rather than rewritten
+        // a newer schema is refused rather than rewritten: in the store...
+        b.meta().unwrap().save(&json!({"version": 99})).unwrap();
+        assert!(Auth::open(&dir, cfg(false)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        // ...and in a JSON file being imported
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(AUTH_FILE), br#"{"version": 99}"#).unwrap();
         assert!(Auth::open(&dir, cfg(false)).is_err());
+        assert!(dir.join(AUTH_FILE).exists(), "a refused file is left where it was");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

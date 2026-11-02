@@ -59,7 +59,8 @@ async fn state_and_read_oneshot() {
     let ReadResponse::Summary(Some(s)) = read.clone().oneshot(ReadRequest::Summary("proj/a".into())).await.unwrap() else { panic!() };
     assert_eq!(s["summary"]["best"], 1.0);
     assert_eq!(s["summary"]["loss"], 1.0);
-    let ReadResponse::Runs(runs) = read.clone().oneshot(ReadRequest::ListRuns { filter: None }).await.unwrap() else { panic!() };
+    let ReadResponse::Runs(runs) = read.clone().oneshot(ReadRequest::ListRuns { filter: None, only: None }).await.unwrap() else { panic!() };
+    let runs: Vec<serde_json::Value> = runs.iter().map(|r| serde_json::from_str(r).unwrap()).collect();
     assert_eq!(runs[0]["id"], "proj/a");
     assert_eq!(runs[0]["config"]["d"], 8);
     assert!(matches!(read.clone().oneshot(ReadRequest::Config("nope".into())).await, Err(ReadError::UnknownRun(_))));
@@ -257,4 +258,139 @@ proptest! {
             prop_assert_eq!(steps_seen, (0..steps[r] as u64).collect::<Vec<_>>());
         }
     }
+}
+
+/// Reads load what they need and no more (review r12): the answers are the ones a whole load
+/// gave, a whole-history read of a big run is refused up front, and the other reads are not.
+#[tokio::test]
+async fn reads_load_only_what_they_need() {
+    use modgrad_obs::Run;
+    let root = tmp("narrow");
+    let dir = root.join("runs").join("big");
+    let mut run = Run::create_in(&dir, "big", &json!({}), modgrad_obs::Meta::default()).unwrap();
+    for s in 0..40u64 {
+        let mut kv = vec![("a", s as f64)];
+        if s % 2 == 0 {
+            kv.push(("b", -(s as f64)));
+        }
+        if s == 7 {
+            kv.push(("c", f64::NAN));
+        }
+        run.log_scalars(s, &kv).unwrap();
+    }
+    run.log_scalars(8, &[("a", 99.0)]).unwrap(); // a step logged again: the later value wins
+    for s in 0..300u64 {
+        run.event(s, &format!("e{s}")).unwrap();
+    }
+    run.log_array(1, "w", &[4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    run.log_array(2, "w", &[4], &[5.0, 6.0, 7.0, 8.0]).unwrap();
+    run.log_array(2, "z", &[1], &[9.0]).unwrap();
+    // 33 MiB of history (one pad string per row, which no reader keeps): over the whole-history cap
+    let pad = "p".repeat(1 << 20);
+    for s in 100..133u64 {
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(dir.join("metrics.jsonl")).unwrap().write_all(format!("{{\"step\":{s},\"t\":1,\"a\":{s},\"pad\":\"{pad}\"}}\n").as_bytes()).unwrap();
+    }
+    drop(run);
+    let (_state, rx) = State::open(&root).unwrap();
+    let read = ReadState::new(rx);
+    let hist = |keys: &[&str], range: std::ops::Range<u64>, stride: usize| {
+        let read = read.clone();
+        let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+        async move { read.oneshot(ReadRequest::History { run: "big".into(), keys, range, stride }).await }
+    };
+
+    // keyless: over the cap, refused whole
+    let e = hist(&[], 0..u64::MAX, 1).await.unwrap_err();
+    assert!(matches!(e, ReadError::LoadTooLarge { .. }), "{e}");
+    let msg = e.to_string();
+    assert!(msg.contains("?keys=") && msg.contains("?from=&to=") && msg.contains("?stride="), "{msg}");
+
+    // keys: only those columns, merged by step, absent = NaN; unknown keys get none; `known` is every key
+    let ReadResponse::History(h) = hist(&["b", "nope", "b"], 0..40, 1).await.unwrap() else { panic!() };
+    assert_eq!(h.columns.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["b"]);
+    assert_eq!(h.steps, (0..40).filter(|s| s % 2 == 0).collect::<Vec<u64>>());
+    assert_eq!(h.known, ["a", "b", "c"]); // the pad string is not a key
+    let ReadResponse::History(h) = hist(&["a", "c"], 6..10, 1).await.unwrap() else { panic!() };
+    assert_eq!(h.steps, [6, 7, 8, 9]);
+    let a = &h.columns[0].1;
+    assert_eq!((a[0], a[2]), (6.0, 99.0));
+    assert!(h.columns[1].1[0].is_nan() && h.columns[1].1[1].is_nan() && h.columns[1].1[3].is_nan());
+    // a row holding none of the keys is not a row; stride keeps the last
+    let ReadResponse::History(h) = hist(&["b"], 0..40, 7).await.unwrap() else { panic!() };
+    assert_eq!(h.steps, [0, 14, 28, 38]);
+
+    // events: the newest 200 of 300
+    let ReadResponse::Events(ev) = read.clone().oneshot(ReadRequest::Events("big".into())).await.unwrap() else { panic!() };
+    assert_eq!((ev.len(), ev[0]["step"].as_u64(), ev[199]["text"].as_str()), (200, Some(100), Some("e299")));
+
+    // arrays: one key; steps decode only those; a key with records but none at the steps is empty, not unknown
+    let arr = |key: &str, steps: Option<Vec<u64>>| {
+        let read = read.clone();
+        let (key, steps) = (key.to_string(), steps.map(|s| s.into_iter().collect()));
+        async move { read.oneshot(ReadRequest::Arrays { run: "big".into(), key, steps, index_range: None }).await }
+    };
+    let ReadResponse::Arrays { blocks, .. } = arr("w", None).await.unwrap() else { panic!() };
+    assert_eq!(blocks.iter().map(|b| b.step).collect::<Vec<_>>(), [1, 2]);
+    let ReadResponse::Arrays { blocks, .. } = arr("w", Some(vec![2])).await.unwrap() else { panic!() };
+    assert_eq!((blocks.len(), blocks[0].data.clone()), (1, vec![5.0, 6.0, 7.0, 8.0]));
+    let ReadResponse::Arrays { blocks, .. } = arr("w", Some(vec![50])).await.unwrap() else { panic!() };
+    assert!(blocks.is_empty());
+    assert!(matches!(arr("nope", None).await, Err(ReadError::UnknownKey { .. })));
+
+    // the index entry counts without loading, and agrees with a whole load
+    let ReadResponse::Runs(runs) = read.clone().oneshot(ReadRequest::ListRuns { filter: None, only: Some(vec!["big".into()]) }).await.unwrap() else { panic!() };
+    let runs: Vec<serde_json::Value> = runs.iter().map(|r| serde_json::from_str(r).unwrap()).collect();
+    assert_eq!((runs[0]["n_events"].as_u64(), runs[0]["metrics"]["a"]["n"].as_u64(), runs[0]["arrays"]["w"]["n_steps"].as_u64()), (Some(300), Some(73), Some(2)));
+}
+
+/// Review r13-01: many narrow rows, then one wide row. Every column the wide row adds used to be
+/// resized to the current step before the bound was looked at (a 1.2 MB run, 981 MB). The bound is
+/// checked with the row's new keys counted, before anything grows.
+#[tokio::test]
+async fn a_wide_row_after_many_narrow_ones_is_refused_before_it_grows_columns() {
+    use std::io::Write;
+    let root = tmp("wide");
+    let dir = root.join("runs").join("w");
+    drop(modgrad_obs::Run::create_in(&dir, "w", &json!({}), modgrad_obs::Meta::default()).unwrap());
+    let mut f = std::fs::OpenOptions::new().append(true).open(dir.join("metrics.jsonl")).unwrap();
+    let mut body = String::new();
+    for s in 0..300_000u64 {
+        body.push_str(&format!("{{\"step\":{s},\"t\":1,\"a\":1}}\n"));
+    }
+    body.push_str("{\"step\":300000,\"t\":1");
+    for k in 0..4000 {
+        body.push_str(&format!(",\"k{k}\":1"));
+    }
+    body.push_str("}\n");
+    f.write_all(body.as_bytes()).unwrap();
+    drop(f);
+    let (_state, rx) = State::open(&root).unwrap();
+    let read = ReadState::new(rx);
+    let keys: Vec<String> = (0..200).map(|k| format!("k{k}")).collect();
+    let e = read.clone().oneshot(ReadRequest::History { run: "w".into(), keys, range: 0..u64::MAX, stride: 1 }).await.unwrap_err();
+    assert!(matches!(e, ReadError::TooLarge { .. }), "{e}");
+    // a narrow read of the same run is fine
+    let ReadResponse::History(h) = read.clone().oneshot(ReadRequest::History { run: "w".into(), keys: vec!["a".into()], range: 0..u64::MAX, stride: 1000 }).await.unwrap() else { panic!() };
+    assert_eq!(h.columns.len(), 1);
+}
+
+/// Review r13-05: more distinct steps than one read holds is a 413 that teaches the range and stride.
+#[tokio::test]
+async fn too_many_distinct_steps_teach_the_range() {
+    use std::io::Write;
+    let root = tmp("steps");
+    let dir = root.join("runs").join("s");
+    drop(modgrad_obs::Run::create_in(&dir, "s", &json!({}), modgrad_obs::Meta::default()).unwrap());
+    let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().append(true).open(dir.join("metrics.jsonl")).unwrap());
+    for s in 0..2_100_000u64 {
+        writeln!(f, "{{\"step\":{s},\"a\":1}}").unwrap();
+    }
+    drop(f);
+    let (_state, rx) = State::open(&root).unwrap();
+    let read = ReadState::new(rx);
+    let e = read.clone().oneshot(ReadRequest::History { run: "s".into(), keys: vec!["a".into()], range: 0..u64::MAX, stride: 1 }).await.unwrap_err();
+    assert!(matches!(e, ReadError::TooManySteps { .. }) && e.to_string().contains("?from=&to=") && e.to_string().contains("?stride="), "{e}");
+    let ReadResponse::History(h) = read.clone().oneshot(ReadRequest::History { run: "s".into(), keys: vec!["a".into()], range: 0..1_000_000, stride: 1000 }).await.unwrap() else { panic!() };
+    assert_eq!(h.steps.len(), 1001);
 }

@@ -2,14 +2,15 @@ import { createEffect, createSignal, For, Match, on, onMount, Show, Switch } fro
 import { A, initWasm } from '@/lib/wasm';
 import { initTheme } from '@/lib/theme';
 import { hash, onHashChange, targetKey } from '@/lib/hash';
-import { S, loadIndex, indexURL, setSelection, errors, err, dismissErrors, upsertRuns } from '@/stores/runs';
-import { prepareLive, attachLive } from '@/stores/live';
+import { S, loadIndex, indexURL, setSelection, errors, err, dismissErrors, upsertRuns, countRun } from '@/stores/runs';
+import { readerStats, readSeries } from '@/logic/runReader';
+import { prepareLive, attachLive, waitingFor } from '@/stores/live';
 import { restoreDropped } from '@/stores/drop';
 import {
   initBoard, focusId, settings, undo, findPanel, deletePanel, selPanel, setSelPanel, setStage, addTo, addToNew, toggleFollow, toggleEditing,
   openFocus, closeFocus, applyPreset, exportBoard, setInspector, setBoard, M,
 } from '@/stores/board';
-import { setPaletteOpen, paletteOpen, showToast } from '@/stores/ui';
+import { setPaletteOpen, paletteOpen, showToast, boardProject, simpleMode } from '@/stores/ui';
 import { metricCounts, fieldsOf } from '@/logic/data';
 import { parse } from '@/logic/board';
 import type { Action } from '@/logic/commands';
@@ -18,6 +19,7 @@ import { wireDnd } from '@/board/dnd';
 import Header, { currentTab } from '@/components/Header';
 import { DropZone, DropReport } from '@/components/Drop';
 import Waiting from '@/components/Waiting';
+import Welcome from '@/components/Welcome';
 import { Popover, ToastView, Palette } from '@/components/Overlays';
 import { pickedEntries, pickedCount } from '@/components/SeriesBrowser';
 import BoardView, { openImport } from '@/views/BoardView';
@@ -25,12 +27,19 @@ import FocusView from '@/views/FocusView';
 import CrossView from '@/views/CrossView';
 import ArraysView from '@/views/ArraysView';
 import RunsView from '@/views/RunsView';
+import ChaseView from '@/views/ChaseView';
+import ResearchView from '@/views/ResearchView';
 import SamplesView from '@/views/SamplesView';
 import EvalsView from '@/views/EvalsView';
 import { anomaliesOpen, setAnomaliesOpen } from '@/components/Anomalies';
-import { initAccount, portalView } from '@/stores/account';
+import { endExtOnLeavingPortal, initAccount, portalView } from '@/stores/account';
+import KeepBanner from '@/components/KeepBanner';
+import ProjectBar from '@/components/ProjectBar';
 import LoginView from '@/views/LoginView';
 import AccountView from '@/views/AccountView';
+import ProfileView from '@/views/ProfileView';
+import ClaimView from '@/views/ClaimView';
+import ExploreView from '@/views/ExploreView';
 
 /** palette actions: the same operations as the chips, menus and inspector */
 function runAction(a: Action): void {
@@ -91,13 +100,15 @@ export default function App() {
     // small API for other modules and tests
     const w = window as unknown as Record<string, unknown>;
     w.obsAddRuns = upsertRuns;
-    w.OBS = { S, A, upsertRuns, builder: { board: () => M.board, setBoard, addPanel: (q: string) => addToNew(q), openFocus, closeFocus, runAction } };
+    w.OBS = { S, A, upsertRuns, readerStats, readSeries, countRun, builder: { board: () => M.board, setBoard, addPanel: (q: string) => addToNew(q), openFocus, closeFocus, runAction } };
     setReady(true);
   };
   onMount(() => {
     initTheme();
     keys();
     void initAccount();
+    // leaving the sign-in or account page for another view ends a login waiting in this tab (review r26)
+    endExtOnLeavingPortal();
     // a different data target (run / project / board) is a different page: reload (once data is up;
     // before that, the first non-portal view starts it on the new target)
     onHashChange((prev, next) => { if (started && (targetKey(prev) !== targetKey(next) || next.isNew)) location.reload(); });
@@ -113,18 +124,32 @@ export default function App() {
           <button type="button" title="hide these messages" aria-label="dismiss errors" onClick={dismissErrors}>dismiss</button>
         </div>
       </Show>
+      {/* a project board: its header (name, link, keep it, advanced), not while the waiting panel says the
+          same; elsewhere the keep banner */}
+      <Show when={!portalView()}>
+        <Show when={boardProject()} fallback={<KeepBanner />}><Show when={!waitingFor()}><ProjectBar /></Show></Show>
+      </Show>
       <DropReport />
       <Waiting />
       <main>
         <Switch>
+          {/* the simple view of a project with nothing yet: the waiting panel is the page */}
+          <Match when={!portalView() && simpleMode() && waitingFor()}>{null}</Match>
           <Match when={portalView() === 'login'}><LoginView /></Match>
           <Match when={portalView() === 'account'}><AccountView /></Match>
+          <Match when={portalView() === 'profile'}><ProfileView /></Match>
+          <Match when={portalView() === 'claim'}><ClaimView /></Match>
+          <Match when={portalView() === 'explore'}><ExploreView /></Match>
           <Match when={!ready()}><div class="note">loading…</div></Match>
+          {/* nothing to show yet (no board in the URL, no public runs): the ways in, not an empty dashboard */}
+          <Match when={!boardProject() && !waitingFor() && S.runs.length === 0}><Welcome /></Match>
           <Match when={currentTab() === 'board'}><BoardView /></Match>
           <Match when={currentTab() === 'samples'}><SamplesView /></Match>
           <Match when={currentTab() === 'evals'}><EvalsView /></Match>
           <Match when={currentTab() === 'cross'}><CrossView /></Match>
           <Match when={currentTab() === 'arrays'}><ArraysView /></Match>
+          <Match when={currentTab() === 'chase'}><ChaseView /></Match>
+          <Match when={currentTab() === 'research'}><ResearchView /></Match>
           <Match when={currentTab() === 'runs'}><RunsView /></Match>
         </Switch>
       </main>

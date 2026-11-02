@@ -40,6 +40,20 @@ pub enum ReadError {
     Io(Arc<std::io::Error>),
     #[error("read task failed: {0}")]
     Join(String),
+    #[error("this read is {cells} values (keys x rows), over {cap}; ask for fewer keys (?keys=a,b), a step range (?from=&to=) or a stride (?stride=)")]
+    TooLarge { cells: usize, cap: usize },
+    /// A whole-history read of a run bigger than the per-read cap (review r12).
+    #[error("this run's history is {} MB on disk and no keys were asked for, over the {} MB one read may load; ask for fewer keys (?keys=a,b), a step range (?from=&to=) or a stride (?stride=)", bytes >> 20, cap >> 20)]
+    LoadTooLarge { bytes: u64, cap: u64 },
+    /// A read whose estimated memory is over the whole budget (review r13).
+    #[error("this read would hold about {} MB in memory, over the {} MB the server spends on one; ask for fewer keys (?keys=a,b), a step range (?from=&to=) or a stride (?stride=)", bytes >> 20, cap >> 20)]
+    Estimate { bytes: u64, cap: u64 },
+    /// More distinct steps in range than one read holds (review r13).
+    #[error("this run has {steps} distinct steps in the asked range, over the {cap} one read holds; ask for a step range (?from=&to=) or a stride (?stride=), and fewer keys (?keys=a,b)")]
+    TooManySteps { steps: usize, cap: usize },
+    /// The process-wide read budget stayed full for the whole wait (review r12).
+    #[error("the server is busy reading other runs; retry in a few seconds")]
+    Busy,
 }
 
 impl From<std::io::Error> for ReadError {

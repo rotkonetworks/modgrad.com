@@ -43,11 +43,15 @@ and never paste a token into a tracked file.
 
 Binaries: `modgrad` (CLI and MCP server) and `modgrad-server` (HTTP API, dashboard).
 If `modgrad --version` works, they are installed; skip this step.
-Install from a checkout of https://github.com/rotkonetworks/modgrad:
+No prebuilt binaries yet; install from https://github.com/rotkonetworks/modgrad.com
+(Rust >= 1.89):
 
-    cargo install --path crates/modgrad-obs          # -> modgrad
-    cargo install --path crates/modgrad-obs-server   # -> modgrad-server
-    pip install ./clients/python                     # optional: import modgrad as wandb
+    cargo install --locked --git https://github.com/rotkonetworks/modgrad.com modgrad-obs          # -> modgrad
+    cargo install --locked --git https://github.com/rotkonetworks/modgrad.com modgrad-obs-server   # -> modgrad-server
+    pip install "git+https://github.com/rotkonetworks/modgrad.com#subdirectory=clients/python"   # optional: import modgrad as wandb
+
+A running server serves a one-screen quickstart for its own URL at `<server>/llms.txt`
+(no install needed: curl + python3) and a Claude Code skill at `<server>/skill.md`.
 
 ## Start here: modgrad init
 
@@ -89,7 +93,10 @@ is started by `modgrad run --name X` logs into run X (one run, not two).
 the current directory or a parent. Precedence: flag > environment variable >
 `.modgrad.json` > default. The token in it is only sent to the server it
 names. `MODGRAD_URL` picks a server and `MODGRAD_DATA` a local obs
-directory, whatever the file says.
+directory, whatever the file says. A server's URL is its base: a hosted one is
+`https://app.modgrad.com` (its own origin; it was `https://modgrad.com/app`
+under a path, which redirects there), a local one `http://127.0.0.1:8790`.
+Use the URL exactly as the server prints it in links; never add or drop a path.
 
 Data lives in an obs directory (default `./obs`): `obs/runs/<run>/` holds
 `config.json`, `metrics.jsonl`, `arrays.jsonl` (histograms, tensors),

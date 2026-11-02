@@ -64,7 +64,7 @@ def layer_assignment(names: List[str]) -> Tuple[List[str], Dict[str, Tuple[str, 
 
 
 class GradWatcher:
-    def __init__(self, model: Any, every: int = 100, run: Any = None, prefix: str = "layers"):
+    def __init__(self, model: Any, every: int = 100, run: Any = None, prefix: str = "layers", grads: bool = True, params: bool = False):
         import torch
 
         self.torch = torch
@@ -75,6 +75,8 @@ class GradWatcher:
         self.count = 0
         self.armed = False
         self.sq: Dict[str, Any] = {}
+        self.psq: Dict[str, Any] = {}
+        self.grads, self.params = grads, params
         self.announced = False
         params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
         self.layers, self.assign = layer_assignment([n for n, _ in params])
@@ -94,25 +96,35 @@ class GradWatcher:
     def _make_post_hook(self, name: str):
         def hook(p: Any) -> None:
             if self.armed and p.grad is not None:
-                self.sq[name] = p.grad.detach().float().pow(2).sum()
+                if self.grads:
+                    self.sq[name] = p.grad.detach().float().pow(2).sum()
+                if self.params:
+                    self.psq[name] = p.detach().float().pow(2).sum()
         return hook
 
     def _make_grad_hook(self, name: str):
         def hook(g: Any) -> None:
-            if self.armed and g is not None:
+            if self.armed and g is not None and self.grads:
                 self.sq[name] = g.detach().float().pow(2).sum()
         return hook
 
     def collect(self) -> Dict[str, float]:
-        """The captured norms as metric keys (and clear them)."""
-        if not self.sq:
+        """The captured norms as metric keys (and clear them): gradient norms
+        as `<prefix>/<i>/grad_norm`, parameter norms (watch(log="parameters"
+        or "all")) as `<prefix>/<i>/param_norm`."""
+        out = self._norms(self.sq, "grad_norm")
+        out.update(self._norms(self.psq, "param_norm"))
+        self.sq, self.psq = {}, {}
+        return out
+
+    def _norms(self, sq: Dict[str, Any], stat: str) -> Dict[str, float]:
+        if not sq:
             return {}
-        names = list(self.sq)
-        ts = [self.sq[n] for n in names]
+        names = list(sq)
+        ts = [sq[n] for n in names]
         if len({t.device for t in ts}) > 1:  # model split across devices
             ts = [t.to("cpu") for t in ts]
-        vals = self.torch.stack(ts).tolist()  # the one host sync
-        self.sq = {}
+        vals = self.torch.stack(ts).tolist()  # the one host sync per statistic
         layer_sq: Dict[int, float] = {}
         other_sq: Dict[str, float] = {}
         for n, v in zip(names, vals):
@@ -121,9 +133,9 @@ class GradWatcher:
                 layer_sq[k] = layer_sq.get(k, 0.0) + v
             else:
                 other_sq[k] = other_sq.get(k, 0.0) + v
-        out: Dict[str, float] = {f"{self.prefix}/{i}/grad_norm": s ** 0.5 for i, s in sorted(layer_sq.items())}
-        out.update({f"params/{m}/grad_norm": s ** 0.5 for m, s in other_sq.items()})
-        out["grad_norm/total"] = sum(vals) ** 0.5
+        out: Dict[str, float] = {f"{self.prefix}/{i}/{stat}": s ** 0.5 for i, s in sorted(layer_sq.items())}
+        out.update({f"params/{m}/{stat}": s ** 0.5 for m, s in other_sq.items()})
+        out[f"{stat}/total"] = sum(vals) ** 0.5
         return out
 
     def log_hook(self, run: Any, step: int) -> Dict[str, float]:
@@ -160,16 +172,18 @@ class GradWatcher:
             _watchers.remove(self)
 
 
-def watch_grads(model: Any, every: int = 100, run: Any = None, prefix: str = "layers") -> GradWatcher:
+def watch_grads(model: Any, every: int = 100, run: Any = None, prefix: str = "layers", grads: bool = True, params: bool = False) -> GradWatcher:
     """Log per-layer gradient norms every `every` training forward passes as
     `layers/<i>/grad_norm` (plus `params/<module>/grad_norm` and
-    `grad_norm/total`). Returns a handle with `.remove()`."""
+    `grad_norm/total`); with `params=True` also the parameter norms as
+    `layers/<i>/param_norm` (taken after backward, before the optimizer step).
+    Returns a handle with `.remove()`."""
     import modgrad
 
     target = run if run is not None else modgrad.run
     if target is None:
         raise modgrad.Error("call modgrad.init() before watch_grads()")
-    w = GradWatcher(model, every=every, run=target, prefix=prefix)
+    w = GradWatcher(model, every=every, run=target, prefix=prefix, grads=grads, params=params)
     target._log_hooks.append(w.log_hook)
     _watchers.append(w)
     return w

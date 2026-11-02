@@ -6,12 +6,13 @@
 //! ([`parse_log`], [`parse_text`], [`row_record`]); handlers only call it
 //! and the services, so another transport (HTTP/3, MCP, SSH) reuses it.
 
-use crate::auth::{ANON_PREFIX, AuthedRequest, AuthedResponse};
+use crate::auth::{ANON_PREFIX, Auth, AuthedRequest, AuthedResponse};
+use crate::bounded::{self, Limits, ParseError};
 use crate::http::{ApiError, AppState, parse_item};
 use crate::ingest::IngestRequest;
 use crate::state::{AUTO_STEP, Record};
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State as AxState};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -56,20 +57,54 @@ pub struct LogBody {
 
 const ENVELOPE: [&str; 5] = ["rows", "events", "config", "summary", "finish"];
 
-/// Parse a body: one JSON value, else NDJSON (one value per line).
+/// Parse a body: one JSON value, else NDJSON (one value per line), under [`Limits::LOG`].
 pub fn parse_body(b: &[u8]) -> Result<Value, ApiError> {
-    if b.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Value::Null);
+    parse_body_with(b, &Limits::LOG)
+}
+
+/// [`parse_body`] under `lim`: the first limit the body passes ends the parse with a 413 (review
+/// r16: a body of 131k tiny rows inflated to ~150 MB as a `Value`; see [`crate::bounded`]).
+pub fn parse_body_with(b: &[u8], lim: &Limits) -> Result<Value, ApiError> {
+    bounded::parse_limited(b, lim).map_err(|e| match e {
+        ParseError::Limit(r) => ApiError::Teach { status: StatusCode::PAYLOAD_TOO_LARGE, error: r.to_string(), example: EX_LOG },
+        ParseError::NotUtf8 => bad("the body is not UTF-8 text"),
+        ParseError::Syntax(m) => bad(format!("the body is neither one JSON value nor NDJSON ({m}); for raw log text use POST /api/v1/runs/<id>/text")),
+    })
+}
+
+impl From<bounded::Busy> for ApiError {
+    fn from(_: bounded::Busy) -> ApiError {
+        ApiError::Teach { status: StatusCode::SERVICE_UNAVAILABLE, error: "the server is parsing as many request bodies as it can; retry after a short backoff".into(), example: EX_LOG }
     }
-    if let Ok(v) = serde_json::from_slice::<Value>(b) {
-        return Ok(v);
+}
+
+/// The largest body the native POST routes read (the old `Bytes` default).
+pub const MAX_BODY: usize = 2 << 20;
+/// Bodies of `POST /api/v1/projects` are `{"name": ...}` and nothing else.
+pub const MAX_PROJECT_BODY: usize = 4 << 10;
+
+/// Read a request body, at most `limit` bytes, once the caller has been authorised (review r16:
+/// the `Bytes` extractor read and the handler parsed before any credential was looked at).
+/// A longer `Content-Length` is refused without reading.
+pub(crate) async fn read_body(h: &HeaderMap, body: Body, limit: usize) -> Result<Bytes, ApiError> {
+    let too_big = || ApiError::Teach { status: StatusCode::PAYLOAD_TOO_LARGE, error: format!("the body is at most {} KiB here", limit >> 10), example: EX_LOG };
+    if crate::upload::content_length(h).ok().flatten().is_some_and(|n| n > limit as u64) {
+        return Err(too_big());
     }
-    let text = std::str::from_utf8(b).map_err(|_| bad("the body is not UTF-8 text"))?;
-    let mut rows = Vec::new();
-    for (i, l) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-        rows.push(serde_json::from_str::<Value>(l).map_err(|e| bad(format!("the body is neither one JSON value nor NDJSON (line {}: {e}); for raw log text use POST /api/v1/runs/<id>/text", i + 1)))?);
+    axum::body::to_bytes(body, limit).await.map_err(|e| if e.to_string().contains("length limit") { too_big() } else { bad("the request body ended early or could not be read") })
+}
+
+/// What a write to run `run` needs from the headers and the path alone: a live token that may
+/// write there. Checked before the body is read, so a caller without one never makes the server
+/// buffer or parse anything (review r16, R16-01). `Authed` checks again with the same answer.
+pub(crate) fn preauth(st: &AppState, token: &Option<String>, run: &str) -> Result<(), ApiError> {
+    let cred = st.auth.cred(token.as_deref()).map_err(ApiError::Auth)?;
+    let id = Auth::resolve(run, &cred);
+    st.auth.check(&id, &cred).map_err(ApiError::Auth)?;
+    if !crate::state::valid_run_name(&id) {
+        return Err(ApiError::from_box(Box::new(crate::error::StateError::InvalidRunName(id))));
     }
-    Ok(Value::Array(rows))
+    Ok(())
 }
 
 /// A forgiving number: JSON numbers, bools (0/1), and strings like
@@ -98,13 +133,29 @@ fn loose_step(v: &Value) -> Result<u64, ApiError> {
     }
 }
 
+/// Bytes in a flattened metric key (`a/b/c`). Each nested leaf copies its
+/// prefix, so without a bound a long key over many leaves costs key x
+/// leaves in memory for one row (review r8).
+pub const MAX_KEY_LEN: usize = 256;
+/// Leaves one row may flatten to.
+pub const MAX_ROW_LEAVES: usize = 10_000;
+
 /// Flatten `{"train": {"loss": 1}}` into `train/loss`; `{"histogram"}` and
 /// `{"tensor"}` objects are items, not namespaces.
 fn flatten_into(prefix: &str, v: &Value, depth: usize, items: &mut Vec<(String, Item)>, ignored: &mut Vec<String>) -> Result<(), ApiError> {
+    if prefix.len() > MAX_KEY_LEN {
+        return Err(bad(format!("a metric key is at most {MAX_KEY_LEN} bytes once flattened (a/b/c); got one of {} bytes", prefix.len())));
+    }
+    if items.len() + ignored.len() >= MAX_ROW_LEAVES {
+        return Err(bad(format!("a row flattens to at most {MAX_ROW_LEAVES} values")));
+    }
     match v {
         Value::Object(o) if o.contains_key("histogram") || o.contains_key("tensor") => items.push((prefix.to_string(), parse_item(v)?)),
         Value::Object(o) if depth < 4 => {
             for (k, x) in o {
+                if prefix.len() + 1 + k.len() > MAX_KEY_LEN {
+                    return Err(bad(format!("a metric key is at most {MAX_KEY_LEN} bytes once flattened (a/b/c)")));
+                }
                 flatten_into(&format!("{prefix}/{k}"), x, depth + 1, items, ignored)?;
             }
         }
@@ -256,6 +307,10 @@ pub fn sample_record(v: &Value) -> Result<Record, ApiError> {
     for (k, x) in o.iter().filter(|(k, _)| !used.contains(&k.as_str())) {
         meta.insert(k.clone(), x.clone());
     }
+    // review r13: a `meta` of a million zeros was a 2 MB line and a 32 MB tree in every reader
+    if !meta.is_empty() && !modgrad_obs::meta_within_limits(&Value::Object(meta.clone())) {
+        return Err(bad_sample(format!("meta (and the extra keys kept under it) may be at most {} KiB serialised and {} levels deep; put large payloads in a file (PUT .../files/<name>) and keep a reference in meta", modgrad_obs::MAX_SAMPLE_META_BYTES >> 10, modgrad_obs::MAX_META_DEPTH)));
+    }
     let [completion, prompt, key] = text;
     let sample = modgrad_obs::Sample { key: key.unwrap_or_default(), prompt: prompt.unwrap_or_default(), completion: completion.unwrap_or_default(), reward, score, meta: (!meta.is_empty()).then_some(Value::Object(meta)) };
     Ok(Record::Sample { step, t, sample })
@@ -279,6 +334,17 @@ pub fn parse_samples(body: &Value) -> Result<Vec<Record>, ApiError> {
     }
     items.into_iter().map(sample_record).collect()
 }
+
+/// A text line longer than this (after its last `\r`) is not tokenised: it counts as unparsed.
+/// The tokens of a line cost far more than its bytes (review r16).
+pub const MAX_TEXT_LINE: usize = 8 << 10;
+/// A `text` body is stored in batches of at most this many records ...
+pub const TEXT_BATCH_ROWS: usize = 4096;
+/// ... or this many values.
+pub const TEXT_BATCH_LEAVES: usize = 65_536;
+/// What a `text` body reserves from the parse budget: a batch of records (~100 bytes a value)
+/// and a line's tokens, whatever the body's size.
+pub const TEXT_RESERVE: usize = 8 << 20;
 
 /// Line-at-a-time text parsing via [`modgrad_obs::textlog::parse_line`],
 /// for streams (the SSH door) as well as whole bodies ([`parse_text`]).
@@ -404,7 +470,15 @@ fn written(base: &str, a: &AuthedResponse, extra: Value) -> Value {
     v
 }
 
-async fn create(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> ApiResult {
+async fn create(AxState(st): AxState<AppState>, h: HeaderMap, body: Body) -> ApiResult {
+    // a token first (a create names its run in the body, so only the credential can be checked
+    // here; `Authed` checks the name), then the body (review r16)
+    let token = bearer(&h);
+    if !st.auth.dev() && matches!(st.auth.cred(token.as_deref()).map_err(ApiError::Auth)?, crate::auth::Cred::None) {
+        return Err(ApiError::Auth(crate::AuthError::Unauthorized));
+    }
+    let body = read_body(&h, body, MAX_BODY).await?;
+    let _parse = bounded::reserve(body.len(), &Limits::LOG).await?;
     let b = parse_body(&body)?;
     let b = if b.is_null() { json!({}) } else { b };
     let o = b.as_object().ok_or_else(|| ApiError::Teach { status: StatusCode::BAD_REQUEST, error: format!("the create body must be an object {{name?, project?, config?, meta?}}, got {b}"), example: EX_CREATE })?;
@@ -415,14 +489,43 @@ async fn create(AxState(st): AxState<AppState>, h: HeaderMap, body: Bytes) -> Ap
         _ => name,
     };
     let req = IngestRequest::CreateRun { name, project, config: o.get("config").cloned().unwrap_or(json!({})), meta: o.get("meta").cloned() };
-    let a = call(&st, &bearer(&h), req).await?;
+    let a = call(&st, &token, req).await?;
     let base = st.base_url(&h);
     let v = written(&base, &a, json!({ "log": format!("{base}/api/v1/runs/{}/log", a.run), "text": format!("{base}/api/v1/runs/{}/text", a.run) }));
     Ok((if a.created { StatusCode::CREATED } else { StatusCode::OK }, axum::Json(v)).into_response())
 }
 
-async fn new_project(AxState(st): AxState<AppState>, h: HeaderMap) -> ApiResult {
-    let p = st.auth.new_anon_project().map_err(ApiError::Auth)?;
+pub const EX_PROJECT: &str = r#"curl -X POST "$OBS/api/v1/projects" -d '{"name": "my-experiments"}'   # -> anon-my-experiments-<16 hex>; the body is optional"#;
+
+/// `POST /api/v1/projects`, body optional: `{"name": "coldstart"}` makes
+/// `anon-coldstart-<16 hex>` (the random part keeps it unlisted).
+async fn new_project(AxState(st): AxState<AppState>, peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>, h: HeaderMap, body: Body) -> ApiResult {
+    let teach = |e: String| ApiError::Teach { status: StatusCode::BAD_REQUEST, error: e, example: EX_PROJECT };
+    // the rate limit needs only the address: a caller already over it is refused before its body is
+    // read or parsed (review r16, R16-01: this route is tokenless, and parsed first). The count is
+    // taken below, once the body is good, so a malformed body is not charged as before.
+    let ip = crate::portal::client_ip(peer.map(|c| c.0), &h);
+    let limited = || ApiError::Teach {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        error: format!("too many new anonymous projects from this address (at most {} an hour); reuse your project token, or sign in for projects of your own", crate::portal::ANON_PER_IP_HOUR),
+        example: EX_PROJECT,
+    };
+    if st.auth.anon_projects() && !st.portal.anon_open(&ip, modgrad_obs::now_unix()) {
+        return Err(limited());
+    }
+    let body = read_body(&h, body, MAX_PROJECT_BODY).await?;
+    let label = match parse_body_with(&body, &Limits::PORTAL)? {
+        Value::Null => None,
+        Value::Object(o) => match o.iter().find(|(k, _)| k.as_str() != "name") {
+            Some((k, _)) => return Err(teach(format!("{k:?} is not a field here; the only one is \"name\" (optional)"))),
+            None => str_field(&o, "name")?.filter(|n| !n.trim().is_empty()).map(|n| crate::auth::anon_label(&n).map_err(teach)).transpose()?,
+        },
+        other => return Err(teach(format!("the body is optional; if sent it is {{\"name\": \"...\"}}, got {other}"))),
+    };
+    if st.auth.anon_projects() && !st.portal.allow_anon(&ip, modgrad_obs::now_unix()) {
+        return Err(limited());
+    }
+    let p = st.auth.new_anon_project_named(label.as_deref()).map_err(ApiError::Auth)?;
     let base = st.base_url(&h);
     let v = json!({
         "project": p.project,
@@ -436,9 +539,28 @@ async fn new_project(AxState(st): AxState<AppState>, h: HeaderMap) -> ApiResult 
     Ok((StatusCode::CREATED, axum::Json(v)).into_response())
 }
 
-async fn claim(AxState(st): AxState<AppState>, Path(c): Path<String>) -> ApiResult {
+/// `GET /api/v1/claim/<c>`, the claim link `POST /api/v1/projects` prints: JSON for curl and agents;
+/// a browser (it asks for HTML) is sent to the app's claim page, `/claim#<c>`, whatever `<c>` is (no
+/// oracle beyond the JSON's). The token moves into a fragment, which no request carries; the page takes
+/// it out of the URL and its history entry as it loads. The Location is relative (`../../../`), so it
+/// lands on the app under a reverse-proxy mount and never on another host.
+async fn claim(AxState(st): AxState<AppState>, Path(c): Path<String>, h: HeaderMap) -> ApiResult {
+    // only where a built app is served (obs/web/dist: index.html), not a store root's static dashboard
+    let app = st.static_dir.as_ref().is_some_and(|d| d.join("index.html").is_file() && d.canonicalize().ok() != st.read.snapshot().root.canonicalize().ok());
+    if app && !crate::onboard::wants_text(&h) && is_claim_token(&c) {
+        let mut r = axum::response::Redirect::to(&format!("../../../claim#{c}")).into_response();
+        r.headers_mut().insert(axum::http::header::VARY, axum::http::HeaderValue::from_static("Accept"));
+        r.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        r.headers_mut().insert(axum::http::header::REFERRER_POLICY, axum::http::HeaderValue::from_static("no-referrer"));
+        return Ok(r);
+    }
     let project = st.auth.claim_project(&c).ok_or(ApiError::NotFound)?;
-    Ok(axum::Json(json!({ "project": project, "claimed": st.auth.owned(&project).is_some(), "how": "sign in (any method) and POST /api/v1/me/claim {\"project\", \"token\"} with this claim token or the project token" })).into_response())
+    Ok(axum::Json(json!({ "project": project, "claimed": st.auth.owned(&project).is_some(), "how": "open this link in a browser to claim it there; or sign in (any method) and POST /api/v1/me/claim {\"project\", \"token\"} with this claim token or the project token" })).into_response())
+}
+
+/// `obsc_` and 48 lowercase hex digits: the shape [`crate::auth::Auth::new_anon_project_named`] issues.
+fn is_claim_token(c: &str) -> bool {
+    c.strip_prefix("obsc_").is_some_and(|x| x.len() == 48 && x.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
 /// Split `<run>/<action>` (run ids contain `/`).
@@ -447,11 +569,15 @@ fn split_action<'a>(path: &'a str, actions: &[&str]) -> Option<(&'a str, &'a str
     (actions.contains(&action) && !run.is_empty()).then_some((run, action))
 }
 
-async fn post_dispatch(AxState(st): AxState<AppState>, Path(path): Path<String>, Query(q): Query<HashMap<String, String>>, h: HeaderMap, body: Bytes) -> ApiResult {
+async fn post_dispatch(AxState(st): AxState<AppState>, Path(path): Path<String>, Query(q): Query<HashMap<String, String>>, h: HeaderMap, body: Body) -> ApiResult {
     let Some((run, action)) = split_action(&path, &["log", "text", "finish", "samples"]) else {
         return Err(ApiError::Teach { status: StatusCode::NOT_FOUND, error: format!("no POST endpoint /api/v1/runs/{path}; the run actions are .../log, .../text, .../samples and .../finish"), example: EX_LOG });
     };
     let token = bearer(&h);
+    // authorise from the headers and the path, then read, then parse under a reservation (review r16)
+    preauth(&st, &token, run)?;
+    let body = read_body(&h, body, MAX_BODY).await?;
+    let _parse = if action == "text" { bounded::reserve_bytes(TEXT_RESERVE).await? } else { bounded::reserve(body.len(), &Limits::LOG).await? };
     let base = st.base_url(&h);
     let mut req_run = run.to_string();
     let mut last: Option<AuthedResponse> = None;
@@ -471,15 +597,49 @@ async fn post_dispatch(AxState(st): AxState<AppState>, Path(path): Path<String>,
     let report = match action {
         "text" => {
             let text = std::str::from_utf8(&body).map_err(|_| ApiError::Teach { status: StatusCode::BAD_REQUEST, error: "the body is not UTF-8 text".into(), example: EX_TEXT })?;
-            let (mut records, lines, unparsed) = parse_text(text);
-            let rows = records.len();
             let keep_unparsed = q.get("events").is_some_and(|v| v == "unparsed");
-            if keep_unparsed {
-                records.extend(unparsed.iter().map(|l| Record::Event { step: AUTO_STEP, t: None, text: l.chars().take(2000).collect() }));
+            let finish = q.get("finish").is_some_and(|v| matches!(v.as_str(), "" | "1" | "true" | "yes"));
+            // line by line, sent in batches: a body of 500k one-value lines never holds 500k records
+            // (review r16); a line over MAX_TEXT_LINE is kept as unparsed text, not tokenised
+            let mut parser = TextParser::default();
+            let (mut lines, mut rows, mut unparsed, mut leaves) = (0usize, 0usize, 0usize, 0usize);
+            let mut sample: Vec<String> = Vec::new();
+            let mut batch: Vec<Record> = Vec::new();
+            let mut sent = false;
+            for l in text.lines() {
+                lines += 1;
+                let line = if l.rsplit('\r').next().unwrap_or(l).len() > MAX_TEXT_LINE { TextLine::Unparsed } else { parser.line(l) };
+                match line {
+                    TextLine::Row(r) => {
+                        rows += 1;
+                        leaves += if let Record::Log { items, .. } = &r { items.len() } else { 1 };
+                        batch.push(r);
+                    }
+                    TextLine::Unparsed => {
+                        unparsed += 1;
+                        if sample.len() < 3 {
+                            sample.push(l.chars().take(2000).collect());
+                        }
+                        if keep_unparsed {
+                            leaves += 1;
+                            batch.push(Record::Event { step: AUTO_STEP, t: None, text: l.chars().take(2000).collect() });
+                        }
+                    }
+                    TextLine::Nothing => {}
+                }
+                if batch.len() >= TEXT_BATCH_ROWS || leaves >= TEXT_BATCH_LEAVES {
+                    send(IngestRequest::Rows { run: req_run.clone(), records: std::mem::take(&mut batch) }, &mut req_run).await?;
+                    (sent, leaves) = (true, 0);
+                }
             }
             // always sent, so even a body with no metric lines creates the run
-            send(IngestRequest::Rows { run: req_run.clone(), records }, &mut req_run).await?;
-            json!({ "lines": lines, "rows": rows, "unparsed": unparsed.len(), "unparsed_sample": unparsed.iter().take(3).collect::<Vec<_>>(), "unparsed_stored_as_events": keep_unparsed })
+            if !sent || !batch.is_empty() {
+                send(IngestRequest::Rows { run: req_run.clone(), records: batch }, &mut req_run).await?;
+            }
+            if finish {
+                send(IngestRequest::Finish { run: req_run.clone(), summary: Value::Null }, &mut req_run).await?;
+            }
+            json!({ "lines": lines, "rows": rows, "unparsed": unparsed, "unparsed_sample": sample, "unparsed_stored_as_events": keep_unparsed, "finished": finish })
         }
         "samples" => {
             let records = parse_samples(&parse_body(&body)?)?;
@@ -546,18 +706,33 @@ impl Filter {
 
 /// Also drops runs of private projects the viewer cannot read, checked per
 /// message (a project may turn private while a stream is open).
-fn sse(st: &AppState, filter: Filter, viewer: crate::account::Viewer) -> Response {
+fn sse(st: &AppState, filter: Filter, h: &HeaderMap, slot: crate::portal::StreamSlot) -> Response {
     use tokio::sync::broadcast::error::RecvError;
+    let viewer = crate::portal::viewer(st, h);
     let mut rx = st.live.subscribe(); // before hello, so nothing falls in between
     let auth = st.auth.clone();
-    let filter = move |r: &str| filter.keeps(r) && auth.readable(crate::account::project_of(r), &viewer).ok();
+    let v2 = viewer.clone();
+    let filter = move |r: &str| filter.keeps(r) && auth.readable_run(r, &v2).ok();
     let f2 = filter.clone();
     let hello = st.live.hello(&move |r: &str| f2(r));
+    // the credential the stream was opened with is checked again as it runs: a revoked token or
+    // an ended session closes it (review r3b: it kept streaming a private project)
+    let (st2, h2) = (st.clone(), h.clone());
+    let still = move || crate::portal::viewer(&st2, &h2) == viewer;
     let stream = async_stream::stream! {
+        let _slot = slot;
+        let mut checked = std::time::Instant::now();
         yield Ok::<Event, std::convert::Infallible>(Event::default().event("hello").data(hello.to_string()));
         loop {
             match rx.recv().await {
                 Ok(m) => {
+                    if checked.elapsed() > std::time::Duration::from_secs(10) {
+                        checked = std::time::Instant::now();
+                        if !still() {
+                            yield Ok(Event::default().event("revoked").data(json!({ "error": "this stream's credential was revoked or its session ended" }).to_string()));
+                            break;
+                        }
+                    }
                     if filter(&m.run) {
                         yield Ok(Event::default().event(m.kind.name()).data(m.data.to_string()));
                     }
@@ -573,7 +748,8 @@ fn sse(st: &AppState, filter: Filter, viewer: crate::account::Viewer) -> Respons
     r
 }
 
-async fn stream_all(AxState(st): AxState<AppState>, Query(q): Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
+async fn stream_all(AxState(st): AxState<AppState>, peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>, Query(q): Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
+    let slot = stream_slot(&st, peer, &h)?;
     let f = if let Some(r) = q.get("runs") {
         Filter::Runs(r.split(',').filter(|s| !s.is_empty()).map(String::from).collect())
     } else if let Some(p) = q.get("project") {
@@ -582,21 +758,37 @@ async fn stream_all(AxState(st): AxState<AppState>, Query(q): Query<HashMap<Stri
     } else {
         Filter::Public
     };
-    Ok(sse(&st, f, crate::portal::viewer(&st, &h)))
+    Ok(sse(&st, f, &h, slot))
 }
 
-async fn get_dispatch(st: AxState<AppState>, Path(path): Path<String>, q: Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
+/// One of the client's live-stream slots, or 429.
+fn stream_slot(st: &AppState, peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>, h: &HeaderMap) -> Result<crate::portal::StreamSlot, ApiError> {
+    st.portal.stream_slot(&crate::portal::client_ip(peer.map(|c| c.0), h)).ok_or_else(|| ApiError::Teach {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        error: format!("at most {} live streams per client", crate::portal::STREAMS_PER_CLIENT),
+        example: EX_LOG,
+    })
+}
+
+async fn get_dispatch(st: AxState<AppState>, peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>, Path(path): Path<String>, q: Query<HashMap<String, String>>, h: HeaderMap) -> ApiResult {
     use crate::http as hh;
-    let Some((run, action)) = split_action(&path, &["stream", "history", "config", "summary", "events", "samples"]) else {
-        return Err(ApiError::Teach { status: StatusCode::NOT_FOUND, error: format!("no GET endpoint /api/v1/runs/{path}; the run reads are .../history, .../config, .../summary, .../events, .../samples and .../stream"), example: r#"curl "$OBS/api/v1/runs/my-project/my-run/history?keys=loss&from=0""# });
+    if crate::files::split_files(&st.0, &path).is_some() {
+        return crate::files::get_file(&st.0, &path, &q.0, &h).await;
+    }
+    if let Some((run, stream, url)) = crate::raw::split_raw(&path) {
+        return if url { crate::raw::get_raw_url(&st.0, run, stream, &h).await } else { crate::raw::get_raw(&st.0, run, stream, &q.0, &h).await };
+    }
+    let Some((run, action)) = split_action(&path, &["stream", "history", "config", "summary", "events", "samples", "manifest"]) else {
+        return Err(ApiError::Teach { status: StatusCode::NOT_FOUND, error: format!("no GET endpoint /api/v1/runs/{path}; the run reads are .../history, .../config, .../summary, .../events, .../samples, .../manifest, .../raw/<stream> and .../stream"), example: r#"curl "$OBS/api/v1/runs/my-project/my-run/history?keys=loss&from=0""# });
     };
     let run = Path(run.to_string());
     match action {
         "stream" => {
             st.0.guard(&h, &run.0)?;
-            let v = crate::portal::viewer(&st.0, &h);
-            Ok(sse(&st.0, Filter::Runs(vec![run.0]), v))
+            let slot = stream_slot(&st.0, peer, &h)?;
+            Ok(sse(&st.0, Filter::Runs(vec![run.0]), &h, slot))
         }
+        "manifest" => crate::raw::get_manifest(&st.0, &run.0, &h).await,
         "history" => hh::history(st, run, q, h).await,
         "config" => hh::config(st, run, h).await,
         "summary" => hh::summary(st, run, h).await,
@@ -608,13 +800,18 @@ async fn get_dispatch(st: AxState<AppState>, Path(path): Path<String>, q: Query<
     }
 }
 
+/// `PUT /api/v1/runs/<run>/files/<path>`: the run file store (`crate::files`).
+async fn put_dispatch(AxState(st): AxState<AppState>, Path(path): Path<String>, Query(q): Query<HashMap<String, String>>, h: HeaderMap, body: axum::body::Body) -> ApiResult {
+    crate::files::put_file(&st, &path, &q, &h, body).await
+}
+
 /// `GET /api/v1/runs/<id>/samples?from=&to=&key=&limit=`.
 async fn samples(st: &AppState, run: String, q: &HashMap<String, String>) -> ApiResult {
     use crate::read::{ReadRequest, ReadResponse};
     let p = |k: &str, d: u64| q.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
     let req = ReadRequest::Samples { run, range: p("from", 0)..p("to", u64::MAX), key: q.get("key").filter(|k| !k.is_empty()).cloned(), limit: p("limit", 5000).clamp(1, 100_000) as usize };
     match st.read.clone().oneshot(req).await.map_err(ApiError::Read)? {
-        ReadResponse::Samples(v) => Ok(axum::Json(v).into_response()),
+        ReadResponse::Samples { json, hold } => Ok(([(header::CONTENT_TYPE, "application/json")], crate::read::seal(json, &hold).await.map_err(ApiError::Read)?).into_response()),
         _ => Err(ApiError::NotFound),
     }
 }
@@ -625,7 +822,11 @@ async fn samples(st: &AppState, run: String, q: &HashMap<String, String>) -> Api
 /// dashboard reads `{title, panels: [{query, metric, runs}]}`). A project
 /// token stores it as `<project>/<name>`; a tokenless write needs `--dev`.
 /// The server only keeps the JSON; it never evaluates the queries.
-async fn put_board(AxState(st): AxState<AppState>, Path(name): Path<String>, h: HeaderMap, body: Bytes) -> ApiResult {
+/// Largest board (bytes) and most boards per project.
+pub const MAX_BOARD: usize = 1 << 20;
+pub const MAX_BOARDS: usize = 200;
+
+async fn put_board(AxState(st): AxState<AppState>, Path(name): Path<String>, h: HeaderMap, body: Body) -> ApiResult {
     let teach = |status, error: String| ApiError::Teach { status, error, example: EX_BOARD };
     let Some(dir) = st.boards.clone() else { return Err(teach(StatusCode::NOT_FOUND, "this server does not store boards".into())) };
     if name.contains('/') || !crate::state::valid_run_name(&name) {
@@ -637,15 +838,37 @@ async fn put_board(AxState(st): AxState<AppState>, Path(name): Path<String>, h: 
         crate::auth::Cred::None => return Err(ApiError::Auth(crate::AuthError::Unauthorized)),
         crate::auth::Cred::Run(_) => return Err(ApiError::Auth(crate::AuthError::Forbidden("boards need a project token (obsp_…), not a run token".into()))),
     };
-    let b = parse_body(&body)?;
+    // the credential is checked above, from the headers; now the body, at most MAX_BOARD, parsed
+    // under the board limits (depth too, while parsing) and a reservation (review r16)
+    let body = read_body(&h, body, MAX_BOARD).await.map_err(|e| match e {
+        ApiError::Teach { status: StatusCode::PAYLOAD_TOO_LARGE, .. } => teach(StatusCode::PAYLOAD_TOO_LARGE, format!("a board is at most {} KiB", MAX_BOARD >> 10)),
+        e => e,
+    })?;
+    let _parse = bounded::reserve(body.len(), &Limits::BOARD).await?;
+    let b = parse_body_with(&body, &Limits::BOARD)?;
     if !b.is_object() {
         return Err(teach(StatusCode::BAD_REQUEST, format!("a board body is a JSON object, got {}", if b.is_null() { "nothing".into() } else { b.to_string().chars().take(80).collect::<String>() })));
     }
+    if crate::quota::depth(&b) > crate::quota::MAX_DEPTH {
+        return Err(teach(StatusCode::BAD_REQUEST, format!("a board nests at most {} levels", crate::quota::MAX_DEPTH)));
+    }
     let path = dir.join(format!("{id}.json"));
+    // boards count against the project's storage, and a project holds a bounded number
+    if let Some((project, _)) = id.split_once('/') {
+        let pdir = dir.join(project);
+        let n = std::fs::read_dir(&pdir).map(|r| r.count()).unwrap_or(0);
+        if !path.exists() && n >= MAX_BOARDS {
+            return Err(teach(StatusCode::PAYLOAD_TOO_LARGE, format!("a project holds at most {MAX_BOARDS} boards")));
+        }
+        // an overwrite is charged its growth only (review r4b: re-saving a board was a false 413)
+        let grow = (body.len() as u64).saturating_sub(std::fs::metadata(&path).map_or(0, |m| m.len()));
+        st.auth.quota.check(&st.auth, project, grow, false, 0).map_err(ApiError::Auth)?;
+        st.auth.quota.note(project, grow);
+    }
     let write = || -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap_or(&dir))?;
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&b).unwrap_or_default())?;
+        std::fs::write(&tmp, serde_json::to_vec(&b).unwrap_or_default())?;
         std::fs::rename(&tmp, &path)
     };
     write().map_err(|e| ApiError::Bad(format!("cannot store board {id}: {e}")))?;
@@ -662,9 +885,10 @@ async fn get_board(AxState(st): AxState<AppState>, Path(id): Path<String>, h: He
     if id.contains('/') {
         st.guard(&h, &id)?;
     }
+    // the bytes as written: the board was parsed under the board limits when it was stored, so it is
+    // not parsed again here (review r17, R17-10)
     let b = std::fs::read(dir.join(format!("{id}.json"))).map_err(|_| ApiError::NotFound)?;
-    let v: Value = serde_json::from_slice(&b).map_err(|_| ApiError::NotFound)?;
-    Ok(axum::Json(v).into_response())
+    Ok(([(header::CONTENT_TYPE, "application/json")], b).into_response())
 }
 
 async fn api_text() -> Response {
@@ -679,7 +903,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/claim/:claim", get(claim))
         .route("/api/v1/runs", post(create))
         .route("/api/v1/stream", get(stream_all))
-        .route("/api/v1/runs/*path", post(post_dispatch).get(get_dispatch))
+        .route("/api/v1/manifests", get(crate::raw::list_manifests))
+        .route("/api/v1/runs/*path", post(post_dispatch).get(get_dispatch).put(put_dispatch))
         .route("/api/v1/boards/*name", put(put_board).get(get_board))
 }
 

@@ -1,8 +1,11 @@
 // Shapes shared across the app: index.json / api/index run entries, the board, query results.
+import type { SummarySpec } from '@/logic/summaries';
 
 export type Scalar = string | number | boolean | null;
-export interface MetricInfo { file?: string; n: number }
-export interface ArrayInfo { file?: string; kind: string; shape: number[]; n_steps: number }
+/** `n`: points of the key; absent while the run has not been counted (`Run.partial`) */
+export interface MetricInfo { file?: string; n?: number }
+/** kind, shape and step count are absent while the run has not been counted (`Run.partial`) */
+export interface ArrayInfo { file?: string; kind?: string; shape?: number[]; n_steps?: number }
 export interface RunMeta { git?: string | null; hostname?: string | null; start_unix?: number | null; legacy_log?: string; project?: string; [k: string]: unknown }
 export interface Rows { step: number[]; value: (number | null)[] }
 /** a run parsed in this browser from dropped files (drop pipeline) */
@@ -22,6 +25,13 @@ export interface Run {
   n_rows?: number; n_events?: number; skipped_lines?: number; unparsed: string[]; has_small?: boolean;
   /** text samples logged (samples.jsonl); 0 or absent = none */
   n_samples?: number;
+  /** built from a manifest (the catalogue, stores/runs.ts): the keys, config, summary, finished and
+   *  updated are the server's; last_step, n_rows, n_events, skipped_lines, each key's n and the arrays'
+   *  kind/shape/n_steps are not counted yet (n_events and n_samples are 1 or 0: has some). Cleared by
+   *  a count (worker op census). */
+  partial?: boolean;
+  /** bytes committed per stream, from the manifest (partial runs) */
+  committed?: Record<string, number>;
   /** inline rows (live feed, other modules): read before fetching */
   data?: Record<string, Rows>;
   local?: LocalData;
@@ -38,12 +48,26 @@ export interface ForecastView {
   window: [number, number] | null; target: number | null; band: number; pool: 'none' | 'metric' | 'group';
   live: boolean; frozen: Record<string, FitForecast> | null;
 }
-export interface PanelView { follow: boolean; hidden: string[]; solo: string | null; y2: string | null; fc: ForecastView; samplesK?: number }
+/** a horizontal reference line (a bar, a target, a ceiling) */
+export interface Threshold { value: number; label: string }
+export type PanelSize = 'normal' | 'wide' | 'tall';
+/** how a panel shows its series: a line graph, big current numbers, or a table */
+export type PanelKind = 'graph' | 'stat' | 'table';
+export interface PanelView {
+  follow: boolean; hidden: string[]; solo: string | null; y2: string | null; fc: ForecastView; samplesK?: number;
+  /** fixed y bounds (null = automatic), in data units */
+  ymin?: number | null; ymax?: number | null;
+  thresholds?: Threshold[];
+  size?: PanelSize;
+  kind?: PanelKind;
+}
 export interface Panel { id: string; title: string; q: string; view: PanelView }
 /** where a run started, set in the browser (Runs view) for runs that never declared it; the
  *  query engine reads it as the run's config parent_run / parent_step / stage (query.rs "Lineage") */
 export interface Lineage { parent: string; step?: number | null; stage?: string | null }
-export interface Board { version: number; panels: Panel[]; lineage?: Record<string, Lineage> }
+/** a board variable: a run config field and the value every panel is narrowed to (null = all) */
+export interface BoardVar { field: string; value: string | null }
+export interface Board { version: number; panels: Panel[]; lineage?: Record<string, Lineage>; summaries?: SummarySpec[]; vars?: BoardVar[] }
 
 // ------------------------------------------------------------ query engine (query.rs)
 export interface Chip { kind: string; text: string; letter?: string | null; entry: number | null }

@@ -18,7 +18,8 @@
 //! op       := '=' | '!=' | '=~' | '!~' | '<' | '<=' | '>' | '>='
 //! value    := "quoted" | number[k|M|G] | bare-word
 //! stages   := stage+                            several stages may share one '|' segment
-//! stage    := 'ema' w | 'by' field | ('mean±sd'|'mean+-sd'|'mean'|'median'|'min'|'max') 'over' field
+//! stage    := 'ema' w | 'roll' k ['mean'|'min'|'max'|'sd'] | 'diff' | 'rate'
+//!           | 'by' field | ('mean±sd'|'mean+-sd'|'mean'|'median'|'min'|'max') 'over' field
 //!           | 'split' field | 'x' axis | 'forecast' ['to' n] [method] | 'log' | 'norm' (z|minmax|first)
 //!           | 'baseline' run ['diff'|'ratio'] | 'align' (intersection|union|exact) | 'show' letters
 //!           | 'heatmap' ['over' 'layer'] ['rownorm'] ['max'] | 'stitch'
@@ -46,7 +47,10 @@
 //! metric of the same run joined on step via [`crate::expr::align`];
 //! `time` is `elapsed_min × 60`; an unknown name falls back to the first
 //! metric containing it, so `x tokens` finds `tokens_seen`; aggregates use
-//! their first member's x) → `ema` (display only; `raw` stays unsmoothed)
+//! their first member's x) → `diff` / `rate` (the change per point, or per
+//! unit of x; the values themselves, so legend statistics follow) → `roll k
+//! stat` (a trailing window of k points: mean, min, max or sd; also the
+//! values) → `ema` (display only; `raw` stays unsmoothed)
 //! → block-mean downsampling when x is step or time.
 //!
 //! `heatmap over layer` additionally groups the selector streams of each
@@ -320,6 +324,10 @@ impl Stat {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stage {
     Ema(String),
+    /// A trailing window of `k` points reduced by `stat` (mean, min, max, sd).
+    Roll { k: usize, stat: String },
+    /// First differences: per point (`diff`), or per unit of x (`rate`).
+    Diff { rate: bool },
     By(String),
     Agg(Stat, String),
     Split(String),
@@ -343,6 +351,8 @@ impl Stage {
     pub fn text(&self) -> String {
         match self {
             Stage::Ema(w) => format!("ema {w}"),
+            Stage::Roll { k, stat } => if stat == "mean" { format!("roll {k}") } else { format!("roll {k} {stat}") },
+            Stage::Diff { rate } => (if *rate { "rate" } else { "diff" }).into(),
             Stage::By(f) => format!("by {f}"),
             Stage::Agg(s, f) => format!("{} over {f}", s.text()),
             Stage::Split(f) => format!("split {f}"),
@@ -374,6 +384,8 @@ impl Stage {
     fn kind(&self) -> &'static str {
         match self {
             Stage::Ema(_) => "ema",
+            Stage::Roll { .. } => "roll",
+            Stage::Diff { .. } => "diff",
             Stage::By(_) => "by",
             Stage::Agg(..) => "agg",
             Stage::Split(_) => "split",
@@ -411,7 +423,7 @@ fn qe<T>(start: usize, end: usize, msg: impl Into<String>) -> Result<T, QueryErr
 }
 
 /// Stage keywords, as the parser accepts them.
-pub const STAGES: [&str; 18] = ["ema", "by", "split", "mean±sd", "mean", "median", "min", "max", "x", "forecast", "log", "norm", "baseline", "align", "show", "heatmap", "stitch", "mean+-sd"];
+pub const STAGES: [&str; 21] = ["ema", "roll", "diff", "rate", "by", "split", "mean±sd", "mean", "median", "min", "max", "x", "forecast", "log", "norm", "baseline", "align", "show", "heatmap", "stitch", "mean+-sd"];
 
 /// Levenshtein distance over chars, case-insensitive.
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -708,6 +720,26 @@ fn parse_stages(src: &str, a: usize, b: usize, out: &mut Vec<Stage>) -> Result<(
                     _ => return qe(a.min(ka), e.max(kb), "ema needs a weight in [0, 1), e.g. ema .9"),
                 }
             }
+            "roll" => {
+                let (w, a, e) = lx.word();
+                let k = match w.parse::<usize>() {
+                    Ok(k) if (2..=100_000).contains(&k) => k,
+                    _ => return qe(a.min(ka), e.max(kb), "roll needs a window of 2 or more points, e.g. roll 50"),
+                };
+                // an optional reduction word; anything else is the next stage
+                let save = lx.i;
+                let (s, _, _) = lx.word();
+                let stat = match s.as_str() {
+                    "mean" | "min" | "max" | "sd" => s,
+                    _ => {
+                        lx.i = save;
+                        "mean".into()
+                    }
+                };
+                Stage::Roll { k, stat }
+            }
+            "diff" => Stage::Diff { rate: false },
+            "rate" => Stage::Diff { rate: true },
             "by" => Stage::By(need(&mut lx, "a field")?),
             "split" => Stage::Split(need(&mut lx, "a field (metric, run, or a config key)")?),
             "x" => Stage::X(need(&mut lx, "an axis: step, time, or a metric")?),
@@ -819,7 +851,7 @@ fn parse_stages(src: &str, a: usize, b: usize, out: &mut Vec<Stage>) -> Result<(
                 Stage::Show(l)
             }
             _ => {
-                let list = "ema, by, split, mean±sd/mean/median/min/max over, x, forecast, log, norm, baseline, align, show, heatmap, stitch";
+                let list = "ema, roll, diff, rate, by, split, mean±sd/mean/median/min/max over, x, forecast, log, norm, baseline, align, show, heatmap, stitch";
                 return Err(QueryError { start: ka, end: kb, msg: format!("unknown stage '{kw}'; stages: {list}"), suggest: nearest(&kw, STAGES.iter().copied().filter(|s| *s != "mean+-sd"), 3) });
             }
         };
@@ -1036,6 +1068,54 @@ pub enum XKind {
     Step,
     Time,
     Metric(String),
+}
+
+/// `v[i] - v[j]` for the previous finite point `j` (divided by `x[i] - x[j]`
+/// for a rate); NaN at the first point and wherever `v` is not finite.
+fn diff_series(x: &[f64], v: &[f64], rate: bool) -> Vec<f64> {
+    let mut prev: Option<(f64, f64)> = None;
+    v.iter()
+        .zip(x)
+        .map(|(&y, &xx)| {
+            if !y.is_finite() {
+                return f64::NAN;
+            }
+            let out = match prev {
+                Some((px, py)) if rate => if xx != px { (y - py) / (xx - px) } else { f64::NAN },
+                Some((_, py)) => y - py,
+                None => f64::NAN,
+            };
+            prev = Some((xx, y));
+            out
+        })
+        .collect()
+}
+
+/// A trailing window of the last `k` finite values (fewer at the start),
+/// reduced by `stat`: mean, min, max or sd (population).
+fn roll_series(v: &[f64], k: usize, stat: &str) -> Vec<f64> {
+    let mut win: alloc::collections::VecDeque<f64> = alloc::collections::VecDeque::with_capacity(k);
+    v.iter()
+        .map(|&y| {
+            if !y.is_finite() {
+                return f64::NAN;
+            }
+            if win.len() == k {
+                win.pop_front();
+            }
+            win.push_back(y);
+            let n = win.len() as f64;
+            match stat {
+                "min" => win.iter().copied().fold(f64::INFINITY, f64::min),
+                "max" => win.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                "sd" => {
+                    let m = win.iter().sum::<f64>() / n;
+                    sqrt(win.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / n)
+                }
+                _ => win.iter().sum::<f64>() / n,
+            }
+        })
+        .collect()
 }
 
 fn stage<'a, T>(q: &'a Query, f: impl Fn(&'a Stage) -> Option<T>) -> Option<T> {
@@ -1611,6 +1691,23 @@ pub fn eval(q: &Query, cat: &Catalog, plan: &Plan, data: &[(&[f64], &[f64])], ma
             out.stitch.push(StitchSpan { run: r, parent: plan.parents[r], stage: cat.runs[r].stage_label(), x0, x1, step_off: so, x_off: xo });
         }
     }
+    // diff / rate, then a rolling window: the values themselves (bands do not carry through)
+    if let Some(rate) = stage(q, |s| if let Stage::Diff { rate } = s { Some(*rate) } else { None }) {
+        for t in &mut traces {
+            t.raw = diff_series(&t.xs, &t.raw, rate);
+            t.lo = vec![f64::NAN; t.raw.len()];
+            t.hi = vec![f64::NAN; t.raw.len()];
+            t.band = false;
+        }
+    }
+    if let Some((k, stat)) = stage(q, |s| if let Stage::Roll { k, stat } = s { Some((*k, stat.clone())) } else { None }) {
+        for t in &mut traces {
+            t.raw = roll_series(&t.raw, k, &stat);
+            t.lo = vec![f64::NAN; t.raw.len()];
+            t.hi = vec![f64::NAN; t.raw.len()];
+            t.band = false;
+        }
+    }
     // ema (display only)
     let w = stage(q, |s| if let Stage::Ema(w) = s { parse_num(w) } else { None }).unwrap_or(0.0);
     for t in &mut traces {
@@ -1870,7 +1967,7 @@ R\tlocal/pilot1\nI\tname\tpilot1\nC\tsize\t494053\nM\tloss\n";
     fn did_you_mean_stages_and_metrics() {
         let e = parse("loss | emaa .9").unwrap_err();
         assert_eq!(e.suggest, vec!["ema"]);
-        assert!(e.msg.contains("stages: ema, by, split"), "{}", e.msg);
+        assert!(e.msg.contains("stages: ema, roll, diff, rate, by, split"), "{}", e.msg);
         assert_eq!(parse("loss | forcast to 10k").unwrap_err().suggest[0], "forecast");
         assert!(parse("loss | frobnicate").unwrap_err().suggest.is_empty());
         let cat = Catalog::parse("R\tr/a\nM\tloss\nM\tval_loss\nM\tgrad_norm\nR\tr/b\nM\tloss\n");
@@ -2152,4 +2249,24 @@ R\tlc/rl_s2\nC\tstage\trl\nC\tparent_run\tlc/sft-a\nC\tseed\t2\nM\tloss\n";
         s.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
         assert_eq!(s.iter().map(|x| x.1).collect::<Vec<_>>(), [0.0, 100.0, 150.0, 190.0]);
     }
+
+    #[test]
+    fn roll_diff_rate_parse_and_compute() {
+        let q = parse("loss | diff roll 3 max | ema .5").unwrap();
+        assert_eq!(q.stages, vec![Stage::Diff { rate: false }, Stage::Roll { k: 3, stat: "max".into() }, Stage::Ema(".5".into())]);
+        let q = parse("loss | roll 50 | x step").unwrap();
+        assert_eq!(q.stages[0], Stage::Roll { k: 50, stat: "mean".into() }, "the stat word is optional");
+        assert_eq!(Stage::Roll { k: 50, stat: "mean".into() }.text(), "roll 50");
+        assert!(parse("loss | roll 1").is_err() && parse("loss | roll x").is_err());
+        let v = [1.0, 3.0, f64::NAN, 6.0, 10.0];
+        let d = diff_series(&[0.0, 1.0, 2.0, 4.0, 5.0], &v, false);
+        assert!(d[0].is_nan() && d[1] == 2.0 && d[2].is_nan() && d[3] == 3.0 && d[4] == 4.0, "{d:?}");
+        let r = diff_series(&[0.0, 1.0, 2.0, 4.0, 5.0], &v, true);
+        assert_eq!(r[3], 1.0, "(6 - 3) over x 1 -> 4");
+        let m = roll_series(&[1.0, 2.0, 3.0, 4.0], 2, "mean");
+        assert_eq!(m, vec![1.0, 1.5, 2.5, 3.5]);
+        assert_eq!(roll_series(&[1.0, 5.0, 2.0], 2, "max"), vec![1.0, 5.0, 5.0]);
+        assert_eq!(roll_series(&[2.0, 4.0], 2, "sd"), vec![0.0, 1.0]);
+    }
+
 }

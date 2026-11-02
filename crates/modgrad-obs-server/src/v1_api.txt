@@ -7,10 +7,15 @@ Bodies are JSON whatever the Content-Type, so plain `curl -d` works. NDJSON
 
 Quick start (no account)
 ------------------------
-  curl -X POST $OBS/api/v1/projects
-      -> {"project": "anon-…", "token": "obsp_…", "board": "<url>", "claim": "<url>", "expires_unix": …}
+  The one-screen version, with this server's URL filled in: GET /llms.txt
+  (also /docs/quickstart.txt; /docs for people; /skill.md, a Claude Code skill;
+  /pipe.py, a stdlib streaming pipe).
+  curl -X POST $OBS/api/v1/projects -d '{"name": "coldstart"}'
+      -> {"project": "anon-coldstart-…", "token": "obsp_…", "board": "<url>", "claim": "<url>", "expires_unix": …}
   curl -X POST $OBS/api/v1/runs/my-run/log -H "Authorization: Bearer $MODGRAD_TOKEN" -d '{"loss": 0.52}'
       -> {"run": "anon-…/my-run", "created": true, "dashboard": "<url>", "rows": 1, …}
+  curl -X POST $OBS/api/v1/runs/my-run/finish -H "Authorization: Bearer $MODGRAD_TOKEN"
+      a run shows "running" until it is finished (or use "finish": true / ?finish=1)
   Open the board URL; the graph updates live.
 
 Tokens
@@ -27,7 +32,10 @@ Tokens
 Write
 -----
   POST /api/v1/projects
-      New anonymous project. No body, no auth.
+      New anonymous project. No auth. Body optional: {"name": "coldstart"} names it
+      anon-coldstart-<16 hex> (1-24 of a-z 0-9 -; "_", "." and spaces become "-",
+      upper case is lowered); without a name it is anon-<16 hex>. The random part
+      is what keeps it unlisted.
 
   POST /api/v1/runs/<id>/log
       Log to run <id>. The run is created on first write (no create call needed).
@@ -41,7 +49,8 @@ Write
                  "_step" (W&B) is accepted too. Must be a non-negative integer.
         t        optional seconds since run start; default = server arrival time.
         values   numbers, or numeric strings ("3.4", "7.5%", "1e-3"); null, "nan",
-                 "inf" are stored as gaps; true/false = 1/0.
+                 "inf" are stored as gaps; true/false = 1/0. Units are dropped:
+                 "7.5%" is stored as 7.5.
                  Nested objects are flattened with "/": {"train": {"loss": 1}} -> "train/loss".
                  {"histogram": {"edges": [...], "counts": [...]}} and
                  {"tensor": {"shape": [...], "data": [...]}} are arrays.
@@ -49,14 +58,28 @@ Write
       Idempotent: re-sending a row is harmless. Rows are append-only on disk and
       every read merges rows by step, last write wins per (step, key).
       Response: {"run", "created", "dashboard", "rows", "events", "finished", "token"?, "ignored"?}
+      Limits per body (413 when passed; the parse stops at the first): 4096 rows (array elements or
+      NDJSON lines), 65536 values in all, 32 levels of nesting, a string as long as the body (2 MiB), about 12 MiB once
+      parsed (many small objects cost far more than their text). The SDK sends 256 rows or fewer.
+      A token is checked before the body is read: no token, 401, nothing parsed.
 
   POST /api/v1/runs/<id>/text
       Raw log text (e.g. a training script's stdout). Each line is parsed for
       metrics ("step 1250: loss 3.48 acc 7.5%", "iter 100 | loss=2.31 | lr 3e-4",
       "[epoch 2/10] train_loss: 0.45", tqdm postfixes, {'loss': 0.4} dicts).
       A line without a step takes the last step seen in the same body, else "next".
-      ?events=unparsed also stores the lines without metrics as events.
-      Response: {"run", "dashboard", "lines", "rows", "unparsed", "unparsed_sample"}
+      ?events=unparsed also stores the lines without metrics as events. A body is stored in batches;
+      a line over 8 KiB is not parsed for metrics (it counts as unparsed).
+      ?finish=1 finishes the run after this body (the last batch of a stream).
+      Streaming: POST new lines every few seconds (each body whole lines); a
+      stepless line at the start of a body gets "next", so print the step on
+      every metric line. GET /pipe.py does this, wrapping a command (records
+      its exit code) or reading a pipe:
+        python3 modgrad_pipe.py my-run -- python -u train.py
+        python -u train.py 2>&1 | python3 modgrad_pipe.py my-run
+      Printed names become keys lower-cased, spaces and "-" as "_"
+      ("Train Loss" -> train_loss).
+      Response: {"run", "dashboard", "lines", "rows", "unparsed", "unparsed_sample", "finished"}
 
   POST /api/v1/runs/<id>/samples
       Text samples (generations) for SFT/RL/eval. Creates the run like .../log.
@@ -73,6 +96,9 @@ Write
 
   POST /api/v1/runs/<id>/finish
       Optional body: an object merged into the run summary, e.g. {"exit_code": 0}.
+      Until a run is finished (here, "finish" in a log envelope, ?finish=1 on
+      .../text, the end of `modgrad run`, or EOF on the SSH door) the dashboard
+      and the index show it as running.
 
   POST /api/v1/runs
       Explicit create, optional: {"name"?, "project"?, "config"?, "meta"?: {"git", "hostname", …}}.
@@ -87,6 +113,8 @@ Read
   GET /api/index[?project=<p>]                    run list (same schema as the static index.json)
   GET /api/v1/runs/<id>/history?keys=a,b&from=&to=&stride=
                                                   {"steps", "t", "columns": {key: [...]}}
+      Keys the run does not have: 404 listing its keys when none exist, else
+      "unknown_keys" and "keys" (all of the run's keys) in the reply.
   GET /api/v1/runs/<id>/config | /summary | /events
   GET /api/v1/runs/<id>/samples?from=&to=&key=&limit=
                                                   {"samples": [...newest limit (default 5000)...],
@@ -94,6 +122,21 @@ Read
       Samples are read from samples.jsonl directly (outside the snapshot the
       metric reads use), so they may be slightly newer than other reads; a torn
       last line is never returned. New ones also arrive over the SSE stream.
+  GET /api/v1/runs/<id>/manifest                  small server-written facts, no data parsed:
+                                                  {"run", "epoch", "finished", "committed": {"metrics", "arrays", "events",
+                                                   "samples"} (byte lengths), "keys": {"metrics": [...], "arrays": [...]},
+                                                   "name", "config", "meta", "summary", "start_unix", "updated"}
+  GET /api/v1/runs/<id>/raw/<stream>              the committed bytes of metrics | arrays | events | samples (NDJSON, the
+                                                  files' own lines), one range at a time:
+      Range: bytes=a-b | a- | -n (one range). Clipped to the committed length (never a torn line) and to
+      8 MiB per response (206 + Content-Range; continue at end+1). A first byte at or past the committed
+      length is 416 (Content-Range: bytes */<committed>). Without Range: 200 when the stream is at most
+      8 MiB, else 413. Headers: X-Obs-Committed, ETag "<epoch>-<stream>-<committed>" (If-None-Match -> 304;
+      the epoch changes with visibility, claim, token revocation, delete), Cache-Control.
+      samples is not tracked in the metric snapshot: its committed length is the file length at the
+      request, backed off to the last newline.
+  GET /api/v1/runs/<id>/raw/<stream>/url          {"url", "expires_unix"}: the same read with no credential for an hour,
+                                                  until the project's visibility or tokens change
   GET /api/runs/<id %2F-encoded>/metrics/<key>?max_points=N   {"step": [...], "value": [...]}
   GET /api/v1/boards/<name>                       a saved board ({"panels": [{"query"}]}); opens as <server>/#board=<name>
 
@@ -106,6 +149,24 @@ Boards
   GET /api/v1/boards/<id>                         the stored board JSON
 
   GET /api/index with a project token (Authorization header) lists that project's runs.
+
+Files (checkpoints, saved files, artifacts)
+-----
+  PUT /api/v1/runs/<id>/files/<path>              store a file of an existing run (body = the bytes),
+      kept at runs/<id>/files/<path>. Same token rules as log. <path> is relative, plain
+      names only (no "..", no leading "/", no dot-files); at most 64 MiB per file, 1 GiB per run.
+      -> {"run", "path", "bytes"}
+  GET /api/v1/runs/<id>/files/<path>              the file, as a download (application/octet-stream)
+
+W&B (the unmodified wandb SDK)
+-----
+  WANDB_BASE_URL=<server> WANDB_API_KEY=<obsp_ project token> python train.py
+  logs to run <project>/<wandb run id>; WANDB_PROJECT must be the token's project (or
+  left out). Served: POST /graphql (UpsertBucket, RunResumeStatus, CreateRunFiles, the
+  artifact upload chain) and POST /files/<entity>/<project>/<run>/file_stream (history,
+  summary, finish). Uploads (media, wandb.save, artifact files) land in the run's files;
+  wandb.Table and wandb.Image uploads also become a table event / an image tensor.
+  Not served: wandb.Api() reads, sweeps, downloading artifacts (use_artifact).
 
 SSH (servers started with --ssh <addr>)
 ---------------------------------------
@@ -134,8 +195,15 @@ Accounts (sign in on the web)
   The session is the HttpOnly cookie mg_session (30 days, sliding). Cookie
   requests that change state need a same-origin browser (Sec-Fetch-Site /
   Origin); bearer requests are unaffected. Errors here are {"error", "code"}.
-  Under a path (--public-url https://host/app) every link keeps the path,
-  the cookie gets Path=/app, and the Origin checked is still https://host.
+  Origin and prefix come from --public-url when it is given (else from the
+  request's Host / X-Forwarded-*). On its own origin (--public-url
+  https://app.modgrad.com) links have no prefix, the cookie is Path=/, and
+  the passkey rpId is app.modgrad.com. Under a path (--public-url
+  https://host/app) every link keeps the path, the cookie gets Path=/app,
+  and the Origin checked is still https://host. The cookie is host-only (no
+  Domain), HttpOnly, SameSite=Lax, and Secure under an https URL. Passkeys
+  and zafu keys are bound to the host: a server moved to another host starts
+  with none.
 
   GET  /api/v1/auth/methods        {email, zafu, passkey, ssh: {command} | null, account | null}
   POST /api/v1/auth/email          {"email"} -> 202 always; mails <site>/login#email=<token> (15 min)
@@ -154,13 +222,30 @@ Accounts (sign in on the web)
                                    A bearer, when sent, decides; the cookie is not a fallback.
 
   Signed in (else 401 {"code": "signed_out"}):
-  GET    /api/v1/me                {account, creds, projects, sessions, tokens}
+  GET    /api/v1/me                {account, creds, projects (each with "bytes"), sessions, tokens,
+                                   usage: {bytes, limit_bytes (null = unlimited)}}
+  PATCH  /api/v1/me                {"handle": "<3-32 of a-z 0-9 ->" | null}: the public profile handle; 409 name_taken
   DELETE /api/v1/me                {"confirm": "<account id>"}: account, sessions, tokens, project data
+  GET    /api/v1/u/<handle>        public profile: {handle, since, projects: [{name, description, runs, last_unix, created}]}
+                                   (public projects only; no sign-in needed)
+  GET    /api/v1/explore           public boards, newest activity first (no sign-in; reads no cookie or token):
+                                   ?limit= (1-50, default 24) &offset= -> {total, offset, limit, next_offset,
+                                   projects: [{project, owner (handle | null), description, runs, last_unix,
+                                   run (the newest), metrics (≤8 names), series: {key, step, value} (≤64 points
+                                   of a loss-like metric of the newest run) | null}]}. Owned public projects
+                                   with runs only (a claimed anon-… one once made public): never private,
+                                   unclaimed or an SSH key's project. Cached up to 60 s.
+                                   Access-Control-Allow-Origin: https://modgrad.com (this route alone)
   POST   /api/v1/me/projects       {"name", "visibility"?: "private"|"public"} -> 201; 409 name_taken; 400 bad_name
                                    name: 3-40 of a-z 0-9 '-', not anon-…, not reserved
-  PATCH  /api/v1/me/projects/<name> {"visibility"}
+  PATCH  /api/v1/me/projects/<name> {"visibility"?, "description"?: "<one line, ≤200 chars>" | null} (at least one;
+                                   a recent sign-in, as for the handle); public projects appear in Explore
   POST   /api/v1/me/claim          {"project": "anon-…", "token": "obsp_… or obsc_…"}: becomes yours,
                                    private, no longer expires
+  POST   /api/v1/claim/peek        {"token": "obsc_… or obsp_…"} -> {project, claimed}: the anonymous project
+                                   that token claims (no sign-in needed); 404 not_found for anything else
+  GET    /api/v1/claim/<obsc_…>    the claim link: {project, claimed} (JSON); a browser is sent to the
+                                   app's claim page (/claim#<obsc_…>)
   POST   /api/v1/me/tokens         {"project", "label", "expires_days"?} -> {id, token} (token shown once)
   DELETE /api/v1/me/tokens/<id>
   POST   /api/v1/me/creds/ssh      {"public_key": "ssh-ed25519 AAAA… comment"}: added unconfirmed;
@@ -194,6 +279,8 @@ Live (Server-Sent Events)
     events   {"events": [{"step", "t", "text"}]}
     samples  {"samples": [{"step", "t", "key", "prompt", "completion", ...}], "n": total}
     summary  {"finished", "summary"}
+    committed {"stream", "committed", "finished"}  offsets only: stream (metrics|arrays|events|samples) is now
+                                                 `committed` bytes long; fetch the new range from .../raw/<stream>
     resync   {}                                  you fell behind: refetch
 
 Naming conventions the dashboard understands

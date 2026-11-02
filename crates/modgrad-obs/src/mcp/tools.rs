@@ -148,8 +148,35 @@ pub fn resolve_runs(store: &dyn Store, spec: &str) -> Result<Vec<String>, String
     Ok(out)
 }
 
-fn load(store: &dyn Store, run: &str) -> Result<RunData, String> {
-    store.load(run)
+/// Keys a tool reads besides the ones it was asked about (review r13): up to this many with no
+/// better direction (`changes_near` looks for a sharp change in one of them), and the eval/train
+/// loss pair `overfit_note` compares.
+const CONTEXT_KEYS: usize = 8;
+/// Directional keys `summarize` ranks when it is not told which metric (it needs their
+/// points to choose).
+const CANDIDATE_KEYS: usize = 24;
+
+/// The eval loss and the train loss `overfit_note` compares, from a run's key names.
+fn overfit_pair(keys: &[String]) -> Option<(&String, &String)> {
+    let is_eval = |k: &str| ["val", "heldout", "eval", "test", "valid"].iter().any(|w| k.to_lowercase().contains(w));
+    let lossy = |k: &str| analysis::direction(k) == Dir::Lower;
+    let ev = keys.iter().find(|k| is_eval(k) && lossy(k))?;
+    let tr = keys.iter().find(|k| !is_eval(k) && lossy(k) && k.to_lowercase().contains("loss"))?;
+    Some((ev, tr))
+}
+
+/// One run with the history of `want` and of the keys the extras around them look at, and no
+/// other key: the tools take names from [`Store::metric_keys`] and never load a whole run
+/// (review r13: the hosted `read_metric` loaded the keyless history, 482 MB a call).
+fn load_for(store: &dyn Store, run: &str, keys: &[String], want: &[String]) -> Result<RunData, String> {
+    let mut ks: Vec<String> = want.to_vec();
+    if let Some((ev, tr)) = overfit_pair(keys) {
+        ks.extend([ev.clone(), tr.clone()]);
+    }
+    ks.extend(keys.iter().filter(|k| analysis::direction(k) == Dir::Unknown).take(CONTEXT_KEYS).cloned());
+    ks.sort();
+    ks.dedup();
+    store.load_keys(run, &ks)
 }
 
 /// Finite `(steps, values)` of one key, sorted by step, one value per step
@@ -535,12 +562,12 @@ pub fn read_metric(store: &dyn Store, a: &Args) -> ToolResult {
         return Err(format!("Missing run name. Example: {ex}. list_runs() shows the names."));
     };
     let run = resolve_run(store, &rq)?;
-    let rd = load(store, &run)?;
-    let keys = rd.metric_keys();
+    let keys = store.metric_keys(&run)?;
     let Some(mq) = a.str(METRIC) else {
         return Err(format!("Missing metric name. Run {run} has: {}. Example: read_metric(run=\"{run}\", metric=\"{}\").", keys.iter().take(20).cloned().collect::<Vec<_>>().join(", "), keys.first().map(String::as_str).unwrap_or("loss")));
     };
     let (key, note) = resolve_metric_in(&mq, &keys, &format!("run {run}"), "read_metric", &format!("run=\"{run}\""))?;
+    let rd = load_for(store, &run, &keys, std::slice::from_ref(&key))?;
     let (st, v) = series(&rd, &key);
     if v.is_empty() {
         let why = nonfinite_line(&rd, &key).map(|l| format!(" {l}")).unwrap_or_default();
@@ -591,6 +618,35 @@ pub fn read_metric(store: &dyn Store, a: &Args) -> ToolResult {
 
 /// Metrics worth a status line when the caller names none: loss / nll /
 /// accuracy-like keys with ≥ 3 points, not baselines or derived stats.
+fn candidate_keys(keys: &[String]) -> Vec<String> {
+    let mut c: Vec<(usize, &String)> = keys.iter().filter(|k| !is_derived(k) && analysis::direction(k) != Dir::Unknown).map(|k| (metric_rank(k), k)).collect();
+    c.sort();
+    let mut out: Vec<String> = c.into_iter().map(|(_, k)| k.clone()).take(CANDIDATE_KEYS).collect();
+    if out.is_empty() {
+        // nothing has a direction: a few keys, so the fallback below has something to rank
+        out = keys.iter().take(CANDIDATE_KEYS / 2).cloned().collect();
+    }
+    out
+}
+
+fn is_derived(k: &str) -> bool {
+    let k = k.to_lowercase();
+    k.starts_with("none_") || k.starts_with("nat_") || k.starts_with("final_") || k.ends_with("_std") || k.ends_with("_sem") || k.contains("minus") || k.contains("baseline")
+}
+
+fn metric_rank(k: &str) -> usize {
+    let k = k.to_lowercase();
+    let eval = ["val", "heldout", "eval", "test", "valid"].iter().any(|w| k.contains(w));
+    match (analysis::direction(&k), eval) {
+        (Dir::Lower, false) if k.contains("loss") => 0,
+        (Dir::Lower, true) => 1,
+        (Dir::Higher, true) => 2,
+        (Dir::Lower, false) => 3,
+        (Dir::Higher, false) => 4,
+        _ => 9,
+    }
+}
+
 fn key_metrics(rd: &RunData) -> Vec<String> {
     let keys = rd.metric_keys();
     let derived = |k: &str| {
@@ -819,10 +875,7 @@ fn verdict(rd: &RunData, key: &str, pool: &[(Vec<f64>, Vec<f64>)]) -> Option<Str
 /// "val loss rising while train loss falls": the overfitting signature.
 fn overfit_note(rd: &RunData) -> Option<String> {
     let keys = rd.metric_keys();
-    let is_eval = |k: &str| ["val", "heldout", "eval", "test", "valid"].iter().any(|w| k.to_lowercase().contains(w));
-    let lossy = |k: &str| analysis::direction(k) == Dir::Lower;
-    let ev = keys.iter().find(|k| is_eval(k) && lossy(k))?;
-    let tr = keys.iter().find(|k| !is_eval(k) && lossy(k) && k.to_lowercase().contains("loss"))?;
+    let (ev, tr) = overfit_pair(&keys)?;
     let tr_t = { let (s, v) = series(rd, tr); analysis::trend(&s, &v)? };
     let ev_t = { let (s, v) = series(rd, ev); analysis::trend(&s, &v)? };
     if !(ev_t.clear() && ev_t.slope > 0.0 && tr_t.clear() && tr_t.slope < 0.0) {
@@ -863,8 +916,7 @@ pub fn summarize(store: &dyn Store, a: &Args) -> ToolResult {
     } else {
         resolve_run(store, &rq)?
     };
-    let rd = load(store, &run)?;
-    let keys = rd.metric_keys();
+    let keys = store.metric_keys(&run)?;
     if keys.is_empty() {
         return Err(format!("Run {run} has no metrics yet. Log some with log(run=\"{run}\", metrics={{\"loss\": 2.5}}, step=1)."));
     }
@@ -885,8 +937,9 @@ pub fn summarize(store: &dyn Store, a: &Args) -> ToolResult {
             }
             ks
         }
-        None => key_metrics(&rd),
+        None => key_metrics(&load_for(store, &run, &keys, &candidate_keys(&keys))?),
     };
+    let rd = load_for(store, &run, &keys, &metrics)?;
     let horizon = a.num(&["horizon", "horizon_points", "ahead"]).map(|h| h.clamp(1.0, 64.0) as usize).unwrap_or(if target.is_some() { 64 } else { 8 });
     let info = store.info(&run)?;
     let (st, age) = status_of(&info);
@@ -910,7 +963,7 @@ pub fn summarize(store: &dyn Store, a: &Args) -> ToolResult {
     if target.is_some() && a.str(METRIC).is_none() {
         out.push(format!("(target applies to {})", metrics[0]));
     }
-    let others: Vec<RunData> = group.iter().filter(|g| **g != run).filter_map(|g| store.load(g).ok()).collect();
+    let others: Vec<RunData> = group.iter().filter(|g| **g != run).filter_map(|g| store.load_keys(g, &metrics).ok()).collect();
     {
         let pool: Vec<(Vec<f64>, Vec<f64>)> = others.iter().map(|o| series(o, &metrics[0])).filter(|(s, _)| s.len() >= 2).collect();
         let mut v: Vec<String> = Vec::new();
@@ -927,7 +980,7 @@ pub fn summarize(store: &dyn Store, a: &Args) -> ToolResult {
         out.extend(metric_report(&rd, k, if i == 0 { target } else { None }, &pool, horizon));
     }
     if group.len() >= 2 {
-        let all: Vec<(String, RunData)> = group.iter().filter_map(|g| if *g == run { Some((g.clone(), rd.clone())) } else { store.load(g).ok().map(|d| (g.clone(), d)) }).collect();
+        let all: Vec<(String, RunData)> = group.iter().filter_map(|g| if *g == run { Some((g.clone(), rd.clone())) } else { store.load_keys(g, &metrics).ok().map(|d| (g.clone(), d)) }).collect();
         out.push(format!("Seeds: {} runs in this group ({}).", all.len(), all.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")));
         for k in &metrics {
             let ss: Vec<BTreeMap<u64, f64>> = all.iter().map(|(_, d)| d.series(k).into_iter().filter(|(_, v)| v.is_finite()).collect()).collect();
@@ -1049,12 +1102,17 @@ pub fn compare(store: &dyn Store, a: &Args) -> ToolResult {
         let hint = if sib.len() >= 2 { format!("compare(runs=\"{}\", metric=\"loss\")", sib.join(",")) } else { ex.to_string() };
         return Err(format!("compare needs at least two runs; {spec:?} gave {}. For one run use read_metric(run=\"{r}\", metric=\"loss\"). Example: {hint}", runs.len()));
     }
-    let datas: Vec<RunData> = runs.iter().map(|r| load(store, r)).collect::<Result<_, _>>()?;
-    let union: Vec<String> = datas.iter().flat_map(|d| d.metric_keys()).collect::<BTreeSet<_>>().into_iter().collect();
+    // names first, one run at a time; then one column of each (review r13)
+    let mut union_set: BTreeSet<String> = BTreeSet::new();
+    for r in &runs {
+        union_set.extend(store.metric_keys(r)?);
+    }
+    let union: Vec<String> = union_set.into_iter().collect();
     let Some(mq) = a.str(METRIC) else {
         return Err(format!("Missing metric. These runs have: {}. Example: compare(runs=\"{}\", metric=\"{}\").", union.iter().take(20).cloned().collect::<Vec<_>>().join(", "), spec, union.first().map(String::as_str).unwrap_or("loss")));
     };
     let (key, note) = resolve_metric_in(&mq, &union, "these runs", "compare", &format!("runs=\"{spec}\""))?;
+    let datas: Vec<RunData> = runs.iter().map(|r| store.load_keys(r, std::slice::from_ref(&key))).collect::<Result<_, _>>()?;
     let missing: Vec<String> = runs.iter().zip(&datas).filter(|(_, d)| series(d, &key).1.is_empty()).map(|(r, _)| r.clone()).collect();
     let keep: Vec<usize> = (0..runs.len()).filter(|&i| !missing.contains(&runs[i])).collect();
     if keep.len() < 2 {
@@ -1178,7 +1236,7 @@ fn runs_with_metric(store: &dyn Store, all: &[String], q: &str) -> Vec<String> {
     }
     all.iter()
         .take(200)
-        .filter(|r| store.load(r).is_ok_and(|d| matches!(resolve_metric(q, &d.metric_keys()), Resolved::One { .. } | Resolved::Many(_))))
+        .filter(|r| store.metric_keys(r).is_ok_and(|ks| matches!(resolve_metric(q, &ks), Resolved::One { .. } | Resolved::Many(_))))
         .take(12)
         .cloned()
         .collect()
@@ -1231,14 +1289,15 @@ fn parse_panel(store: &dyn Store, q: &str) -> Result<Panel, String> {
     if mpart.is_empty() {
         return Err("The query has no metric name. Example: make_board(query='loss{run=~\"bkk07/*\"}').".into());
     }
-    let datas: Vec<(String, RunData)> = runs.iter().filter_map(|r| store.load(r).ok().map(|d| (r.clone(), d))).collect();
-    let union: Vec<String> = datas.iter().flat_map(|(_, d)| d.metric_keys()).collect::<BTreeSet<_>>().into_iter().collect();
+    // key names only, one run at a time: a board never needs a run's history (review r13)
+    let datas: Vec<(String, Vec<String>)> = runs.iter().filter_map(|r| store.metric_keys(r).ok().map(|d| (r.clone(), d))).collect();
+    let union: Vec<String> = datas.iter().flat_map(|(_, d)| d.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect();
     let metric = match resolve_metric(mpart, &union) {
         Resolved::One { key, .. } => key,
         Resolved::Many(v) => return Err(format!("Metric {mpart:?} matches several metrics: {}. Pick one, e.g. make_board(query='{}{{run=~\"…\"}}').", v.iter().take(10).cloned().collect::<Vec<_>>().join(", "), v[0])),
         Resolved::None(v) => return Err(format!("No metric {mpart:?} in the selected runs. Closest: {}. Retry e.g. make_board(query='{}{{run=~\"…\"}}').", v.join(", "), v.first().map(String::as_str).unwrap_or("loss"))),
     };
-    let runs: Vec<String> = datas.into_iter().filter(|(_, d)| d.metric_keys().contains(&metric)).map(|(r, _)| r).collect();
+    let runs: Vec<String> = datas.into_iter().filter(|(_, d)| d.contains(&metric)).map(|(r, _)| r).collect();
     if runs.is_empty() {
         return Err(format!("No selected run logs {metric}. Example: make_board(query='{metric}{{run=~\"bkk07/*\"}}')."));
     }

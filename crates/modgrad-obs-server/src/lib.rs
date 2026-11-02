@@ -17,7 +17,15 @@
 
 pub mod account;
 pub mod auth;
+pub mod bounded;
+pub mod broker;
+#[cfg(feature = "idp-broker")]
+pub mod idp;
 pub mod error;
+pub mod explore;
+pub mod extid;
+pub mod extroutes;
+pub mod files;
 #[cfg(feature = "h3")]
 pub mod h3;
 pub mod http;
@@ -25,12 +33,23 @@ pub mod ingest;
 pub mod live;
 pub mod mail;
 pub mod mcp_http;
+pub mod meta;
+pub mod onboard;
 pub mod portal;
+pub mod quota;
+pub mod raw;
 pub mod read;
+pub mod retention;
+pub mod serve;
 #[cfg(feature = "ssh")]
 pub mod ssh;
 pub mod state;
+pub mod upload;
 pub mod v1;
+pub mod wandb;
+pub mod wandb_artifacts;
+pub mod wandb_read;
+pub mod wandb_sweep;
 pub mod webauthn;
 pub mod wire;
 

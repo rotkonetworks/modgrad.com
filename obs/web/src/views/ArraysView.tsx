@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { f32 } from '@/lib/fmt';
 import { themeVersion } from '@/lib/theme';
-import { S, runsVersion, selection, arrayOf, err, runVersion } from '@/stores/runs';
+import { S, runsVersion, selection, arrayOf, err, runVersion, countRun } from '@/stores/runs';
 import { drawTrajectory, drawPoints, drawVolume, surface3d, heatmap, chart2d } from '@/charts/arrays';
 import type { ArrayFile } from '@/logic/types';
 
@@ -21,6 +21,8 @@ export default function ArraysView() {
   const run = () => { const l = withArr(); const sel = selection(); return l.find((r) => r.id === runId()) || l.find((r) => sel.has(r.id)) || l[0]; };
   const keys = () => { const r = run(); return r ? Object.keys(r.arrays) : []; };
   const key = () => (keys().includes(akey()) ? akey() : keys()[0] || '');
+  // a run from the manifest catalogue lists array keys only; kind, shape and step counts come from counting it
+  createEffect(() => { const r = run(); if (r) void countRun(r); });
   const sig = createMemo(() => JSON.stringify([run()?.id, key(), stepIdx(), tick(), run() ? runVersion(run()!.id) : 0, themeVersion()]));
 
   let tok = 0;
@@ -81,7 +83,7 @@ export default function ArraysView() {
           <For each={withArr()}>{(r) => <option value={r.id} selected={r.id === run()?.id}>{r.id + (r.config.synthetic ? '  [synthetic]' : '')}</option>}</For>
         </select></label>
         <label>array <select aria-label="array" value={key()} onChange={(e) => { setAkey(e.currentTarget.value); setStepIdx(null); }}>
-          <For each={keys()}>{(k) => { const a = run()!.arrays[k]; return <option value={k} selected={k === key()}>{`${k}  [${a.kind} ${a.shape.join('x')}, ${a.n_steps} step${a.n_steps > 1 ? 's' : ''}]`}</option>; }}</For>
+          <For each={keys()}>{(k) => { const a = run()!.arrays[k]; return <option value={k} selected={k === key()}>{a.n_steps === undefined ? k : `${k}  [${a.kind} ${(a.shape || []).join('x')}, ${a.n_steps} step${a.n_steps > 1 ? 's' : ''}]`}</option>; }}</For>
         </select></label>
         <Show when={nrec() > 1}>
           <label>step <input type="range" min="0" max={nrec() - 1} value={stepIdx() ?? nrec() - 1} aria-label="logged step" onInput={(e) => setStepIdx(+e.currentTarget.value)} /><span class="mono">{stepLabel()}</span></label>

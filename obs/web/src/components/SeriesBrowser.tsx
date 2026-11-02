@@ -109,9 +109,9 @@ export default function SeriesBrowser() {
                       return { type: 'series', entries: Bd.selectorFor(ps), label: ps.length > 1 ? `${ps.length} series` : key };
                     })}>
                       <span class="bgrip" title="drag onto the board or a panel" aria-hidden="true">::</span>
-                      <button type="button" class="pick" aria-pressed={on()} title={`${on() ? 'deselect' : 'select'} ${key} (${s.n} points${s.kind === 'array' ? ', mean of a logged array' : ''}); shift for a range`}
+                      <button type="button" class="pick" aria-pressed={on()} title={`${on() ? 'deselect' : 'select'} ${key} (${Number.isNaN(s.n) ? 'not counted yet' : s.n + ' points'}${s.kind === 'array' ? ', mean of a logged array' : ''}); shift for a range`}
                         aria-label={`${on() ? 'deselect' : 'select'} ${key}`} onClick={(e) => pick(key, e.shiftKey)}>
-                        <span class="lab">{st.group === 'run' || g.layers ? (g.layers ? `${s.run}:${s.metric}` : s.metric) : s.run}</span><span class="k">{s.kind === 'array' ? 'array' : String(s.n)}</span>
+                        <span class="lab">{st.group === 'run' || g.layers ? (g.layers ? `${s.run}:${s.metric}` : s.metric) : s.run}</span><span class="k">{s.kind === 'array' ? 'array' : Number.isNaN(s.n) ? '' : String(s.n)}</span>
                       </button>
                       <button type="button" class="add" title={`add ${key} to...`} aria-label={`add ${key} to a panel`} onClick={(e) => addMenu(e.currentTarget, Bd.selectorFor([{ run: s.run, metric: s.metric }]), key)}>+</button>
                     </div>

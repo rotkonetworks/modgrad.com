@@ -177,11 +177,21 @@ HTTP maps them to 400, 404, 503 and 504.
 The contract shared with the web UI is `docs/design/portal-spec.md` at the repository
 root; `GET /api/v1` (`v1_api.txt`) lists the routes. In short:
 
-- `.obs-auth.json` is schema v2 (`"version": 2`). A v1 file (no version)
-  opens and is migrated once: every SSH key becomes an *auto* account
-  holding that key and owning the key's project (kept public, so existing
-  links work). The v1 original is kept as `.obs-auth.json.v1`. A file from
-  a newer server is refused, not rewritten.
+- The store lives in `<root>/.obs-meta.sqlite` (SQLite, WAL, mode 0600;
+  `meta.rs`): the sections of the schema-v2 document (`version`, `runs`,
+  `projects`, `accounts`, `owned`, `sessions`, ...) as `(table, key, json)`
+  rows, written as row diffs in one transaction per change. An empty store
+  imports `<root>/.obs-auth.json` once (the earlier whole-file store) and
+  renames it `.obs-auth.json.migrated`. A v1 document (no version) is
+  migrated on import: every SSH key becomes an *auto* account holding that
+  key and owning the key's project (kept public, so existing links work);
+  the v1 original is kept as `.obs-auth.json.v1`. A document from a newer
+  server is refused, not rewritten. `Meta::snapshot` (`VACUUM INTO`) makes
+  a consistent copy for backups. Rollback to a server older than this
+  store: it sees no `.obs-auth.json` and starts empty, so rename
+  `.obs-auth.json.migrated` back first (changes made since the import are
+  then lost, and so are revocations: tokens and sessions revoked since the
+  import work again; rotate them after such a rollback).
 - An account holds credentials of four kinds (`ssh`, `email`, `zafu`,
   `passkey`). Linking rule: signed in + unknown credential -> added;
   credential of another account -> 409 `cred_taken`; signed out + unknown ->
@@ -195,7 +205,12 @@ root; `GET /api/v1` (`v1_api.txt`) lists the routes. In short:
 - Every secret at rest is a SHA-256: session cookies, email and `ssh login`
   tokens (on disk, pruned when expired), project and run tokens. zafu and
   passkey challenges are held hashed in memory only (bounded, 5 min).
-- Sessions: `mg_session` cookie, 30 days sliding; `last_seen` is written at
+- Sessions: `mg_session` cookie, 30 days sliding on the server, and never more
+  than 90 days after the family's first sign-in (`session_max_days`; rotations
+  keep the start; then a sign-in is needed). The browser's copy lasts 30 days
+  from its last issue: sign-in and rotation set it (review r22), and `GET
+  /api/v1/me` sends the family's live cookie again at most once a day (never a
+  retired one, never past the 90 days; review r23). `last_seen` is written at
   most every 10 minutes. State-changing portal requests pass a CSRF check
   (`Sec-Fetch-Site` same-origin/none, else `Origin` = the site; no header
   and a cookie = refused).

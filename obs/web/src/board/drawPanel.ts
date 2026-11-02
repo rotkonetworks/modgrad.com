@@ -19,6 +19,7 @@ import { draggable } from '@/board/dnd';
 import { layerHeatmap } from '@/charts/layerHeatmap';
 import { getStage, quote } from '@/logic/board';
 import { addToNew } from '@/stores/board';
+import { boardProject } from '@/stores/ui';
 
 export const MAX_POINTS = 1500;
 /** chart width for a box: its CSS width rounded down to 60 px, so the SVG scales by at most ~1.2
@@ -84,6 +85,12 @@ export function drawPanel(c: DrawCtx): DrawOut {
   const isStep = meta.x_label === 'step';
   const fc = meta.forecast && isStep ? meta.forecast : null;
   const el = host.closest('.bpanel') as HTMLElement | null;
+  if (p.view.kind === 'stat' || p.view.kind === 'table') {
+    el?.classList.toggle('wide', p.view.size === 'wide' && !c.focusOpen);
+    el?.classList.remove('tall');
+    drawNumbers(p, host, traces.filter((t) => !hiddenTrace(p, t)), meta.x_label);
+    return out;
+  }
   // colours
   let colour = (i: number) => PALETTE[i % PALETTE.length];
   let key: Dt.ByColours | null = null;
@@ -152,16 +159,29 @@ export function drawPanel(c: DrawCtx): DrawOut {
   // cells (split -> small multiples with locked axes)
   const cells = meta.cells.length ? meta.cells : [''];
   const split = cells.length > 1 || cells[0] !== '';
-  if (el) el.classList.toggle('wide', split && !c.focusOpen);
+  if (el) {
+    el.classList.toggle('wide', (split || p.view.size === 'wide') && !c.focusOpen);
+    el.classList.toggle('tall', p.view.size === 'tall' && !c.focusOpen);
+  }
   let yrange: [number, number] | null = null;
   const lockY = split && new Set(traces.map((t) => t.metric)).size === 1; // same quantity in every cell
-  if (lockY) {
+  // fixed bounds or thresholds need the data's range to fill in what is automatic
+  const ths = (p.view.thresholds || []).filter((t) => Number.isFinite(t.value) && (!meta.ylog || t.value > 0));
+  const fixed = p.view.ymin != null || p.view.ymax != null || ths.length > 0;
+  if (lockY || fixed) {
     let lo = Infinity, hi = -Infinity;
     for (const t of traces) if (!hiddenTrace(p, t)) for (let i = 0; i < t.ys.length; i++) {
       const v = t.ys[i]; if (Number.isFinite(v) && (!meta.ylog || v > 0)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
       if (t.band) { if (Number.isFinite(t.lo[i]) && (!meta.ylog || t.lo[i] > 0)) lo = Math.min(lo, t.lo[i]); if (Number.isFinite(t.hi[i])) hi = Math.max(hi, t.hi[i]); }
     }
     if (Number.isFinite(lo)) yrange = [lo, hi];
+  }
+  if (fixed && yrange) {
+    // thresholds stay on screen; explicit bounds win over both
+    for (const t of ths) { yrange[0] = Math.min(yrange[0], t.value); yrange[1] = Math.max(yrange[1], t.value); }
+    if (!lockY && !(p.view.ymin != null || p.view.ymax != null)) { const pad = (yrange[1] - yrange[0]) * 0.04; yrange = [yrange[0] - (meta.ylog ? 0 : pad), yrange[1] + pad]; }
+    if (p.view.ymin != null && (!meta.ylog || p.view.ymin > 0)) yrange[0] = p.view.ymin;
+    if (p.view.ymax != null) yrange[1] = p.view.ymax;
   }
   const wrap = split ? h('div', { class: 'bcells' }, host) : host;
   // a stitched axis is a different coordinate from an unstitched one of the same name: never linked
@@ -176,7 +196,10 @@ export function drawPanel(c: DrawCtx): DrawOut {
   }
   const nTr = traces.filter((t) => !hiddenTrace(p, t)).length;
   const metricsIn = (ts: Trace[]) => new Set(ts.map((t) => t.metric)).size;
-  const shortName = (t: Trace, ts: Trace[]) => (metricsIn(ts) === 1 && !t.metric.includes(' = ') ? t.label.replace(':' + t.metric, '') : t.label);
+  // on a project's board every run id starts with "<project>/" (the board's filter says so once): not repeated per line
+  const proj = boardProject();
+  const unproj = (s: string) => (proj && s.startsWith(proj + '/') ? s.slice(proj.length + 1) : s);
+  const shortName = (t: Trace, ts: Trace[]) => unproj(metricsIn(ts) === 1 && !t.metric.includes(' = ') ? t.label.replace(':' + t.metric, '') : t.label);
   const anyBand = traces.some((t) => t.band);
   const now = Date.now();
   for (const cell of cells) {
@@ -199,9 +222,9 @@ export function drawPanel(c: DrawCtx): DrawOut {
     if (!series.length) continue;
     const W = chartWidth(cbox.clientWidth);
     // the focus view fills the window's height (one chart); the board keeps the 540:210 shape
-    const H = c.inFocus && !split ? Math.max(210, Math.min(Math.round(W * 0.6), innerHeight - 300)) : undefined;
+    const H = c.inFocus && !split ? Math.max(210, Math.min(Math.round(W * 0.6), innerHeight - 300)) : p.view.size === 'tall' && !split ? Math.round(W * 0.7) : undefined;
     chart2d(cbox, {
-      title: c.title + (cell ? ' / ' + cell : ''), series, ylog: meta.ylog, yrange: lockY ? yrange : null, width: W, height: H,
+      title: c.title + (cell ? ' / ' + cell : ''), series, ylog: meta.ylog, yrange: lockY || fixed ? yrange : null, width: W, height: H,
       xlabel: meta.x_label, xfmt: meta.x_label === 'time' ? fmtTime : fmtTick, group,
       legendHead: series.length > 6 ? `${series.length} series` : '',
       decorateLegend: (tbl, ss) => decorateLegend(p.id, tbl, ss, cbox),
@@ -338,6 +361,17 @@ function drawOverlay(p: Panel, api: OverlayApi, series: ChartSeries[], fcs: Map<
   const dataY = (py: number) => { const v = api.y0 + ((T + ph - py) / ph) * (api.y1 - api.y0); return ty(10) === 1 ? Math.pow(10, v) : v; };
   const vis = (series as DSeries[]).filter((s) => !s.hidden);
   if (stitch) drawStages(api, stitch);
+  // thresholds: dashed reference lines with their label at the right edge
+  for (const t of p.view.thresholds || []) {
+    const v = ty(t.value);
+    if (!Number.isFinite(v)) continue;
+    const py = Y(v);
+    if (py < T - 0.5 || py > T + ph + 0.5) continue;
+    el('line', { x1: L, x2: L + pw, y1: py, y2: py, style: 'stroke:var(--c3);stroke-width:1;stroke-dasharray:4 3;pointer-events:none' });
+    // a halo in the background colour keeps the label readable over the data
+    const tt = el('text', { x: L + pw - 3, y: py - 3, 'text-anchor': 'end', style: 'font:10px var(--mono);fill:var(--c3);stroke:var(--bg);stroke-width:3px;paint-order:stroke;pointer-events:none' });
+    tt.textContent = (t.label ? t.label + ' ' : '') + fmt(t.value);
+  }
   if (isStep && settings.events) {
     // on a stitched axis a run's events move with it
     const shift = new Map((stitch || []).map((s) => [s.run, s.step_off]));
@@ -451,5 +485,70 @@ function handle(e: SVGElement, api: OverlayApi, onMove: (pt: DOMPoint) => number
     const mv = (m: PointerEvent) => { if (m.pointerId !== ev.pointerId) return; moved = true; val = onMove(api.local(m)); };
     const up = (m: PointerEvent) => { if (m.pointerId !== ev.pointerId) return; document.removeEventListener('pointermove', mv); document.removeEventListener('pointerup', up); if (moved && val !== null) onEnd(val); };
     document.addEventListener('pointermove', mv); document.addEventListener('pointerup', up);
+  });
+}
+
+/** a series' numbers on the (smoothed) values it plots: last, first, min, max, mean, and where */
+function seriesStats(t: Trace) {
+  let last = NaN, lastX = NaN, first = NaN, min = Infinity, max = -Infinity, sum = 0, n = 0;
+  for (let i = 0; i < t.ys.length; i++) {
+    const v = t.ys[i];
+    if (!Number.isFinite(v)) continue;
+    if (!n) first = v;
+    last = v; lastX = t.xs[i];
+    min = Math.min(min, v); max = Math.max(max, v); sum += v; n++;
+  }
+  return { last, lastX, first, min, max, mean: n ? sum / n : NaN, n };
+}
+
+/** a 120 x 28 sparkline of a trace */
+function spark(parent: Element, t: Trace, color: string): void {
+  const W = 120, H = 28, P = 2;
+  let lo = Infinity, hi = -Infinity, x0 = Infinity, x1 = -Infinity;
+  for (let i = 0; i < t.ys.length; i++) if (Number.isFinite(t.ys[i])) { lo = Math.min(lo, t.ys[i]); hi = Math.max(hi, t.ys[i]); x0 = Math.min(x0, t.xs[i]); x1 = Math.max(x1, t.xs[i]); }
+  if (!Number.isFinite(lo)) return;
+  const pts: string[] = [];
+  const stride = Math.max(1, Math.floor(t.ys.length / 240));
+  for (let i = 0; i < t.ys.length; i += stride) if (Number.isFinite(t.ys[i])) pts.push(`${(P + ((t.xs[i] - x0) / (x1 - x0 || 1)) * (W - 2 * P)).toFixed(1)},${(H - P - ((t.ys[i] - lo) / (hi - lo || 1)) * (H - 2 * P)).toFixed(1)}`);
+  const svg = svgEl('svg', { class: 'nspark', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'trend' }, parent);
+  svgEl('polyline', { points: pts.join(' '), style: `fill:none;stroke:var(${color});stroke-width:1.3` }, svg);
+}
+
+/** stat and table panels: the same series as numbers instead of lines */
+function drawNumbers(p: Panel, host: HTMLElement, traces: Trace[], xlabel: string): void {
+  if (!traces.length) { h('div', { class: 'bempty' }, host, 'every series of this panel is hidden'); return; }
+  const thr = (p.view.thresholds || []).slice().sort((a, b) => a.value - b.value);
+  // a value past a threshold says so (which side is "past" is the panel's call: shown, not judged)
+  const mark = (v: number) => { const crossed = thr.filter((t) => v <= t.value); return crossed.length ? `≤ ${crossed[0].label || fmt(crossed[0].value)}` : ''; };
+  const xname = xlabel === 'time' ? 'time' : xlabel;
+  if (p.view.kind === 'stat') {
+    const grid = h('div', { class: 'nstats' }, host);
+    traces.forEach((t, i) => {
+      const s = seriesStats(t), color = PALETTE[i % PALETTE.length];
+      const card = h('div', { class: 'nstat' }, grid);
+      card.style.setProperty('--nc', `var(${color})`);
+      h('div', { class: 'nlabel', title: t.label }, card, t.label);
+      h('div', { class: 'nvalue' }, card, fmt(s.last));
+      const d = s.last - s.first;
+      h('div', { class: 'nsub' }, card, `${d >= 0 ? '+' : ''}${fmt(d)} since start · min ${fmt(s.min)} · ${xname} ${xlabel === 'time' ? fmtTime(s.lastX) : fmtStep(s.lastX)}`);
+      const m = mark(s.last);
+      if (m) h('div', { class: 'nmark' }, card, m);
+      spark(card, t, color);
+    });
+    return;
+  }
+  const tbl = h('table', { class: 'ntable' }, host);
+  const head = h('tr', {}, h('thead', {}, tbl));
+  for (const c of ['series', 'last', 'min', 'max', 'mean', xname, 'points', '']) h('th', {}, head, c);
+  const body = h('tbody', {}, tbl);
+  traces.forEach((t, i) => {
+    const s = seriesStats(t), tr = h('tr', {}, body);
+    const name = h('td', { class: 'nname', title: t.label }, tr);
+    h('span', { class: 'sw-line', style: `border-top-color: var(${PALETTE[i % PALETTE.length]})` }, name);
+    name.append(' ' + t.label);
+    for (const v of [s.last, s.min, s.max, s.mean]) h('td', { class: 'num' }, tr, fmt(v));
+    h('td', { class: 'num' }, tr, xlabel === 'time' ? fmtTime(s.lastX) : fmtStep(s.lastX));
+    h('td', { class: 'num' }, tr, String(s.n));
+    h('td', { class: 'nmark' }, tr, mark(s.last));
   });
 }

@@ -43,6 +43,8 @@ pub enum StateRequest {
     Summary { run: String, summary: Value },
     /// Merge keys into `config.json`'s `config`.
     Config { run: String, config: Value },
+    /// Merge keys into `config.json`'s `meta.extra` (`null` removes one).
+    Meta { run: String, extra: Value },
     /// Close and delete every run `<project>/…` (files included).
     DeleteProject { project: String },
 }
@@ -73,9 +75,97 @@ pub struct Snapshot {
     pub version: u64,
 }
 
+/// Run writers kept open at once (review r13). A writer holds four file handles, the run's
+/// summary map and its key set; one per run, for every run ever seen, took 740 MB at 2,200 runs
+/// and did not fit at startup. The rest of the store is only its snapshot (names and lengths);
+/// a writer is reopened on a run's next write.
+pub const OPEN_RUNS: usize = 128;
+
+/// Estimated bytes the open writers may hold between them ([`Run::resident_bytes`]: key sets and
+/// summary maps). The count bound alone let 130 runs of 4,096 long keys and 64 KiB summaries hold
+/// 692 MB (review r14): writers are closed, least recently used first, until the sum fits. One
+/// run is at most a few MiB by the key and summary caps, so it always fits alone.
+pub const OPEN_BYTES: usize = 32 << 20;
+
+/// A bounded, least-recently-used set of open run writers.
+#[derive(Default)]
+struct OpenRuns {
+    map: HashMap<String, (Run, u64)>,
+    tick: u64,
+    /// Estimated bytes per open writer as of the last [`OpenRuns::settle`].
+    bytes: HashMap<String, usize>,
+    /// The writer the current request used: sized again by `settle`, never the one it closes.
+    touched: Option<String>,
+}
+
+impl OpenRuns {
+    /// The writer of `name`, opened from `dir` when it is not open (the oldest-used one is
+    /// closed to make room).
+    fn get(&mut self, name: &str, dir: &Path) -> Result<&mut Run, StateError> {
+        self.tick += 1;
+        if !self.map.contains_key(name) {
+            let run = Run::open_existing(dir)?;
+            self.insert(name.to_string(), run);
+        }
+        let e = self.map.get_mut(name).expect("just inserted");
+        e.1 = self.tick;
+        self.touched = Some(name.to_string());
+        Ok(&mut e.0)
+    }
+
+    fn insert(&mut self, name: String, run: Run) {
+        self.tick += 1;
+        while self.map.len() >= OPEN_RUNS {
+            if !self.close_oldest(None) {
+                break;
+            }
+        }
+        self.bytes.insert(name.clone(), run.resident_bytes());
+        self.touched = Some(name.clone());
+        self.map.insert(name, (run, self.tick));
+    }
+
+    /// Close the least recently used writer other than `keep`, persisting its summary (it lives
+    /// in memory between writes). False when there is none to close.
+    fn close_oldest(&mut self, keep: Option<&str>) -> bool {
+        let Some(victim) = self.map.iter().filter(|(k, _)| Some(k.as_str()) != keep).min_by_key(|(_, (_, used))| *used).map(|(k, _)| k.clone()) else { return false };
+        self.bytes.remove(&victim);
+        if let Some((mut old, _)) = self.map.remove(&victim) {
+            if let Err(e) = old.persist_summary() {
+                tracing::warn!(run = %victim, "cannot persist the summary of a closed writer: {e}");
+            }
+        }
+        true
+    }
+
+    /// After a request: size the writer it used again (it may have loaded or grown its key set
+    /// and summary) and close the oldest others until the estimate fits [`OPEN_BYTES`] (review r14).
+    fn settle(&mut self) {
+        let Some(name) = self.touched.take() else { return };
+        if let Some((run, _)) = self.map.get(&name) {
+            self.bytes.insert(name.clone(), run.resident_bytes());
+        }
+        while self.bytes.values().sum::<usize>() > OPEN_BYTES {
+            if !self.close_oldest(Some(&name)) {
+                break;
+            }
+        }
+    }
+
+    /// Estimated bytes the open writers hold.
+    fn resident(&self) -> usize {
+        self.bytes.values().sum()
+    }
+
+    fn remove_prefix(&mut self, prefix: &str) {
+        self.map.retain(|k, _| !k.starts_with(prefix));
+        self.bytes.retain(|k, _| !k.starts_with(prefix));
+    }
+}
+
 pub struct State {
     root: PathBuf,
-    runs: HashMap<String, Run>,
+    runs: OpenRuns,
     /// Last history step per run (for [`AUTO_STEP`]).
     last_step: HashMap<String, u64>,
     snap: Snapshot,
@@ -97,7 +187,6 @@ impl State {
     pub fn open(root: &Path) -> Result<(State, watch::Receiver<Arc<Snapshot>>), StateError> {
         let runs_dir = root.join("runs");
         std::fs::create_dir_all(&runs_dir)?;
-        let mut runs = HashMap::new();
         let mut last_step = HashMap::new();
         let mut snap = Snapshot { root: root.to_path_buf(), ..Default::default() };
         for dir in modgrad_obs::export::find_runs(&runs_dir) {
@@ -105,15 +194,32 @@ impl State {
             if !valid_run_name(&name) {
                 continue;
             }
-            let run = Run::open_existing(&dir)?;
+            // no writer is opened here: torn tails are repaired and lengths read from the files,
+            // and a writer is opened on the run's first write (review r13)
+            modgrad_obs::sweep_writer_tmp(&dir);
             if let Some(s) = last_logged_step(&dir) {
                 last_step.insert(name.clone(), s);
             }
-            snap.runs.insert(name.clone(), RunCommit { dir: dir.clone(), committed: run.committed()?, finished: finished(&dir) });
-            runs.insert(name, run);
+            snap.runs.insert(name, RunCommit { committed: modgrad_obs::repaired_lengths(&dir)?, finished: finished(&dir), dir });
         }
         let (tx, rx) = watch::channel(Arc::new(snap.clone()));
-        Ok((State { root: root.to_path_buf(), runs, last_step, snap, tx }, rx))
+        Ok((State { root: root.to_path_buf(), runs: OpenRuns::default(), last_step, snap, tx }, rx))
+    }
+
+    /// Estimated bytes the open writers hold (at most [`OPEN_BYTES`] after a request, unless one
+    /// writer alone is larger).
+    pub fn open_bytes(&self) -> usize {
+        self.runs.resident()
+    }
+
+    /// Writers open now (never more than [`OPEN_RUNS`]).
+    pub fn open_writers(&self) -> usize {
+        self.runs.map.len()
+    }
+
+    /// The directory of a run the store knows.
+    fn dir_of(&self, run: &str) -> Result<PathBuf, StateError> {
+        self.snap.runs.get(run).map(|c| c.dir.clone()).ok_or_else(|| StateError::UnknownRun(run.to_string()))
     }
 
     fn publish(&mut self) {
@@ -129,6 +235,17 @@ impl State {
                     return Err(StateError::InvalidRunName(name));
                 }
                 let dir = self.root.join("runs").join(&name);
+                // no run inside another run's directory (its files/ store
+                // lives there) and none around one: discovery stops at the
+                // outer config.json, so the inner run would be lost on restart
+                if !self.snap.runs.contains_key(&name) && self.snap.runs.keys().any(|k| nested(k, &name) || nested(&name, k)) {
+                    return Err(StateError::InvalidRunName(format!("{name} (nested in or around an existing run)")));
+                }
+                // already open: a second create is a resume of the same run, not a reopen (which
+                // re-read state from disk and reset what the open run tracks: review r11)
+                if self.snap.runs.contains_key(&name) {
+                    return Ok(StateResponse::Created { run: name });
+                }
                 let run = if dir.join("config.json").is_file() {
                     // idempotent: a client reconnecting resumes the run
                     Run::open_existing(&dir)?
@@ -158,7 +275,8 @@ impl State {
                 Ok(StateResponse::Created { run: name })
             }
             StateRequest::Append { run, records } => {
-                let r = self.runs.get_mut(&run).ok_or_else(|| StateError::UnknownRun(run.clone()))?;
+                let dir = self.dir_of(&run)?;
+                let r = self.runs.get(&run, &dir)?;
                 // serialise and validate everything first: an invalid record
                 // rejects the whole append before any byte is written
                 let now = r.elapsed();
@@ -181,6 +299,20 @@ impl State {
                         Record::Sample { step, t, sample } => b.push_sample(if *step == AUTO_STEP { last.unwrap_or(0) } else { *step }, t.unwrap_or(now), sample),
                     }
                 }
+                // metric and array keys both count: readers build an entry per key (review r11)
+                let mut new: Vec<String> = Vec::new();
+                for rec in &records {
+                    match rec {
+                        Record::Log { items, .. } => new.extend(items.iter().map(|(k, it)| format!("{}:{k}", if matches!(it, modgrad_obs::Item::Scalar(_)) { "m" } else { "a" }))),
+                        Record::Array { key, .. } => new.push(format!("a:{key}")),
+                        _ => {}
+                    }
+                }
+                let total = r.key_count_with(&new);
+                if total > modgrad_obs::MAX_RUN_KEYS {
+                    return Err(StateError::Obs(format!("a run has at most {} distinct metric and array keys (this write would make {total}); log per-item values as one array or a table instead", modgrad_obs::MAX_RUN_KEYS)));
+                }
+                r.add_keys(&new)?;
                 r.append_batch(&b)?;
                 if let Some(l) = last {
                     self.last_step.insert(run.clone(), l);
@@ -193,7 +325,8 @@ impl State {
                 Ok(StateResponse::Appended { run, records: records.len(), committed })
             }
             StateRequest::Finish { run, summary } => {
-                let r = self.runs.get_mut(&run).ok_or_else(|| StateError::UnknownRun(run.clone()))?;
+                let dir = self.dir_of(&run)?;
+                let r = self.runs.get(&run, &dir)?;
                 r.finish_in_place(&summary)?;
                 if let Some(c) = self.snap.runs.get_mut(&run) {
                     c.finished = true;
@@ -202,12 +335,20 @@ impl State {
                 Ok(StateResponse::Finished { run })
             }
             StateRequest::Summary { run, summary } => {
-                self.runs.get_mut(&run).ok_or_else(|| StateError::UnknownRun(run.clone()))?.update_summary(&summary)?;
+                let dir = self.dir_of(&run)?;
+                self.runs.get(&run, &dir)?.update_summary(&summary)?;
                 self.publish();
                 Ok(StateResponse::Updated { run })
             }
             StateRequest::Config { run, config } => {
-                self.runs.get_mut(&run).ok_or_else(|| StateError::UnknownRun(run.clone()))?.update_config(&config)?;
+                let dir = self.dir_of(&run)?;
+                self.runs.get(&run, &dir)?.update_config(&config)?;
+                self.publish();
+                Ok(StateResponse::Updated { run })
+            }
+            StateRequest::Meta { run, extra } => {
+                let dir = self.dir_of(&run)?;
+                self.runs.get(&run, &dir)?.update_meta_extra(&extra)?;
                 self.publish();
                 Ok(StateResponse::Updated { run })
             }
@@ -217,7 +358,7 @@ impl State {
                 }
                 let prefix = format!("{project}/");
                 // drop the handles before the files go
-                self.runs.retain(|k, _| !k.starts_with(&prefix));
+                self.runs.remove_prefix(&prefix);
                 self.last_step.retain(|k, _| !k.starts_with(&prefix));
                 self.snap.runs.retain(|k, _| !k.starts_with(&prefix));
                 match std::fs::remove_dir_all(self.root.join("runs").join(&project)) {
@@ -231,9 +372,14 @@ impl State {
     }
 }
 
+/// `inner` is `outer` or below it as a path (`p/r` and `p/r/files`).
+fn nested(outer: &str, inner: &str) -> bool {
+    inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Last logged step: the larger of the last complete lines of
 /// `metrics.jsonl` and `arrays.jsonl` (a step may hold only arrays).
-fn last_logged_step(dir: &Path) -> Option<u64> {
+pub(crate) fn last_logged_step(dir: &Path) -> Option<u64> {
     ["metrics.jsonl", "arrays.jsonl"].into_iter().filter_map(|f| tail_step(&dir.join(f))).max()
 }
 
@@ -270,7 +416,9 @@ impl tower::Service<StateRequest> for State {
     fn call(&mut self, req: StateRequest) -> Self::Future {
         let span = tracing::debug_span!("state", kind = req_kind(&req));
         let _g = span.enter();
-        ready(self.handle(req))
+        let r = self.handle(req);
+        self.runs.settle();
+        ready(r)
     }
 }
 
@@ -281,6 +429,7 @@ fn req_kind(r: &StateRequest) -> &'static str {
         StateRequest::Finish { .. } => "finish",
         StateRequest::Summary { .. } => "summary",
         StateRequest::Config { .. } => "config",
+        StateRequest::Meta { .. } => "meta",
         StateRequest::DeleteProject { .. } => "delete_project",
     }
 }

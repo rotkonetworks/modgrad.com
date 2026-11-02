@@ -10,6 +10,9 @@ import { overview, layerList, SCAN, type Anomaly, type ScanIn } from '@/logic/an
 
 const [open, setOpenSig] = createSignal(lsGet('obs-anomalies') === '1');
 export const anomaliesOpen = open;
+/** series scanned per run: the scan opens every one it reads, and a run with 1,359 loss / kl keys
+ *  would ask the reader for all of them (review r14); the rest are named in the panel's note */
+export const SCAN_PER_RUN = 64;
 export function setAnomaliesOpen(v: boolean): void { setOpenSig(v); lsSet('obs-anomalies', v ? '1' : '0'); }
 const [kinds, setKinds] = createSignal<{ spike: boolean; nonfinite: boolean }>({ spike: true, nonfinite: true });
 const [picked, setPicked] = createSignal<string | null>(null);
@@ -49,15 +52,19 @@ export default function Anomalies() {
   const key = () => runs().map((r) => r.id + '@' + runVersion(r.id)).join(',');
   const [res] = createResource(() => (open() ? key() : null), async () => {
     const ins: ScanIn[] = [];
+    let skippedSeries = 0;
     for (const r of runs()) {
-      const names = Object.keys(r.metrics).filter((m) => SCAN.test(m) && (r.metrics[m].n || 0) >= 2);
+      const all = Object.keys(r.metrics).filter((m) => SCAN.test(m) && (r.metrics[m].n ?? 2) >= 2);
+      // an uncounted run (partial) has no point counts: its keys pass here, so cap what is read
+      const names = all.slice(0, SCAN_PER_RUN);
+      skippedSeries += all.length - names.length;
       const fam = new Map<string, { family: string; layer: number; n: number }>();
       for (const f of layerFamilies(names, 2)) f.metrics.forEach((m, i) => fam.set(m, { family: f.family, layer: f.layers[i], n: f.layers.length }));
       await Promise.all(names.map(async (m) => {
         try { const s = await metricSeries(r, m); if (s && s.steps.length) ins.push({ run: r.id, metric: m, steps: s.steps, values: s.values, family: fam.get(m) }); } catch { /* skipped */ }
       }));
     }
-    return { list: overview(ins), scanned: ins.length };
+    return { list: overview(ins), scanned: ins.length, skippedSeries };
   });
   const sized = createMemo(() => (res()?.list || []).filter((a) => a.kind === 'nonfinite' || !(a.ratio < minRatio())));
   const list = createMemo(() => sized().filter((a) => kinds()[a.kind]));
@@ -70,7 +77,7 @@ export default function Anomalies() {
       <section class="anoms" aria-label="spikes and non-finite values">
         <div class="ahead">
           <b>anomalies</b>
-          <span class="note">{res.loading ? 'scanning…' : `${counts().spike} spike${counts().spike === 1 ? '' : 's'}, ${counts().nonfinite} non-finite in ${runs().length} run${runs().length === 1 ? '' : 's'} (${res()?.scanned ?? 0} loss / grad-norm / reward / kl series)`}</span>
+          <span class="note">{res.loading ? 'scanning…' : `${counts().spike} spike${counts().spike === 1 ? '' : 's'}, ${counts().nonfinite} non-finite in ${runs().length} run${runs().length === 1 ? '' : 's'} (${res()?.scanned ?? 0} loss / grad-norm / reward / kl series)`}{(res()?.skippedSeries || 0) > 0 ? `; ${res()!.skippedSeries} more not scanned (first ${SCAN_PER_RUN} per run)` : ''}</span>
           <label title="upward spikes: more than 6 robust sd above the median of the previous 10 points"><input type="checkbox" checked={kinds().spike} onChange={(e) => setKinds({ ...kinds(), spike: e.currentTarget.checked })} /> spikes</label>
           <label title="NaN or inf: the writer stores both as null, so they cannot be told apart"><input type="checkbox" checked={kinds().nonfinite} onChange={(e) => setKinds({ ...kinds(), nonfinite: e.currentTarget.checked })} /> NaN/inf</label>
           <label title="leave out spikes smaller than this multiple of the trailing median">min size <select aria-label="minimum spike size" value={String(minRatio())} onChange={(e) => setMinRatio(+e.currentTarget.value)}>

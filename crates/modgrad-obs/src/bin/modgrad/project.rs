@@ -142,6 +142,8 @@ pub struct Report {
     pub gitignore_lines: Vec<String>,
     /// (config file, "added" | "updated" | "unchanged") for `--mcp`.
     pub mcp: Option<(String, &'static str)>,
+    /// (skill file, same statuses) for `--mcp claude` with a server.
+    pub skill: Option<(String, &'static str)>,
     /// Training scripts found in the directory, for the next steps.
     pub scripts: Vec<Script>,
 }
@@ -252,6 +254,25 @@ fn register_mcp(path: &Path, exe: &str) -> Result<&'static str, String> {
     Ok(if had.is_some() { "updated" } else { "added" })
 }
 
+/// Where `--mcp claude` puts the Claude Code skill.
+pub const SKILL_FILE: &str = ".claude/skills/modgrad/SKILL.md";
+
+/// Write the server's Claude Code skill ([`modgrad_obs::onboard::SKILL_MD`]
+/// for `server`) to `path`; the user's own edits are replaced only when the
+/// text differs, and reported as "updated".
+fn write_skill(path: &Path, server: &str) -> Result<&'static str, String> {
+    let text = modgrad_obs::onboard::render(modgrad_obs::onboard::SKILL_MD, server);
+    let old = std::fs::read_to_string(path).ok();
+    if old.as_deref() == Some(text.as_str()) {
+        return Ok("unchanged");
+    }
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(if old.is_some() { "updated" } else { "added" })
+}
+
 /// Set up `dir` as a modgrad project. Idempotent: an existing file for the
 /// same server keeps its token (no new project) unless the token expires
 /// within the hour.
@@ -298,7 +319,12 @@ pub fn init(dir: &Path, o: &InitOpts) -> Result<Report, String> {
         None => None,
         Some(rel) => Some((rel.to_string(), register_mcp(&dir.join(rel), &o.exe)?)),
     };
-    Ok(Report { p, file, gitignore: gi, gitignore_lines: lines, mcp, scripts: find_scripts(dir) })
+    // the skill tells an agent how to log to this server; local mode has none
+    let skill = match (mcp_rel, &p.server) {
+        (Some(".mcp.json"), Some(server)) => Some((SKILL_FILE.to_string(), write_skill(&dir.join(SKILL_FILE), server)?)),
+        _ => None,
+    };
+    Ok(Report { p, file, gitignore: gi, gitignore_lines: lines, mcp, skill, scripts: find_scripts(dir) })
 }
 
 /// A one-line, in-place edit of `import wandb` (perl: the same flags on Linux and macOS, unlike `sed -i`).
@@ -357,6 +383,9 @@ pub fn render(r: &Report) -> String {
     if let Some((f, st)) = &r.mcp {
         out.push_str(&format!("modgrad: MCP server \"modgrad\" {st} in {f}{}\n", if *st == "unchanged" { "" } else { " (restart the agent to load it)" }));
     }
+    if let Some((f, st)) = &r.skill {
+        out.push_str(&format!("modgrad: Claude Code skill \"modgrad\" {st} in {f}\n"));
+    }
     let n = next_steps(&r.p, &r.scripts);
     out.push_str("\nNext: nothing is recorded until the training runs through modgrad.\n");
     let steps = n["scripts"].as_array().cloned().unwrap_or_default();
@@ -406,6 +435,9 @@ pub fn report_json(r: &Report) -> Value {
     }
     if let Some((f, st)) = &r.mcp {
         v["mcp"] = json!({ "file": f, "status": st });
+    }
+    if let Some((f, st)) = &r.skill {
+        v["skill"] = json!({ "file": f, "status": st });
     }
     v
 }
@@ -508,6 +540,25 @@ mod tests {
         assert!(init(&d, &o).unwrap_err().contains("not touching it"));
         assert_eq!(std::fs::read_to_string(d.join(".mcp.json")).unwrap(), "{oops");
         assert!(init(&d, &InitOpts { mcp: Some("vim".into()), ..Default::default() }).unwrap_err().contains("supported clients"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mcp_claude_with_a_server_writes_the_skill() {
+        let d = tmp("skill");
+        // local mode: no server to describe, no skill
+        let local = InitOpts { mcp: Some("claude".into()), exe: "modgrad".into(), ..Default::default() };
+        assert_eq!(init(&d, &local).unwrap().skill, None);
+        let o = InitOpts { server: Some("https://obs.example.org/".into()), token: Some("obsp_x".into()), mcp: Some("claude".into()), exe: "modgrad".into(), ..Default::default() };
+        let r = init(&d, &o).unwrap();
+        assert_eq!(r.skill, Some((SKILL_FILE.into(), "added")));
+        let text = std::fs::read_to_string(d.join(SKILL_FILE)).unwrap();
+        assert!(text.starts_with("---\nname: modgrad\n") && text.contains("curl -s https://obs.example.org/llms.txt") && !text.contains("{base}"), "{text}");
+        assert!(render(&r).contains(SKILL_FILE) && report_json(&r)["skill"]["status"] == "added");
+        assert_eq!(init(&d, &o).unwrap().skill, Some((SKILL_FILE.into(), "unchanged")));
+        // cursor gets no Claude skill
+        let c = InitOpts { mcp: Some("cursor".into()), ..o };
+        assert_eq!(init(&d, &c).unwrap().skill, None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

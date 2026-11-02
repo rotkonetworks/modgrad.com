@@ -1,8 +1,8 @@
 //! Outgoing mail for email sign-in links, behind [`Mailer`]
 //! (`modgrad-server --mail <spec>`, see [`from_spec`]):
 //!
-//! * `log` (default): nothing is sent; the message, link included, is
-//!   logged at info level (`RUST_LOG=info`). For development and tests.
+//! * `log` (default): nothing is sent and nothing of the message is logged; email sign-in is
+//!   not offered (`/auth/methods` says `email: false`, the route refuses; review r17, R17-09).
 //! * `cmd:<path>`: the message as RFC 5322 text on the stdin of
 //!   `<path> -t -i` (sendmail, msmtp and friends).
 //! * `jmap` (feature `jmap`): JMAP submission (e.g. Stalwart) with Basic
@@ -27,6 +27,11 @@ pub trait Mailer: Send + Sync {
     fn send(&self, m: &Mail) -> Result<(), String>;
     /// Shown at startup.
     fn describe(&self) -> String;
+    /// Does a message reach its recipient? `false` for `--mail log`: email sign-in is then not
+    /// offered at all (review r17, R17-09).
+    fn delivers(&self) -> bool {
+        true
+    }
 }
 
 /// The sign-in message: subject, the link, its lifetime, what to do if
@@ -45,12 +50,18 @@ pub fn sign_in_mail(to: &str, link: &str, minutes: u64) -> Mail {
 pub struct LogMailer;
 
 impl Mailer for LogMailer {
+    /// Nothing is sent and nothing of the message is logged: a sign-in link in a log is a
+    /// credential in a log (review r17, R17-09). Email sign-in is off in this mode, so this is
+    /// reached only by account notices, which carry no secret; even those only say that they were skipped.
     fn send(&self, m: &Mail) -> Result<(), String> {
-        tracing::info!(to = %m.to, "mail not sent (--mail log): {}\n{}", m.subject, m.body);
+        tracing::debug!(subject = %m.subject, "mail not sent (--mail log)");
         Ok(())
     }
     fn describe(&self) -> String {
-        "log (sign-in links are logged at info level, not sent; RUST_LOG=info)".into()
+        "log (nothing is sent and email sign-in is off; pass --mail cmd:<sendmail> or --mail jmap to enable it)".into()
+    }
+    fn delivers(&self) -> bool {
+        false
     }
 }
 

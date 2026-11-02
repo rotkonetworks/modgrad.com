@@ -437,6 +437,7 @@ impl CoseKey {
     fn verify(&self, msg: &[u8], sig: &[u8]) -> Result<(), WebauthnError> {
         use ring::signature::{ECDSA_P256_SHA256_ASN1, ED25519, RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents, UnparsedPublicKey};
         let ok = match self {
+            CoseKey::Ed25519(pk) if !ed25519_key_ok(pk) => Err(ring::error::Unspecified),
             CoseKey::Ed25519(pk) => UnparsedPublicKey::new(&ED25519, pk).verify(msg, sig),
             CoseKey::P256(pk) => UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, pk).verify(msg, sig),
             CoseKey::Rsa { n, e } => RsaPublicKeyComponents { n, e }.verify(&RSA_PKCS1_2048_8192_SHA256, msg, sig),
@@ -467,5 +468,51 @@ mod tests {
         // indefinite length refused; deep nesting refused
         assert!(cbor_item_len(&[0x9f, 0xff], 0).is_err());
         assert!(cbor_item_len(&[0x81; 64], 0).is_err());
+    }
+}
+
+/// An Ed25519 public key fit to sign in with: 32 bytes, a canonical encoding
+/// (y < p) and not a point of small order. `ring` verifies against any 32
+/// bytes, and with a small-order key one fixed signature verifies on every
+/// message, i.e. an account anyone can sign in to (review r6). The blocklist
+/// is libsodium's `has_small_order` (compared without the sign bit).
+pub fn ed25519_key_ok(pk: &[u8]) -> bool {
+    const SMALL: [[u8; 32]; 7] = [
+        [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f],
+        [0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05],
+        [0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a],
+        [0; 32],
+        [0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f],
+        [0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f],
+    ];
+    let Ok(k) = <[u8; 32]>::try_from(pk) else { return false };
+    if SMALL.iter().any(|b| b[..31] == k[..31] && b[31] == k[31] & 0x7f) {
+        return false;
+    }
+    // y < p = 2^255 - 19 (the sign bit aside): non-canonical encodings refused
+    let top = k[31] & 0x7f;
+    !(top == 0x7f && k[1..31].iter().all(|&b| b == 0xff) && k[0] >= 0xed)
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::ed25519_key_ok;
+
+    #[test]
+    fn weak_ed25519_keys_are_refused() {
+        let mut id = [0u8; 32];
+        id[0] = 1;
+        assert!(!ed25519_key_ok(&id), "identity");
+        let mut id_neg = id;
+        id_neg[31] |= 0x80;
+        assert!(!ed25519_key_ok(&id_neg), "identity with the sign bit set");
+        assert!(!ed25519_key_ok(&[0u8; 32]));
+        assert!(!ed25519_key_ok(&[0xffu8; 32]), "non-canonical");
+        assert!(!ed25519_key_ok(&[1u8; 31]), "short");
+        // a real key passes
+        let rng = ring::rand::SystemRandom::new();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
+        assert!(ed25519_key_ok(ring::signature::KeyPair::public_key(&kp).as_ref()));
     }
 }

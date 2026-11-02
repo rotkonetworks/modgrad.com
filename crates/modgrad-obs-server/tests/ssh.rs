@@ -112,7 +112,8 @@ fn get(s: &Server, path: &str) -> Value {
 }
 
 fn ssh_keys(s: &Server) -> usize {
-    let a: Value = serde_json::from_slice(&std::fs::read(s.root.join(".obs-auth.json")).unwrap_or_default()).unwrap_or(Value::Null);
+    // the server's metadata store, read alongside it (SQLite WAL readers do not block it)
+    let a = modgrad_obs_server::meta::Meta::open(&s.root).ok().and_then(|m| m.load().ok().flatten()).unwrap_or(Value::Null);
     a["ssh_keys"].as_object().map_or(0, |m| m.len())
 }
 

@@ -2,7 +2,7 @@
 //! modgrad-server [--root <obs dir>] [--listen 127.0.0.1:8790] [--static <dir> | --no-static]
 //!            [--dev] [--no-anon] [--anon-expiry-days 30] [--mcp]
 //!            [--h3 <udp addr> (--tls-cert <pem> --tls-key <pem> | --h3-self-signed) [--h3-advertise <port>]]
-//!            [--ssh <tcp addr> [--ssh-idle <secs>] [--ssh-max-conns 256] [--ssh-max-per-key 8]]
+//!            [--ssh <tcp addr> [--ssh-idle <secs>] [--ssh-max-conns 256] [--ssh-max-per-key 8] [--ssh-host <host[:port]>]]
 //!            [--public-url <https://obs.example.org>] [--mail log | cmd:<path> | jmap] [--mail-from <addr>]
 //! modgrad-server token add <project> [--root <obs dir>] [--json]
 //! ```
@@ -43,7 +43,15 @@
 //! = its host). Without it a request's own Host is the origin (dev). A
 //! path in it (`https://modgrad.com/app`) is where a reverse proxy mounts
 //! the server, stripping the path before it gets here: links keep the
-//! path and the session cookie is scoped to it.
+//! path and the session cookie is scoped to it. With no path
+//! (`https://app.modgrad.com`) the server owns its origin: links have no
+//! prefix and the cookie is `Path=/`. The origin and the prefix come from
+//! this flag alone once it is given; the request's headers are not read.
+//!
+//! `--ssh-host <host[:port]>` is the name (and public port, default 22) the
+//! sign-in page prints in `ssh <host> login`, for a door that lives under a
+//! name other than the web origin's (a DNS-only `ssh.modgrad.com`); default:
+//! the host of `--public-url` and the listen port.
 //!
 //! Sign-in (`/api/v1/auth/*`, `/api/v1/me/*`, see `portal.rs`): `--mail`
 //! picks how email sign-in links go out: `log` (default; nothing is sent,
@@ -60,22 +68,41 @@ use std::path::PathBuf;
 const USAGE: &str = "usage:
   modgrad-server [--root <obs dir>] [--listen 127.0.0.1:8790] [--static <dir> | --no-static]
              [--dev] [--no-anon] [--anon-expiry-days 30] [--mcp]
+             [--quota-account-mb <n>] [--quota-anon-mb <n>] [--quota-runs-per-project <n>]
+             [--anon-retention-days <n> [--retention-dry-run]] [--trust-proxy <cidr,…>]
              [--h3 <udp addr> (--tls-cert <pem> --tls-key <pem> | --h3-self-signed) [--h3-advertise <port>]]
              [--ssh <tcp addr> [--ssh-idle <secs>] [--ssh-max-conns 256] [--ssh-max-per-key 8]]
              [--public-url <https://obs.example.org>]
              [--mail log | cmd:<path> | jmap] [--mail-from <addr>]
+             [--idp-broker-socket <path> [--idp-broker-uid <uid>]]
   modgrad-server token add <project> [--root <obs dir>] [--json]
 --dev accepts writes without a token (local use only). Logging: RUST_LOG=info.
+--quota-*: storage limits (default: none). An owned project counts against its owner's
+  --quota-account-mb across all their projects; an unclaimed anonymous project against
+  --quota-anon-mb; operator projects (token add) are not metered. Accounts without an email
+  credential get the anonymous allowance (keys cost nothing to make) unless --quota-any-account.
+--min-free-gb: keep this much of the data volume free (default 4; 0 = off). Below it new projects,
+  runs, appends and uploads are refused with 507 and Retry-After; reads, sign-in and deletes work.
+--anon-retention-days: delete unclaimed anonymous projects with no write for that many days
+  (hourly; default: never). --retention-dry-run logs what would be deleted, deletes nothing.
+--trust-proxy: peers (besides loopback) whose X-Real-IP / X-Forwarded-For give the client
+  address for per-client limits, e.g. the container network a reverse proxy runs on.
 --public-url is the sign-in origin (cookies, zafu, passkeys); default: the request's Host.
+  A path in it is a reverse-proxy mount (https://host/app); none means the server owns the origin.
+--ssh-host: the host[:port] the sign-in page prints for `ssh … login` (port default 22).
 --mail: how email sign-in links go out. log (default): not sent, logged at info level.
   cmd:<path>: the message on the stdin of `<path> -t -i` (sendmail, msmtp), From --mail-from.
+--idp-broker-socket: sign in with Hugging Face / GitHub through modgrad-idp-broker on this unix
+  socket (needs --public-url: the providers' callback URLs are fixed). --idp-broker-uid is the UID
+  the broker must run as (default: this process's own). A provider the broker has no secret for
+  is not offered. This process itself makes no outbound connection.
   jmap (built with --features jmap): env MODGRAD_JMAP_URL, MODGRAD_JMAP_USER, MODGRAD_JMAP_PASS.";
 /// flags that take a value, and flags that do not
 const VALUED: &[&str] = &[
-    "--root", "--listen", "--static", "--anon-expiry-days", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
-    "--ssh", "--ssh-idle", "--ssh-max-conns", "--ssh-max-per-key", "--public-url", "--mail", "--mail-from",
+    "--root", "--listen", "--static", "--anon-expiry-days", "--quota-account-mb", "--quota-anon-mb", "--quota-runs-per-project", "--anon-retention-days", "--min-free-gb", "--trust-proxy", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
+    "--ssh", "--ssh-idle", "--ssh-max-conns", "--ssh-max-per-key", "--ssh-host", "--public-url", "--mail", "--mail-from", "--idp-broker-socket", "--idp-broker-uid",
 ];
-const SWITCHES: &[&str] = &["--no-static", "--dev", "--no-anon", "--mcp", "--h3-self-signed", "--json"];
+const SWITCHES: &[&str] = &["--no-static", "--dev", "--no-anon", "--mcp", "--h3-self-signed", "--json", "--retention-dry-run", "--quota-any-account"];
 
 /// `--help` prints the usage; an unknown flag or a missing value is an error, not something to
 /// ignore while starting a server on the default port
@@ -102,8 +129,30 @@ fn check_args(args: &[String]) {
     }
 }
 
+/// glibc's allocator keeps a heap per thread (up to 8 per core) and keeps the big buffers a
+/// thread freed, so a burst of 48 requests that each built a few-MB body on its own blocking
+/// thread left about 500 MB resident under a 700 MB limit (review r14, manifests pages), none
+/// of it live. Few arenas, and buffers over 1 MiB come from `mmap` and go back at once.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn limit_malloc_retention() {
+    unsafe extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    const M_MMAP_THRESHOLD: i32 = -3;
+    const M_ARENA_MAX: i32 = -8;
+    // SAFETY: mallopt only sets allocator parameters; it is called once, first thing in main.
+    unsafe {
+        mallopt(M_ARENA_MAX, 4);
+        mallopt(M_MMAP_THRESHOLD, 1 << 20);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn limit_malloc_retention() {}
+
 #[tokio::main]
 async fn main() {
+    limit_malloc_retention();
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
     let args: Vec<String> = std::env::args().collect();
     check_args(&args);
@@ -160,6 +209,17 @@ async fn main() {
         eprintln!("modgrad-server: token store under {}: {e}", root.display());
         std::process::exit(1)
     });
+    let mb = |k: &str| flag(k).map(|v| v.parse::<u64>().unwrap_or_else(|_| { eprintln!("modgrad-server: {k} takes a whole number of MiB"); std::process::exit(2) }) << 20);
+    let quota = modgrad_obs_server::quota::QuotaConfig {
+        account_bytes: mb("--quota-account-mb"),
+        anon_bytes: mb("--quota-anon-mb"),
+        runs_per_project: flag("--quota-runs-per-project").and_then(|v| v.parse().ok()),
+        tier_needs_email: !has("--quota-any-account"),
+    };
+    let auth = auth.with_quota(&root, quota);
+    // free-space floor of the data volume (review r17, R17-03); 0 turns it off
+    let min_free = flag("--min-free-gb").map(|g| g.parse::<f64>().ok().filter(|g| *g >= 0.0 && g.is_finite()).unwrap_or_else(|| { eprintln!("modgrad-server: --min-free-gb takes a number of GiB (0 = off)"); std::process::exit(2) })).map_or(modgrad_obs_server::quota::DEFAULT_MIN_FREE, |g| (g * (1u64 << 30) as f64) as u64);
+    let auth = auth.with_min_free(&root, min_free);
     let lis = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| {
         eprintln!("modgrad-server: bind {listen}: {e}");
         std::process::exit(1)
@@ -170,6 +230,19 @@ async fn main() {
         eprintln!("modgrad-server: hosted MCP endpoint at /mcp (tool analysis runs on this server)");
     }
     let public_url = flag("--public-url").map(|u| u.trim_end_matches('/').to_string());
+    if let Some(t) = flag("--trust-proxy") {
+        modgrad_obs_server::portal::set_trusted_proxies(&t).unwrap_or_else(|e| {
+            eprintln!("modgrad-server: {e}");
+            std::process::exit(2)
+        });
+    }
+    // sign-in links carry a one-time token: with mail really sent, their host must not come from
+    // the request (a forged Host header would send a victim a link to the attacker's site)
+    let mail_spec = flag("--mail").unwrap_or_else(|| "log".into());
+    if mail_spec != "log" && public_url.is_none() {
+        eprintln!("modgrad-server: --mail {mail_spec} sends sign-in links; pass --public-url <https://your.host> so their host is not taken from the request");
+        std::process::exit(2);
+    }
     if let Some(u) = &public_url {
         state = state.with_public_url(u.clone());
     }
@@ -181,6 +254,15 @@ async fn main() {
     });
     eprintln!("modgrad-server: sign-in mail: {}", mailer.describe());
     state = state.with_mailer(mailer);
+    if let Some(sock) = flag("--idp-broker-socket") {
+        if public_url.is_none() {
+            eprintln!("modgrad-server: --idp-broker-socket needs --public-url (the provider callback URL must not come from the request)");
+            std::process::exit(2);
+        }
+        let uid = flag("--idp-broker-uid").map(|u| u.parse::<u32>().unwrap_or_else(|_| { eprintln!("modgrad-server: --idp-broker-uid must be a number"); std::process::exit(2) })).unwrap_or_else(|| unsafe { libc::geteuid() });
+        eprintln!("modgrad-server: external sign-in through the broker at {sock} (uid {uid})");
+        state = state.with_idp_broker(sock.into(), uid);
+    }
     #[cfg(feature = "ssh")]
     if let Some(cmd) = ssh_listener(&args, &root, &state, public_url.clone().unwrap_or_else(|| loopback_url(&lis))).await {
         state = state.with_ssh_login(cmd);
@@ -188,6 +270,19 @@ async fn main() {
     #[cfg(not(feature = "ssh"))]
     if has("--ssh") {
         eprintln!("modgrad-server: built without the ssh feature; --ssh ignored");
+    }
+    if let Some(days) = flag("--anon-retention-days").map(|d| d.parse::<f64>().ok().filter(|d| *d > 0.0).unwrap_or_else(|| { eprintln!("modgrad-server: --anon-retention-days takes a positive number of days"); std::process::exit(2) })) {
+        let cfg = modgrad_obs_server::retention::RetentionConfig { anon_days: days, dry_run: has("--retention-dry-run") };
+        tokio::spawn(modgrad_obs_server::retention::run(state.clone(), root.clone(), cfg));
+    }
+    {
+        let r = root.clone();
+        tokio::task::spawn_blocking(move || {
+            let n = modgrad_obs_server::files::sweep_temp_files(&r);
+            if n > 0 {
+                eprintln!("modgrad-server: removed {n} upload temp files left by a crash");
+            }
+        });
     }
     let app = http::router(state);
     #[cfg(feature = "h3")]
@@ -203,8 +298,9 @@ async fn main() {
         eprintln!("modgrad-server: built without the h3 feature; --h3 ignored (serving TCP only)");
     }
     eprintln!("modgrad-server: {} on http://{listen}/{}", root.display(), if cfg.dev { "  (dev mode: tokenless writes allowed)" } else { "" });
-    // the peer address feeds the sign-in email rate limit
-    axum::serve(lis, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await.unwrap();
+    // the peer address feeds the sign-in email rate limit; the send deadline frees what a client that
+    // does not read pins (review r15)
+    modgrad_obs_server::serve::serve(lis, app, Default::default(), async { let _ = tokio::signal::ctrl_c().await; }).await;
     #[cfg(feature = "h3")]
     if let Some(ep) = quic {
         ep.close(0u32.into(), b"shutdown");
@@ -285,7 +381,45 @@ async fn ssh_listener(args: &[String], root: &std::path::Path, state: &http::App
         eprintln!("modgrad-server: warning: ssh is reachable from other hosts but its links point at {public}; pass --public-url <https://your.host>");
     }
     let port = lis.local_addr().map(|a| a.port()).unwrap_or(22);
-    let host = public.split_once("://").map_or(public.as_str(), |(_, r)| r).split(['/', ':']).next().unwrap_or("localhost").to_string();
+    let (host, port) = match flag("--ssh-host") {
+        Some(h) => ssh_host_port(&h).unwrap_or_else(|e| die(format!("--ssh-host {h:?}: {e}"))),
+        None => (public.split_once("://").map_or(public.as_str(), |(_, r)| r).split(['/', ':']).next().unwrap_or("localhost").to_string(), port),
+    };
     tokio::spawn(serve(lis, key, state.clone(), public, cfg));
-    Some(if port == 22 { format!("ssh {host} login") } else { format!("ssh -p {port} {host} login") })
+    Some(ssh_login_command(&host, port))
+}
+
+/// `ssh [-p <port>] <host> login`
+#[cfg(feature = "ssh")]
+fn ssh_login_command(host: &str, port: u16) -> String {
+    if port == 22 { format!("ssh {host} login") } else { format!("ssh -p {port} {host} login") }
+}
+
+/// `--ssh-host host[:port]` (port default 22, the public door's).
+#[cfg(feature = "ssh")]
+fn ssh_host_port(v: &str) -> Result<(String, u16), String> {
+    let (host, port) = match v.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok().filter(|p| *p > 0).ok_or("the port is 1-65535")?),
+        None => (v, 22),
+    };
+    if host.is_empty() || host.starts_with('-') || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)) {
+        return Err("want a plain host name".into());
+    }
+    Ok((host.to_string(), port))
+}
+
+#[cfg(all(test, feature = "ssh"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_host_flag() {
+        assert_eq!(ssh_host_port("ssh.modgrad.com"), Ok(("ssh.modgrad.com".into(), 22)));
+        assert_eq!(ssh_host_port("ssh.modgrad.com:2222"), Ok(("ssh.modgrad.com".into(), 2222)));
+        for bad in ["", ":22", "a b", "h:0", "h:x", "h:99999", "-p evil;x", "-oProxyCommand=x"] {
+            assert!(ssh_host_port(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(ssh_login_command("ssh.modgrad.com", 22), "ssh ssh.modgrad.com login");
+        assert_eq!(ssh_login_command("modgrad.com", 2222), "ssh -p 2222 modgrad.com login");
+    }
 }

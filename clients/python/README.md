@@ -70,7 +70,8 @@ $ modgrad tail exp1
   level, a server (`init(url=...)`, `MODGRAD_URL`, the file's `server`) means online and a
   data directory (`init(data=...)`, `MODGRAD_DATA`, a file without `server`) means local
   mode. With nothing set the client uses `modgrad.DEFAULT_URL` (`http://127.0.0.1:8790`,
-  the same default as the `modgrad` CLI). The token and project in `.modgrad.json` are used
+  the same default as the `modgrad` CLI; a hosted server is chosen with `MODGRAD_URL`, e.g.
+  `https://app.modgrad.com`, which replaces `https://modgrad.com/app`). The token and project in `.modgrad.json` are used
   the same way, and the token only goes to the server the file names. Run a local server
   with `modgrad-server --dev`.
 - **No token and no project.** On first use the client creates an anonymous project
@@ -142,13 +143,16 @@ Where a row lists several variables, the first one that is set wins.
 | `WANDB_DISABLED=true` | same as `disabled` |
 | `MODGRAD_NAME`, `WANDB_NAME` | run name |
 | `MODGRAD_RUN_ID`, `WANDB_RUN_ID` | run id |
-| `WANDB_RESUME`, `WANDB_TAGS`, `WANDB_NOTES`, `WANDB_RUN_GROUP`, `WANDB_JOB_TYPE` | as in W&B; tags, notes, group and job type are stored in the run's meta |
+| `WANDB_RESUME`, `WANDB_TAGS`, `WANDB_NOTES`, `WANDB_RUN_GROUP`, `WANDB_JOB_TYPE`, `WANDB_ENTITY` | as in W&B; tags, notes, group, job type and entity are stored in the run's meta |
+| `WANDB_DIR` | same as `init(dir=)`: the spool root becomes `<dir>/modgrad`, and local/offline runs go to `<dir>/obs` unless a data directory is named |
+| `MODGRAD_SILENT=1`, `WANDB_SILENT=true` | no messages on stderr |
+| `MODGRAD_WANDB_ALIAS=0` | do not make `import wandb` return modgrad (see "Integrations") |
+| `MODGRAD_ARTIFACTS` | the artifact store (see "Artifacts and files") |
 | `MODGRAD_DIR` | spool root |
 | `MODGRAD_CONFIG_DIR` | where cached tokens live (default `~/.config/modgrad`) |
 | `MODGRAD_FLUSH_INTERVAL`, `MODGRAD_BATCH_ROWS` | sender cadence (default 1 s and 500 items) |
 | `MODGRAD_FINISH_TIMEOUT` | seconds `finish()` waits for the queue to drain (default 30) |
 | `MODGRAD_RETRY_MAX` | maximum retry backoff in seconds (default 30) |
-| `MODGRAD_SILENT=1` | no messages on stderr |
 
 ## API
 
@@ -176,10 +180,85 @@ Where a row lists several variables, the first one that is set wins.
   `update()` and `setdefaults()`. Every change is sent and merged into the run's config.
 - `summary` (`wandb.summary` and `run.summary`) holds the last value of each scalar.
   Values set explicitly are sent to the server.
+- `define_metric(name, step_metric=, summary=, goal=)` is stored in the config as
+  `modgrad/metrics`. `summary="min"` (also `max`, `mean`, `first`, `last`, `best` with
+  `goal`, comma-separated; names may be globs like `val/*`) puts W&B's
+  `{"min": 0.3}` under the key in the run summary at `finish()`. The dashboard does not
+  use `step_metric` yet.
 - `finish(exit_code=)`, `run.id`, `run.name`, `run.url`, `run.path`, `run.dir`,
-  `run.step`, the context manager (`with wandb.init() as run:`), and `wandb.run`.
-- `login()` does nothing and returns True. `Settings` and `setup` are accepted and do
-  nothing.
+  `run.step`, `run.entity`, `run.start_time`, `run.resumed`, `run.starting_step`,
+  `run.sweep_id`, `run.project_url`, `run.settings` (read-only), the context manager
+  (`with wandb.init() as run:`), and `wandb.run`.
+- `run.name`, `run.tags` and `run.notes` can be set after `init`. A local run rewrites
+  its meta. Online, the server takes meta only when it creates the run, which the
+  background sender does on its first send (within about a second of `init`); a change
+  after that is recorded as a `meta {...}` run event.
+- `login()` does nothing and returns True. `require()` and `setup()` are accepted and do
+  nothing. `Settings(...)` is a dict; `init(settings=)` uses its `mode` and `project`.
+- `wandb.errors` (`Error`, `CommError`, `UsageError`, `AuthenticationError`),
+  `wandb.util.generate_id()`, and the import paths `wandb.sdk.lib.RunDisabled`,
+  `wandb.wandb_run.Run` and `wandb.sdk.wandb_run.Run`.
+
+### Read API: `wandb.Api`
+
+```python
+api = wandb.Api()                                   # the same server or data directory as init()
+for run in api.runs("my-project", filters={"config.lr": 3e-4}):
+    print(run.name, run.state, run.config["lr"], run.summary["loss"])
+df = api.run("my-project/exp1").history(keys=["loss"])   # pandas, if installed
+for row in run.scan_history(keys=["loss"]): ...
+```
+
+- **Where.** `Api()` reads the server `init()` would write to (the `/api/index` and
+  `/api/v1/runs/<id>/...` read endpoints), or, in local mode, the run directories
+  directly. `Api(overrides={"base_url": ...})`, `Api(url=)` and `Api(data=)` choose
+  explicitly.
+- **Paths.** `entity/project/run_id` (the entity is ignored), `project/run_id`, or a
+  modgrad run id. `api.runs("entity/project")` lists a project, newest first.
+- **Run.** `id`, `name`, `path` (`[entity, project, id]`), `config`, `summary`, `state`
+  (`finished`, `crashed` or `running`), `tags`, `group`, `notes`, `job_type`,
+  `sweep_id`, `created_at`, `url`, `history(samples=500, keys=, pandas=True)` (evenly
+  sampled; with `keys`, only rows where all of them have a value, as W&B does) and
+  `scan_history(keys=, min_step=, max_step=)`.
+- **Filters.** Equality and `$eq $ne $gt $gte $lt $lte $in $nin $regex $and $or` on
+  `config.<key>`, `summary_metrics.<key>`, `display_name`, `tags`, `group`, `state`
+  and `sweep`.
+- Not implemented: writes (`run.update()`, `run.delete()`), `run.files()`,
+  `api.sweep()`, reports, and queries spanning entities.
+
+### Sweeps: `wandb.sweep` and `wandb.agent`
+
+```python
+sweep_id = wandb.sweep({"method": "grid", "parameters": {"lr": {"values": [1e-3, 1e-4]}}}, project="p")
+wandb.agent(sweep_id, function=train, count=4)      # train() calls wandb.init() and reads wandb.config
+```
+
+The sweep runs in this process: `grid` and `random` (`bayes` runs as random), with
+`value`, `values`, `min`/`max` and the W&B distributions (`uniform`, `int_uniform`,
+`q_uniform`, `log_uniform_values`, `log_uniform`, `normal`, `q_normal`, `log_normal`,
+`categorical`), nested `parameters` included. Each trial's `init()` merges the
+parameters over the script's config and records `sweep_id` in the run's meta. Agents in
+other processes (`wandb agent <id>` from the CLI), `early_terminate` and Bayesian search
+need a sweep server, which does not exist yet.
+
+### Artifacts and files
+
+- `Artifact(name, type, metadata=)` with `add_file`, `add_dir`, `add` (a Table or a JSON
+  value), `new_file` and `add_reference` (recorded, not fetched); `run.log_artifact(art,
+  aliases=[...])`, `run.use_artifact("name:alias")` (or `project/name:v3`),
+  `artifact.download()`, `artifact.file()`, `artifact.get_entry()`, `log_model`,
+  `use_model`.
+- Logged files are copied into an artifact store:
+  `<store>/<project>/<name>/v<N>/{files/, manifest.json}` plus `aliases.json`. The store
+  is `MODGRAD_ARTIFACTS`, else `<data>/artifacts` for local runs, else
+  `~/.cache/modgrad-obs/artifacts` (next to the spool root) for online runs. **The
+  server does not store files yet**, so an online run's artifacts are only on the
+  machine that logged them. Unchanged content does not make a new version.
+- Logging and using an artifact also records `artifact log <project>/<name>:v<N> ...` and
+  `artifact use ...` run events, so lineage is visible on the server either way.
+- `save(glob, base_path=, policy=)`: local runs copy the files to `<run dir>/files/`
+  (again at finish for `live` and `end`). Online runs record the names and sizes as a
+  `files [...]` event; the content is not uploaded.
 
 ### Lineage
 
@@ -212,24 +291,25 @@ puts every run after its ancestors on one axis (`loss{run="rl"} | stitch`, also 
 | `Histogram(seq, num_bins=64)`, `Histogram(np_histogram=(counts, edges))` | a histogram array, at most 512 bins |
 | numpy array, torch tensor, list of numbers | a 64-bin histogram (as W&B does) |
 | `modgrad.Tensor(array)` (a modgrad addition) | a raw f32 tensor, at most 262144 elements |
-| `Image(array)` | a tensor; paths and PIL images are skipped for now |
+| `Image(array)`, `Image(PIL image)`, `Image(path)` | a tensor of pixels (files and PIL images need Pillow); captions, boxes and masks are not kept |
+| a list of `Image` | one stacked tensor `[N, ...]` when the images share a shape and fit, else `<key>/<i>` |
+| `Audio(array, sample_rate=)`, `Video(array, fps=)` | a tensor, plus an event with the rate; files are skipped |
+| `Html(text)` | a run event `html <key> <text>` |
 | `Table(columns, data)` | a run event with text `table <key> {"columns": [...], "data": [[...]]}`, capped at 64 KiB |
+| `wandb.plot.line/scatter/bar/histogram/line_series/confusion_matrix/roc_curve/pr_curve/plot_table` | a table event as above with a `"chart": {"type", "x", "y", ...}` field |
 | str | a run event with text `<key>: <value>` |
 
 ### Partial or stubbed
 
 - `alert(title, text, level)` records a run event `alert[LEVEL] title: text`. No
   notification is sent.
-- `define_metric(...)` is stored in `run.metric_defs`. The dashboard does not use it yet.
-- `watch(model, log="gradients", log_freq=N)` maps to `watch_grads(model, every=N)`.
-  It logs per-layer gradient norms, not W&B's gradient histograms. Parameter logging and
-  graphs are not implemented.
-- `save`, `log_code`, `Artifact`, `log_artifact`, `use_artifact` and `log_model` do
-  nothing, because files are not uploaded yet.
-- `Audio`, `Video`, `Html` and `Object3D` are skipped with a one-time warning.
-- `wandb.Api` (the read API) and `wandb.sweep` are not implemented.
-- HF's `report_to="wandb"` is not intercepted: pass `report_to="none"` and add the
-  callback (see below).
+- `watch(model, log="gradients"|"parameters"|"all", log_freq=N)` maps to
+  `watch_grads(model, every=N)`. It logs per-layer gradient norms
+  (`layers/<i>/grad_norm`) and, for "parameters" and "all", parameter norms
+  (`layers/<i>/param_norm`), not W&B's per-tensor histograms. Graphs are not implemented.
+- `log_code` records nothing beyond the git commit already in the run's meta. `restore`
+  raises: the server stores no files yet.
+- `Object3D`, `Molecule`, `Plotly` and `Graph` are skipped with a one-time warning.
 - `run.path` and `run.url` are only final once the server has created the run, which
   happens in the background. Call `run.flush()` first if you need them right after `init`.
 - Additions not in W&B: `event(text)`, `run.flush(timeout)` (blocks until the server has
@@ -268,6 +348,17 @@ or `layers/3/update_ratio`.
 - **Stopping.** `watch_grads` returns a handle; call `.remove()` on it to stop.
 
 ## Integrations
+
+### Libraries that `import wandb` themselves
+
+`import modgrad` makes `import wandb` return modgrad (it sets `sys.modules["wandb"]`
+and the submodule paths integrations import), unless `wandb` was already imported or
+`MODGRAD_WANDB_ALIAS=0`. So a script that only swapped its own import also routes HF's
+`TrainingArguments(report_to="wandb")` and Lightning's `WandbLogger` to modgrad. When
+the real `wandb` package is not installed, `importlib.metadata` also reports a `wandb`
+distribution, because Lightning checks the installed version before importing it.
+Import `wandb` before `modgrad` (or set `MODGRAD_WANDB_ALIAS=0`) to keep the real W&B
+for those libraries.
 
 ### Hugging Face `transformers`
 
@@ -312,6 +403,15 @@ modgrad.watch_grads(model, every=100)     # or wandb.watch(model, log_freq=100)
 Both integration modules can be imported without their framework installed.
 
 ## Tests
+
+`tests/wandb_compat/` is a W&B drop-in conformance suite: 25 scripts written the way
+people use `wandb`, each run with `import modgrad as wandb` and checked against what the
+server (or the local data directory) stored. `BEFORE.md` and `AFTER.md` hold its output.
+
+```sh
+python tests/wandb_compat/run.py                    # columns: online, local, and the real wandb SDK (offline)
+python tests/wandb_compat/run.py --modes local --only 05,10 -v
+```
 
 ```sh
 cargo build --release -p modgrad-obs-server -p modgrad-obs    # builds target/release/modgrad-server and modgrad

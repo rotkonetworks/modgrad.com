@@ -165,3 +165,26 @@ async fn hosted_mcp_endpoint() {
     let (_, v) = rpc(call(5, "log", json!({"run": "x/y", "metrics": {"loss": 1.0}})), None).await;
     assert_eq!(v["result"]["isError"], true);
 }
+
+/// Review r14-03: a run is found by its exact id (its manifest and its own index entry), not by a
+/// substring filter over a listing: `t` is not answered with `t01`'s keys, and the lookups do not
+/// list the other runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runs_resolve_by_exact_id() {
+    let (url, _root, _) = serve("exact", true).await;
+    let s = Arc::new(Server::new(Box::new(RemoteStore::new(&url, None))));
+    ok(&s, "log", json!({"run": "g/t", "metrics": {"only_in_t": 1.0}, "step": 0})).await;
+    ok(&s, "log", json!({"run": "g/t01", "metrics": {"only_in_t01": 2.0}, "step": 0})).await;
+    let t = ok(&s, "read_metric", json!({"run": "g/t", "metric": "only_in_t"})).await;
+    assert!(t.contains("only_in_t") && !t.contains("only_in_t01"), "{t}");
+    let (t, e) = call(&s, "read_metric", json!({"run": "g/t", "metric": "only_in_t01"})).await;
+    assert!(e || t.contains("no metric") || t.contains("not found") || t.contains("does not"), "g/t has no such metric: {t}");
+    // the server side: ?id= is exact
+    let u = url.clone();
+    let body = tokio::task::spawn_blocking(move || modgrad_obs::net::request("GET", &format!("{u}/api/index?id=g/t"), None, None, "application/json", std::time::Duration::from_secs(10)).unwrap().json()).await.unwrap();
+    let ids: Vec<&str> = body["runs"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["g/t"], "{body}");
+    let u = url.clone();
+    let body = tokio::task::spawn_blocking(move || modgrad_obs::net::request("GET", &format!("{u}/api/index?id=g/"), None, None, "application/json", std::time::Duration::from_secs(10)).unwrap().json()).await.unwrap();
+    assert!(body["runs"].as_array().unwrap().is_empty(), "a prefix is not an id: {body}");
+}

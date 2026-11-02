@@ -1,13 +1,17 @@
 import { For, Show } from 'solid-js';
 import {
   board, undo, undoTop, applyPreset, resetDefault, exportBoard, importBoard, inspector, setInspector, focusId, titleOf, settings, setSetting,
-  shared, saveSharedAsMine, boardFilters, removeBoardFilter,
+  shared, saveSharedAsMine, boardFilters, removeBoardFilter, setVar, addVar, removeVar,
 } from '@/stores/board';
-import { openPopover, setPaletteOpen, railOpen, setRailOpen } from '@/stores/ui';
+import { S, runsVersion } from '@/stores/runs';
+import { varyingFields } from '@/logic/data';
+import { openPopover, setPaletteOpen, railOpen, setRailOpen, viewOnly, setViewOnly, simpleMode } from '@/stores/ui';
 import Panel, { CHIP_LABEL } from '@/components/Panel';
 import Rail from '@/components/Rail';
 import Inspector from '@/components/Inspector';
+import SummaryPanel from '@/components/SummaryPanel';
 import Anomalies, { anomaliesOpen, setAnomaliesOpen } from '@/components/Anomalies';
+import { RunsTable } from '@/components/ProjectBar';
 
 let fileInput!: HTMLInputElement;
 export const openImport = (): void => fileInput?.click();
@@ -51,7 +55,38 @@ export function BoardToolbar() {
       <button type="button" class="wideonly" classList={{ on: inspector() }} aria-pressed={inspector()} title="panel settings for the selected panel" aria-label="toggle the inspector" onClick={() => setInspector(!inspector())}>inspector</button>
       <button type="button" class="wideonly" classList={{ on: anomaliesOpen() }} aria-pressed={anomaliesOpen()} title="loss / grad-norm spikes and NaN/inf in the selected runs, with jump-to-step" aria-label="toggle the anomaly list" onClick={() => setAnomaliesOpen(!anomaliesOpen())}>anomalies</button>
       <span class="msg wideonly">{board.panels.length} panel{board.panels.length === 1 ? '' : 's'}</span>
+      <button type="button" class="vmode" title="view mode: the board as a dashboard, without the editing controls (share it with &mode=view in the link)" aria-label="switch to view mode" onClick={() => { setInspector(false); setViewOnly(true); }}>view</button>
     </div>
+  );
+}
+
+/** board variables: a config field each, narrowing every panel to one value (or all); usable in
+ *  view mode too, which is what makes a shared board a dashboard */
+export function VarsBar() {
+  const fields = () => { runsVersion(); return varyingFields(S.runs); };
+  const valuesOf = (f: string) => { runsVersion(); return [...new Set(S.runs.map((r) => (r.config || {})[f]).filter((v) => v !== undefined && v !== null).map(String))].sort((a, b) => (Number.isFinite(+a) && Number.isFinite(+b) ? +a - +b : a.localeCompare(b))); };
+  const free = () => fields().filter((f) => !(board.vars || []).some((v) => v.field === f));
+  const ro = () => viewOnly() || simpleMode();
+  return (
+    <Show when={(board.vars || []).length || (!ro() && free().length)}>
+      <div class="bvars" role="group" aria-label="board variables">
+        <For each={board.vars || []}>{(v) => (
+          <label class="bvar" title={`show only runs whose config ${v.field} is this value, on every panel`}>{v.field}
+            <select aria-label={`variable ${v.field}`} value={v.value ?? ''} onChange={(e) => setVar(v.field, e.currentTarget.value === '' ? null : e.currentTarget.value)}>
+              <option value="" selected={v.value === null}>all</option>
+              <For each={valuesOf(v.field)}>{(x) => <option value={x} selected={x === v.value}>{x}</option>}</For>
+            </select>
+            <Show when={!ro()}><button type="button" class="mini" title={`remove the variable ${v.field}`} aria-label={`remove variable ${v.field}`} onClick={() => removeVar(v.field)}>x</button></Show>
+          </label>
+        )}</For>
+        <Show when={!ro() && free().length}>
+          <select class="bvar-add" aria-label="add a board variable" title="add a variable: a config field every panel can be narrowed by" value="" onChange={(e) => { const f = e.currentTarget.value; e.currentTarget.value = ''; if (f) addVar(f); }}>
+            <option value="">+ variable</option>
+            <For each={free()}>{(f) => <option value={f}>{f}</option>}</For>
+          </select>
+        </Show>
+      </div>
+    </Show>
   );
 }
 
@@ -84,14 +119,26 @@ export function SharedBanner() {
 }
 
 export default function BoardView() {
+  // simple (a project board, advanced off): the runs table and the panels, read-only like view mode,
+  // no rail, toolbar or inspector; the switch is in the project header (components/ProjectBar)
+  const bare = () => viewOnly() || simpleMode();
   return (
-    <div class="bview" classList={{ 'rail-off': !railOpen(), 'insp-on': inspector() }} data-board-scope>
-      <Show when={railOpen()}><Rail onCollapse={() => setRailOpen(false)} /></Show>
+    <div class="bview" classList={{ 'rail-off': !railOpen() || bare(), 'insp-on': inspector() && !bare(), viewonly: bare(), simple: simpleMode() }} data-board-scope>
+      <Show when={railOpen() && !bare()}><Rail onCollapse={() => setRailOpen(false)} /></Show>
       <div class="bmain">
         <SharedBanner />
-        <BoardToolbar />
-        <BoardFilterLine />
+        <Show when={!simpleMode()}>
+          <Show when={!viewOnly()} fallback={
+            <div class="btool vbar"><button type="button" title="back to editing: panels, queries, the inspector" aria-label="switch to edit mode" onClick={() => setViewOnly(false)}>edit</button></div>
+          }>
+            <BoardToolbar />
+            <BoardFilterLine />
+          </Show>
+        </Show>
+        <Show when={simpleMode()}><RunsTable /></Show>
+        <VarsBar />
         <Anomalies />
+        <For each={board.summaries || []}>{(s) => <SummaryPanel spec={s} />}</For>
         <div class="bcanvas" data-canvas="board" aria-label="board">
           <For each={board.panels}>{(p) => (
             <Show when={focusId() !== p.id} fallback={<div class="bnew">"{titleOf(p)}" is open in the focus view</div>}>
@@ -101,7 +148,7 @@ export default function BoardView() {
           <div class="bnew">{board.panels.length ? 'drop series here for a new panel' : 'Drag series from the list onto this area to make a panel (or use their + buttons); drop more onto a panel to overlay them. Presets above build a whole board.'}</div>
         </div>
       </div>
-      <Show when={inspector()}><Inspector /></Show>
+      <Show when={inspector() && !bare()}><Inspector /></Show>
     </div>
   );
 }

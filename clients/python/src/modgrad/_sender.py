@@ -21,7 +21,7 @@ MAX_POST_ITEMS = 1000
 
 
 def say(msg: str) -> None:
-    if os.environ.get("MODGRAD_SILENT", "").lower() in ("1", "true", "yes"):
+    if any(os.environ.get(k, "").lower() in ("1", "true", "yes") for k in ("MODGRAD_SILENT", "WANDB_SILENT")):
         return
     try:
         print("modgrad: " + msg, file=sys.stderr, flush=True)

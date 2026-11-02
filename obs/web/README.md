@@ -37,7 +37,7 @@ modgrad-server opens at `/`), the JS/CSS bundle, the drop worker and both wasm m
 ## Addresses (URL hash)
 
 `#run=<id>`, `#project=<p>`, `#new` (anonymous project), `#board=<name>` (a board file from
-the MCP `make_board` tool: shown unsaved, with "save as my board"), `#view=samples|evals|cross|arrays|runs`,
+the MCP `make_board` tool: shown unsaved, with "save as my board"), `#view=samples|evals|cross|arrays|chase|runs`,
 `#panel=<id>` (focus view; the old `#panel-<id>` still works).
 
 ## Layout
@@ -73,3 +73,28 @@ stored in the board as `lineage`) place it after its ancestors with the query st
 stitched panels shade stages and show each run's own step on hover. The Runs view's "whole
 lineage" button opens one. The same example writes project `lc` (pretrain -> anneal -> two SFT
 branches -> RL) for trying it.
+
+## Chase replay
+
+`#view=chase`: a two-hop pointer lookup replayed per question (bench C27's `C27_DUMP` files). Pick
+run, kind and question; a tick x line grid of pointer attention with the hop-1, hop-2 and fed lines
+tagged and the visited (masked) lines hatched, a tick scrubber and play, the selected tick as bars,
+hop 2 @1 per kind and tick computed from the dump next to the result file's values, a failures list
+(questions whose top at a chosen tick is not hop 2), and a second kind side by side. Import:
+`MODGRAD_URL=<server> python3 benchmarks/obs_feed.py chase <dump.jsonl> [<run id>] [--result <result file>]`
+(modgrad repo); it posts `chase/<kind>/scores` [questions x ticks x lines] and `chase/<kind>/hops`
+[questions x 3] as tensor arrays and `chase.ks` (the tick of each row) as config.
+
+**Live** (the "live" button, or `?brain=<url>` in the page address, before the `#`): a trained
+brain runs in the page. Load a `.brain` file (file picker, drop, or URL) written by the bench with
+`C27_SAVE=<dir>` (`<dir>/<ARM>_seed<seed>.brain`); the C27 world and test set are regenerated from
+the seeds in its header, so question i is the bench's (and its `C27_DUMP`'s) question i. Pick a
+question and K, or edit it (any row's token, or swap two lines' names; a changed row keeps its
+noise), and the brain's loop (the bench's eval kind, e.g. C27f CHAINN `rl-name@1` with the visited
+mask) reruns: the same tick x line grid and bars as the replay, plus the selected tick's attention
+on every row (name / attr / attr / filler of each line). The module is
+`crates/modgrad-c27-wasm` (modgrad repo, not on this branch); build it into `obs/pkg` with
+`OUT_DIR=<this repo>/obs/pkg scripts/build_c27_wasm.sh` from a checkout that has it, then
+`npm run build`. Without it the dashboard still builds (it is found with `import.meta.glob`) and
+the live mode says how to build it. In the browser the scores match a native run to ~2e-7 (wasm's
+libm), picks identical; ~45 ms per 16-tick question.

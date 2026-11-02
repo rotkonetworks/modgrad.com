@@ -60,7 +60,34 @@ def request(method: str, url: str, body: Any = None, token: Optional[str] = None
     if data is not None:
         req.add_header("Content-Type", "application/json")
     if token:
-        req.add_header("Authorization", "Bearer " + token)
+        # unredirected: urllib copies ordinary headers onto a redirect, which
+        # would hand the token to whatever host the redirect names
+        req.add_unredirected_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return Resp(r.status, r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            b = e.read()
+        except Exception:
+            b = b""
+        return Resp(e.code, b)
+
+
+def put_file(server: str, run: str, name: str, path: str, token: Optional[str], timeout: float = 120.0) -> Resp:
+    """PUT a local file into a run's file store (`/api/v1/runs/<run>/files/<name>`)."""
+    import urllib.parse
+
+    url = server.rstrip("/") + "/api/v1/runs/" + urllib.parse.quote(run, safe="/") + "/files/" + urllib.parse.quote(name, safe="/")
+    with open(path, "rb") as f:
+        data = f.read()
+    req = urllib.request.Request(url, data=data, method="PUT")
+    req.add_header("User-Agent", USER_AGENT)
+    req.add_header("Content-Type", "application/octet-stream")
+    if token:
+        # unredirected: urllib copies ordinary headers onto a redirect, which
+        # would hand the token to whatever host the redirect names
+        req.add_unredirected_header("Authorization", "Bearer " + token)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return Resp(r.status, r.read())

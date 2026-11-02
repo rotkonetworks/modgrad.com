@@ -1,0 +1,75 @@
+[Unit]
+Description=modgrad obs app (app.modgrad.com)
+Documentation=https://modgrad.com
+After=network-online.target modgrad-idp-broker.service
+# sign-in with Hugging Face / GitHub needs the broker; the app starts without it (no such buttons until it answers)
+Wants=network-online.target modgrad-idp-broker.service
+
+[Service]
+Type=simple
+# A STATIC system user (review r20, R20-03), not DynamicUser: the identity broker serves exactly this
+# uid (--app-uids) and nftables.conf's output rules match it; a DynamicUser's uid is any of 61184-65519,
+# a range other DynamicUser services share. Create it once (README.md, "The app's user"):
+#   useradd --system --uid 989 --user-group --no-create-home --shell /usr/sbin/nologin modgrad-app
+User=modgrad-app
+Group=modgrad-app
+StateDirectory=modgrad
+StateDirectoryMode=0700
+ExecStart=/opt/modgrad/bin/modgrad-server \
+  --root /var/lib/modgrad \
+  --listen 127.0.0.1:8790 \
+  --static /opt/modgrad/web \
+  --public-url https://app.modgrad.com \
+  --mail log \
+  --ssh 0.0.0.0:2222 --ssh-host ssh.modgrad.com \
+  --mcp \
+  --idp-broker-socket /run/modgrad-idp-broker/sock --idp-broker-uid 990 \
+  --quota-account-mb 1024 --quota-any-account --quota-anon-mb 200 --quota-runs-per-project 100 \
+  --anon-retention-days 30 \
+  --min-free-gb 4
+Restart=on-failure
+RestartSec=2
+
+# resources: the server's own budgets are the per-tenant protection; this is the backstop
+MemoryMax=6G
+MemorySwapMax=0
+TasksMax=512
+LimitNOFILE=65536
+
+# least privilege (no capabilities, nothing writable but its state dir)
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+# AF_UNIX: the broker's socket (external sign-in, docs/design/obs-external-identity.md section 5). The app
+# connects to /run/modgrad-idp-broker/sock only if that socket answers from uid 990, the broker's.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# review r17 (R17-08): the app listens on 8790 (nginx) and 2222 (the SSH door) and binds nothing else
+SocketBindAllow=tcp:8790
+SocketBindAllow=tcp:2222
+SocketBindDeny=any
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

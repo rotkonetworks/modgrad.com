@@ -57,8 +57,16 @@ The main user of the write API is a coding agent that adds logging to a repo
 it has never seen. It cannot ask questions, and a failed call costs a whole
 loop iteration. The rules:
 
-1. **Self-describing.** `GET /api/v1` returns the full reference as text, and
-   the waiting panel's agent prompt points to it. An agent needs nothing else.
+1. **Self-describing, from the URL alone.** `GET /` without `Accept: text/html`
+   (curl's `*/*`, agents' fetchers) returns the one-screen quickstart, which is
+   also at `/llms.txt` and `/docs/quickstart.txt`, with the server's URL filled
+   in; browsers get the app, plus a `Link: </llms.txt>; rel="help"` header and a
+   text hint in the HTML. The quickstart covers token, the three ways in (wrap,
+   pipe via `/pipe.py`, code), finishing, verifying and where the CLI comes
+   from, and points to `GET /api/v1`, the full reference. `/skill.md` is a
+   Claude Code skill (`modgrad init --mcp claude` writes it). 404s point to
+   `/llms.txt` first. The waiting panel's agent prompt points to the quickstart.
+   The texts live in `modgrad_obs::onboard`, shared by server and CLI.
 2. **Errors teach.** Every error is `{"error", "example", "help", "message"}`:
    what was wrong, a corrected request, and both as one paragraph. A 404 on an
    unknown action lists the valid actions.

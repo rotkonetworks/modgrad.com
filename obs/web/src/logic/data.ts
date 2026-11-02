@@ -48,18 +48,19 @@ export function catalogText(runs: Run[], lineage: Record<string, Lineage> = {}):
     }
     for (const [k, v] of Object.entries(r.config || {})) if (v !== null && typeof v !== 'object' && !(l && (k === 'stage' ? !!l.stage : LINEAGE_KEYS.includes(k)))) out.push(`C\t${clean(k)}\t${clean(v)}`);
     for (const m of Object.keys(r.metrics || {})) out.push('M\t' + clean(m));
-    for (const [k, a] of Object.entries(r.arrays || {})) if ((a.n_steps || 0) >= 2) for (const s of STATS) out.push(`M\t${clean(k)}.${s}`);
+    for (const [k, a] of Object.entries(r.arrays || {})) if ((a.n_steps ?? 2) >= 2) for (const s of STATS) out.push(`M\t${clean(k)}.${s}`);
     if (r.n_samples) out.push('M\t' + SAMPLES_METRIC);
   }
   return out.join('\n');
 }
+/** `n` is NaN for a key of a run that has not been counted (`Run.partial`) */
 export interface Stream { run: string; metric: string; kind: 'metric' | 'array'; n: number; shape?: number[] }
 /** browsable streams: metrics, plus the mean of arrays logged over two or more steps */
 export function streamList(runs: Run[]): Stream[] {
   const out: Stream[] = [];
   for (const r of runs) {
-    for (const m of Object.keys(r.metrics || {})) out.push({ run: r.id, metric: m, kind: 'metric', n: r.metrics[m].n });
-    for (const [k, a] of Object.entries(r.arrays || {})) if ((a.n_steps || 0) >= 2) out.push({ run: r.id, metric: k + '.mean', kind: 'array', n: a.n_steps, shape: a.shape });
+    for (const m of Object.keys(r.metrics || {})) out.push({ run: r.id, metric: m, kind: 'metric', n: r.metrics[m].n ?? NaN });
+    for (const [k, a] of Object.entries(r.arrays || {})) if ((a.n_steps ?? 2) >= 2) out.push({ run: r.id, metric: k + '.mean', kind: 'array', n: a.n_steps ?? NaN, shape: a.shape });
   }
   return out;
 }

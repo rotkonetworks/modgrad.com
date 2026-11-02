@@ -51,6 +51,21 @@ fn split_url(url: &str) -> io::Result<(&str, &str, String)> {
     Ok((scheme, hostport, path))
 }
 
+thread_local! {
+    static FORWARDED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with every plain-HTTP request it makes on this thread carrying
+/// `X-Real-IP: <client>`: a server calling its own API on behalf of a client
+/// (the hosted MCP endpoint) so per-client limits see that client, not
+/// loopback.
+pub fn with_forwarded_for<T>(client: &str, f: impl FnOnce() -> T) -> T {
+    FORWARDED.with(|c| *c.borrow_mut() = Some(client.to_string()));
+    let out = f();
+    FORWARDED.with(|c| *c.borrow_mut() = None);
+    out
+}
+
 /// One request. `body` is sent as JSON (or text if `ctype` says so).
 pub fn request(method: &str, url: &str, token: Option<&str>, body: Option<&[u8]>, ctype: &str, timeout: Duration) -> io::Result<Resp> {
     let (scheme, hostport, path) = split_url(url)?;
@@ -85,6 +100,9 @@ fn http(method: &str, hostport: &str, path: &str, token: Option<&str>, body: Opt
     }
     if let Some(t) = token {
         req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+    }
+    if let Some(ip) = FORWARDED.with(|c| c.borrow().clone()).filter(|ip| ip.bytes().all(|b| b.is_ascii_hexdigit() || b".:/".contains(&b))) {
+        req.push_str(&format!("X-Real-IP: {ip}\r\n"));
     }
     req.push_str("\r\n");
     s.write_all(req.as_bytes())?;

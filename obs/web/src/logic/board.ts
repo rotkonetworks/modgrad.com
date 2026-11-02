@@ -2,10 +2,11 @@
 // (text, parsed in wasm) plus view state. Query edits go through the wasm parser so chips and text
 // always round-trip (crates/modgrad-obs-analysis/src/query.rs).
 import { A } from '@/lib/wasm';
-import type { Board, Chip, Lineage, Panel, PanelView, Parsed } from '@/logic/types';
+import type { Board, BoardVar, Chip, Lineage, Panel, PanelView, Parsed } from '@/logic/types';
+import { validSummaries } from '@/logic/summaries';
 
 export const BOARD_VERSION = 2;
-export const STAGE_KINDS = ['ema', 'by', 'agg', 'split', 'x', 'forecast', 'log', 'norm', 'baseline', 'align', 'show', 'heatmap', 'stitch'];
+export const STAGE_KINDS = ['ema', 'roll', 'diff', 'by', 'agg', 'split', 'x', 'forecast', 'log', 'norm', 'baseline', 'align', 'show', 'heatmap', 'stitch'];
 
 export const uid = (): string => 'p' + Math.random().toString(36).slice(2, 10).replace(/[^a-z0-9]/g, '0');
 export const quote = (s: unknown): string => '"' + String(s).replace(/"/g, '') + '"';
@@ -34,10 +35,19 @@ export function validBoard(j: unknown): Board {
     const v: PanelView = { ...defaultView(), ...pv };
     v.fc = { ...defaultView().fc, ...(pv.fc || {}) };
     v.hidden = Array.isArray(v.hidden) ? v.hidden.map(String) : [];
+    const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
+    v.ymin = num(pv.ymin); v.ymax = num(pv.ymax);
+    v.thresholds = Array.isArray(pv.thresholds)
+      ? pv.thresholds.filter((t) => t && num(t.value) !== null).slice(0, 8).map((t) => ({ value: t.value, label: String(t.label || '').slice(0, 40) }))
+      : [];
+    v.size = pv.size === 'wide' || pv.size === 'tall' ? pv.size : 'normal';
+    v.kind = pv.kind === 'stat' || pv.kind === 'table' ? pv.kind : 'graph';
     panels.push({ id: typeof p.id === 'string' && /^[A-Za-z0-9-]+$/.test(p.id) ? p.id : uid(), title: String(p.title || ''), q, view: v });
   }
   const lineage = validLineage((j as { lineage?: unknown }).lineage);
-  return Object.keys(lineage).length ? { version: BOARD_VERSION, panels, lineage } : { version: BOARD_VERSION, panels };
+  const summaries = validSummaries((j as { summaries?: unknown }).summaries);
+  const vars = validVars((j as { vars?: unknown }).vars);
+  return { version: BOARD_VERSION, panels, ...(Object.keys(lineage).length ? { lineage } : {}), ...(summaries.length ? { summaries } : {}), ...(vars.length ? { vars } : {}) };
 }
 /** {run id: {parent, step?, stage?}}; anything else is dropped */
 export function validLineage(j: unknown): Record<string, Lineage> {
@@ -66,7 +76,21 @@ function legacyQuery(p: LegacyPanel): string {
   if (q && p.norm) q += ` | norm ${p.norm}`;
   return q;
 }
-export const serialize = (board: Board): string => JSON.stringify({ version: BOARD_VERSION, panels: board.panels, ...(board.lineage && Object.keys(board.lineage).length ? { lineage: board.lineage } : {}) }, null, 1);
+export const serialize = (board: Board): string => JSON.stringify({ version: BOARD_VERSION, panels: board.panels, ...(board.lineage && Object.keys(board.lineage).length ? { lineage: board.lineage } : {}), ...(board.summaries && board.summaries.length ? { summaries: board.summaries } : {}), ...(board.vars && board.vars.length ? { vars: board.vars } : {}) }, null, 1);
+/** [{field, value}]: unique fields, at most 8; anything else is dropped */
+export function validVars(j: unknown): BoardVar[] {
+  if (!Array.isArray(j)) return [];
+  const out: BoardVar[] = [];
+  for (const v of j as { field?: unknown; value?: unknown }[]) {
+    if (!v || typeof v.field !== 'string' || !v.field.trim() || out.some((o) => o.field === v.field) || out.length >= 8) continue;
+    out.push({ field: v.field.slice(0, 128), value: v.value === null || v.value === undefined ? null : String(v.value).slice(0, 256) });
+  }
+  return out;
+}
+/** does a run pass every board variable? (a run without the field passes only "all") */
+export function passesVars(config: Record<string, unknown> | undefined, vars: BoardVar[]): boolean {
+  return vars.every((v) => v.value === null || String((config || {})[v.field]) === v.value);
+}
 /** the stitched loss of a run's whole lineage (Runs view, "whole lineage") */
 export const lineageQuery = (metric: string, runId: string): string => `${metric}{run=${quote(runId)}} | stitch`;
 /** stage names offered when setting a parent in the browser */

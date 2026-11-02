@@ -93,7 +93,7 @@ export function mockLayers(flagStr: string): { transport: Transport; webauthn: W
       return ok({});
     }
     if (method === 'POST' && path === 'me/tokens') {
-      const tk: Token = { id: id('tok'), project: String(body.project), label: String(body.label || ''), created: now(), expires: body.expires_days ? now() + 86400 * Number(body.expires_days) : null, last_used: null };
+      const tk: Token = { id: id('tok'), project: String(body.project), label: String(body.label || ''), created: now(), expires: body.expires_days ? now() + 86400 * Number(body.expires_days) : null, last_used: null, spend: body.spend === true };
       m.tokens.push(tk); return ok({ id: tk.id, token: 'obsp_' + bufToB64url(rnd(24)) }, 201);
     }
     if (method === 'DELETE' && seg[1] === 'tokens') { m.tokens = m.tokens.filter((x) => x.id !== decodeURIComponent(seg[2])); return ok(null, 204); }

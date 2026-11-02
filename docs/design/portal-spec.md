@@ -48,6 +48,7 @@ new credential while already signed in LINKS it to the current account.
 - `POST   /api/v1/me/projects { name, visibility? }` → 201 | 409 `name_taken` | 400 `bad_name`
 - `PATCH  /api/v1/me/projects/:name { visibility }`
 - `POST   /api/v1/me/claim { project, token }` → an `anon-*` project whose project token you hold becomes yours (no expiry, keeps its name).
+- `POST   /api/v1/claim/peek { token }` → `{ project, claimed }`: the `anon-*` project an `obsc_…` claim token or a project token claims (no session; 404 `not_found` for anything else). `GET /api/v1/claim/<obsc_…>` (the printed claim link) answers a browser with 303 to the app's `/claim#<obsc_…>`.
 - `POST   /api/v1/me/tokens { project, label, expires_days? }` → `{ id, token }` shown ONCE (`obsp_…`)
 - `DELETE /api/v1/me/tokens/:id`
 - `POST   /api/v1/me/creds/ssh { public_key: "ssh-ed25519 AAAA… comment" }` → links (fingerprint must match `ssh.rs::fingerprint`)

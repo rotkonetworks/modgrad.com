@@ -2,16 +2,21 @@
 // changes. Rows are appended to the cached series of that run only, so only the panels reading it
 // re-evaluate. Also: #new (anonymous project), the waiting panel, and the per-run live badges.
 import { createSignal } from 'solid-js';
-import { LiveClient, type HelloEv, type RowsEv, type RunEv, type SummaryEv, type EventsEv, type SamplesEv, type Row } from '@/logic/liveClient';
+import { LiveClient, type HelloEv, type RowsEv, type CommittedEv, type RunEv, type SummaryEv, type EventsEv, type SamplesEv, type Row } from '@/logic/liveClient';
 import { ssGet, ssSet } from '@/lib/storage';
 import { hash, setHash } from '@/lib/hash';
 import { ago } from '@/lib/fmt';
-import { DATA, dataURL } from '@/lib/base';
+import { DATA, dataURL, serverURL } from '@/lib/base';
+import { fetchEntry } from '@/logic/catalogue';
+import type { Run } from '@/logic/types';
 import { S, appendRows, upsertRuns, reloadIndex, indexURL, touchRuns, runsVersion, invalidateEvents, bumpRun, setSelection, changed } from '@/stores/runs';
 import { appendSamples } from '@/stores/samples';
+import { readerCommitted, readerRefresh, readerUsable } from '@/logic/runReader';
 
 const tokenKey = (p: string) => 'obs-anon-token:' + p;
 export const recallToken = (project: string): string | null => ssGet(tokenKey(project));
+/** when an anonymous project made in this tab expires (unix seconds), if the server said */
+export const recallExpiry = (project: string): number | null => { const v = Number(ssGet('obs-anon-expires:' + project)); return Number.isFinite(v) && v > 0 ? v : null; };
 
 /** #new: create an anonymous project and turn the URL into its board */
 export async function prepareLive(): Promise<void> {
@@ -19,8 +24,9 @@ export async function prepareLive(): Promise<void> {
   try {
     const r = await fetch(dataURL('api/v1/projects'), { method: 'POST' });
     if (!r.ok) return;
-    const j = await r.json() as { project: string; token: string };
+    const j = await r.json() as { project: string; token: string; expires_unix?: number | null };
     ssSet(tokenKey(j.project), j.token);
+    if (j.expires_unix) ssSet('obs-anon-expires:' + j.project, String(j.expires_unix));
     setHash({ project: j.project, run: null });
   } catch { /* static mode or server away */ }
 }
@@ -54,7 +60,7 @@ export function liveBadge(id: string): { text: string; on: boolean; title: strin
 let client: LiveClient | null = null;
 export function attachLive(): LiveClient {
   const t = hash();
-  const opts = t.run && t.run.startsWith('anon-') ? { runs: [t.run] } : t.project ? { project: t.project } : {};
+  const opts = { manifests: () => S.catalogue === 'manifests' && readerUsable(), ...(t.run && t.run.startsWith('anon-') ? { runs: [t.run] } : t.project ? { project: t.project } : {}) };
   const c = client = new LiveClient({ ...opts, base: DATA });
   setStatus('live: connecting');
   setInterval(() => setTick(Date.now() / 1000), 1000);
@@ -76,13 +82,21 @@ export function attachLive(): LiveClient {
     for (const r of S.runs) if (!r.finished && !r.local) c.watch(r.id, r.last_step ?? -1); // dropped runs live only in this browser
     touchRuns();
   });
-  c.addEventListener('run', (e) => {
-    const d = (e as CustomEvent).detail as RunEv, entry = d.entry;
-    if (!entry || !entry.id) { reloadIndex(indexURL(hash().project, hash().run)); return; }
+  // a new run, or one whose config changed. With a manifest catalogue the entry is the run's manifest
+  // (the stream's own entry is the server's parsed one); counts the manifest lacks stay as they are
+  const applyEntry = (d: RunEv, entry: Run) => {
     updated.set(d.run, d.unix);
     const known = S.byId.get(entry.id);
     if (wanted(entry.id) && !entry.config.synthetic) setSelection((s) => { s.add(entry.id); });
-    if (known) {
+    if (known && entry.partial) {
+      // metadata and facts; the counted fields (rows, keys, arrays, events) are the worker's
+      const { metrics: _m, arrays: _a, n_rows: _n, last_step: _s, last_t: _t, n_events: _e, skipped_lines: _k, partial: _p, n_samples, ...meta } = entry;
+      Object.assign(known, meta);
+      if ((n_samples || 0) > (known.n_samples || 0)) known.n_samples = n_samples;
+      for (const k of Object.keys(entry.metrics)) if (!known.metrics[k]) known.metrics[k] = known.partial ? {} : { n: 0 };
+      for (const k of Object.keys(entry.arrays)) if (!known.arrays[k]) known.arrays[k] = known.partial ? {} : { kind: '', shape: [], n_steps: 0 };
+      changed({ added: [], updated: [] });
+    } else if (known) {
       // a re-sent entry (config changed, arrays landed): take its metadata; row counts and
       // series stay with the `rows` events so nothing is counted twice
       const { metrics: _m, n_rows: _n, last_step, last_t: _t, ...meta } = entry;
@@ -92,11 +106,23 @@ export function attachLive(): LiveClient {
     }
     else upsertRuns([entry], { select: wanted(entry.id) });
     c.watch(entry.id, entry.last_step ?? -1);
+  };
+  c.addEventListener('run', (e) => {
+    const d = (e as CustomEvent).detail as RunEv, entry = d.entry;
+    if (S.catalogue === 'manifests' && d.run && readerUsable()) {
+      fetchEntry(serverURL() + '/', d.run, (u) => fetch(u, { cache: 'no-store' })).then(
+        (en) => { if (en) applyEntry(d, en); else if (entry && entry.id) applyEntry(d, entry); else reloadIndex(indexURL(hash().project, hash().run)); },
+        () => { if (entry && entry.id) applyEntry(d, entry); else reloadIndex(indexURL(hash().project, hash().run)); });
+      return;
+    }
+    if (!entry || !entry.id) { reloadIndex(indexURL(hash().project, hash().run)); return; }
+    applyEntry(d, entry);
   });
   c.addEventListener('rows', (e) => {
     const { run, rows, unix } = (e as CustomEvent).detail as RowsEv;
     if (!S.byId.has(run)) return; // its `run` event (or the next resync) brings it in
     updated.set(run, unix);
+    if (c.mode === 'poll') readerRefresh(run); // no `committed` events over polling: look at the manifest
     const q = pending.get(run); if (q) q.push(...rows); else pending.set(run, rows.slice());
     if (!timer) timer = setTimeout(flush, 500);
   });
@@ -122,7 +148,14 @@ export function attachLive(): LiveClient {
     if (r.finished) c.unwatch(r.id);
     touchRuns(); bumpRun(r.id);
   });
-  c.addEventListener('resync', () => { reloadIndex(indexURL(hash().project, hash().run)); });
+  // offsets only: the run worker fetches the new byte range itself (a run it has not opened is ignored)
+  c.addEventListener('committed', (e) => {
+    const d = (e as CustomEvent).detail as CommittedEv;
+    updated.set(d.run, d.unix);
+    readerCommitted(d.run, d.stream, d.committed, d.finished);
+  });
+  c.addEventListener('resync', () => {
+    for (const r of S.runs) readerRefresh(r.id); reloadIndex(indexURL(hash().project, hash().run)); });
   c.start();
   return c;
 }

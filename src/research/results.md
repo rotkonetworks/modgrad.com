@@ -15,6 +15,8 @@ is not published yet.
 
 | date | test | question | verdict |
 |---|---|---|---|
+| 2026-11-02 | T-sink | Is the chess CTM's sink coordinate an artifact a normalisation removes? | **NO** |
+| 2026-11-02 | SM | Do ticks pay in memory laid out on a 2D sheet? | **INCONCLUSIVE** (untested: no arm learned the training task) |
 | 2026-11-01 | M3d | Is the CTM as good a memory key as an MLP? | **NO** (claim 1) |
 | 2026-11-01 | T-offramp | Do new facts land on units that already know the entity? | **INCONCLUSIVE** |
 | 2026-11-01 | T-growth2 | Do neurons grow toward related inputs? (longer run) | **NO** |
@@ -81,6 +83,21 @@ comparison. The SDK README's 21×21 maze result favouring an 8-region graph pred
 the fixes for two training bugs; see [known issues](/docs/sdk#known-issues-in-the-published-code).
 
 ## Ticks
+
+**SM, spatial memory (2026-11-02): INCONCLUSIVE, and the idea is untested.** Can
+ticks pay in memory if the memory has geography? Each episode writes 24 facts onto a
+2D sheet so that linked facts sit side by side, and a spatial CTM follows a chain of
+links cell by cell, as the maze CTM spreads along a path. Bar: beat a flat reader by
+10 points at 3 hops (never trained) in every seed, and gain 5 points from 6 to 24
+ticks. Result: +7.2, +7.4 and +9.4 points over the flat reader, and fewer points with
+more ticks (−10.7, −5.0, −1.1), so INCONCLUSIVE by the rule. But no arm learned the
+1-2 hop training task (training accuracy 0.22 to 0.40), so the hypothesis was not
+tested, and more ticks lowered accuracy in every spatial arm. Two changes to the
+link predictor (its learning rate and the form of its score) were made after a
+failed sanity run and before the real one; they are recorded with the result.
+The design departed from the maze recipe it was meant to copy: it read only the
+last tick, and it made the model count hop pulses. A corrected test (SM2) is
+pre-registered and on hold until our reproductions of the CTM and CMM papers pass.
 
 **E2, more ticks in behaviour cloning (2026-10-31): NO.** A CTM learns chess moves
 from a greedy one-ply teacher, 3 seeds. Read at tick 8 it matches the teacher more
@@ -161,10 +178,20 @@ cap) and is reported as the registered secondary.
 
 ## How networks grow
 
-Two tests of an outside hypothesis (N. Cammarata, *Neural Networks Are Already
-Clean*, Goodfire 2026): a neuron grows outward from what it already responds to.
-The research note [Is a recurrent network already clean?](/research/already-clean)
+Three tests of claims from an outside hypothesis (N. Cammarata, *Neural Networks Are
+Already Clean*, Goodfire 2026): two of whether a neuron grows outward from what it
+already responds to, and one of whether the chess CTM's sink coordinate is an
+artifact. The research note [Is a recurrent network already clean?](/research/already-clean)
 reads these together with M-cmp2, M3c, M3d and T-offramp, with figures.
+
+**T-sink (2026-11-02): NO.** In the chess CTM of T-growth2, one coordinate of the
+state carries a large share of its squared activity. Is it an artifact that a
+normalisation removes? The arm adds a parameter-free LayerNorm on the CTM state,
+with the T-growth2 runs as the baseline. NO if the sink is at least as large as the
+baseline's in 2 or more seeds, or above 30% in any. Result: the sink grew in all 3 seeds (**19.5 / 10.7 / 15.5% →
+27.0 / 15.6 / 28.8%**); in seed 0 it is the same neuron, n23, still a game-phase
+unit. Move match held, and rose slightly (+0.7 to +0.8 points); the share of neurons
+passing the growth test did not change (±0.8 points).
 
 **T-growth (2026-11-01): NO.** During chess behaviour cloning, for each of 128
 neurons, are the new members of its top-64 inputs closer to its old ones than a

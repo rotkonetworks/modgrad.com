@@ -47,13 +47,16 @@ Most recent verdicts are NO, and we publish those too.
   trained with, the 11×11 maze CTM solves more of the larger mazes (21×21: 72.9% at
   40 ticks, 96.3% at 160, the most we tested). Elsewhere mostly no: eight ticks did not beat one at
   behaviour cloning a chess teacher, and extra ticks rarely paid in the two-hop
-  recall tests.
+  recall tests. A first test of memory laid out on a 2D sheet, so that a CTM could
+  follow links cell by cell as it does on a maze, did not learn its training task,
+  so it said nothing either way; a corrected test is pre-registered.
 - **Memory.** On recalling chess games from positions, a learned contrastive key
   beats raw-board and random-code stores on distant cues (by +0.20 to +0.27 over a
   random-code store with the same anchors). A CTM as that key beats designed codes
   but not a plain MLP.
 - **How networks grow.** Two tests of whether a neuron's new top inputs are close to
-  its old ones both came out NO. The note
+  its old ones both came out NO. A normalisation meant to remove the chess CTM's sink
+  coordinate made it larger instead (NO): the sink is a real unit. The note
   [Is a recurrent network already clean?](/research/already-clean) puts these and the
   other tests of the same outside hypothesis side by side, with figures.
 

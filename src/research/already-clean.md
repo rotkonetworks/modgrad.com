@@ -2,7 +2,7 @@
 title: Is a recurrent network already clean?
 section: Research
 order: 15
-description: Pre-registered tests of a working hypothesis. We took the claims of "Neural Networks Are Already Clean" (Cammarata, Goodfire 2026) to small recurrent models and wrote down the bar before each run. One test passed, one is inconclusive, four came out NO.
+description: Pre-registered tests of a working hypothesis. We took the claims of "Neural Networks Are Already Clean" (Cammarata, Goodfire 2026) to small recurrent models and wrote down the bar before each run. One test passed, one is inconclusive, five came out NO.
 ---
 
 # Is a recurrent network already clean?
@@ -23,12 +23,14 @@ wrong we pre-registered a test: the question, the measure, the bar for YES and f
 NO, and our prediction, all committed before the run. This page reports what came
 out, as recorded.
 
-**In short.** Six tests. One passed: a memory key learned for its readers beats
+**In short.** Seven tests. One passed: a memory key learned for its readers beats
 designed ones (M3c). One is inconclusive: new facts land on units that already respond
-to the entity, but a made-up name does the same (T-offramp). Four came out NO. One of
+to the entity, but a made-up name does the same (T-offramp). Five came out NO. One of
 those moved 51 points in the essay's direction but missed its bar: a shared encoder,
-with the freed budget spent on a wider core, mostly repairs a broken maze model (M-cmp2). The CTM as a memory key fell short of a
-plain MLP (M3d). And in two training runs, neurons did not measurably grow outward from
+with the freed budget spent on a wider core, mostly repairs a broken maze model (M-cmp2).
+A normalisation change meant to remove the chess CTM's sink coordinate made it larger
+in every seed (T-sink): the sink is a real unit, not an artifact of the architecture.
+The CTM as a memory key fell short of a plain MLP (M3d). And in two training runs, neurons did not measurably grow outward from
 what they already respond to (T-growth, T-growth2); what locality we found follows the
 phase of the game.
 
@@ -45,7 +47,7 @@ We distilled the essay into seven claims. Four of them led to tests here:
 
 | claim (our paraphrase) | test | verdict |
 |---|---|---|
-| Architecture and tools decide what looks messy | M-cmp2 | **NO**, right direction |
+| Architecture and tools decide what looks messy | M-cmp2, T-sink | **NO** (right direction), **NO** |
 | Useful groupings are grown for the readers that use them | M3c | **YES** |
 | …and a CTM can be the thing that grows them | M3d | **NO** |
 | A neuron grows outward from what it already does (recursive generalization) | T-growth, T-growth2 | **NO**, **NO** |
@@ -97,6 +99,10 @@ separate the two changes. That is the essay's direction. It is
 not the essay's size: one small core still has to carry a whole route, and its 87.5%
 per-move accuracy compounds over a walk. The NO is for this encoder at this
 budget.
+
+The same claim has a second test, of the opposite kind: T-sink asked whether a
+normalisation change removes the chess CTM's sink coordinate. It did not; see
+[Microscope hygiene](#microscope-hygiene).
 
 ## Keys are grown, not designed
 
@@ -263,6 +269,13 @@ neuron 23's top inputs drift to the opening over training. So the check has to b
 not just applied: dropping the sink from every view as an artifact would hide a real
 unit.
 
+We then tested it (T-sink, pre-registered): a parameter-free LayerNorm on the CTM
+state, which makes one dominant coordinate costly, *raised* the sink in all three
+seeds (19.5 / 10.7 / 15.5% → 27.0 / 15.6 / 28.8%). In seed 0 it is still neuron 23
+and still a phase unit; move match rose slightly (+0.7 to +0.8 points); the share of
+neurons passing the growth test did not move (within ±0.8 points). For this unit, the
+architecture does not decide what looks messy.
+
 **Gate sign regimes.** Each neuron's neuron-level model ends in a gate, `v · sigmoid(g)`. We split each
 neuron's readings by the sign of the gate's input and of the value. The essay's
 double-negative regime is a SwiGLU effect: there the gate's activation can be negative,
@@ -297,7 +310,7 @@ Superposition stays on our list as the last explanation, not the first.
 ## Sources and data
 
 Each test's pre-registration and result are in the SDK's design notes:
-`docs/design/grown-not-designed.md` (M-cmp2, T-growth, T-growth2, T-offramp),
+`docs/design/grown-not-designed.md` (M-cmp2, T-growth, T-growth2, T-offramp, T-sink),
 `docs/design/carlsen-test.md` §11 to §14 (M3c, M3d) and
 `docs/design/maze-flat-vs-spatial.md` (M-cmp). The dated summary is on the
 [results](/research/results) page. The code is not published yet.

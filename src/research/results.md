@@ -97,7 +97,7 @@ link predictor (its learning rate and the form of its score) were made after a
 failed sanity run and before the real one; they are recorded with the result.
 The design departed from the maze recipe it was meant to copy: it read only the
 last tick, and it made the model count hop pulses. A corrected test (SM2) is
-pre-registered and on hold until our reproductions of the CTM and CMM papers pass.
+pre-registered and on hold until our reproductions of the Continuous Thought Machine and Continuous Memory Machine papers pass.
 
 **E2, more ticks in behaviour cloning (2026-10-31): NO.** A CTM learns chess moves
 from a greedy one-ply teacher, 3 seeds. Read at tick 8 it matches the teacher more

@@ -17,7 +17,7 @@ export const hero = {
 // Three results, each with the demo or research note that shows it.
 export const evidence = {
   id: "evidence",
-  h2: "What works today.",
+  h2: "What we have measured.",
   cards: [
     {
       tag: "reasoning",

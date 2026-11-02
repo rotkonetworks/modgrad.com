@@ -79,6 +79,8 @@ function render(body: string): { html: string; toc: TocItem[] } {
     toc.push({ level: Number(lvl), text, id });
     return `<h${lvl} id="${id}">${inner}</h${lvl}>`;
   });
+  // Wide tables scroll sideways inside their own box on narrow screens (the page body does not scroll).
+  html = html.replace(/<table>/g, '<div class="table-scroll"><table>').replace(/<\/table>/g, "</table></div>");
   return { html, toc };
 }
 

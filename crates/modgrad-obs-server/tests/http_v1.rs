@@ -434,6 +434,13 @@ async fn a_cold_client_is_led_to_the_quickstart() {
     let (_, h, skill) = get_with(&app, "/skill.md", &[]).await;
     assert!(h["content-type"].to_str().unwrap().starts_with("text/markdown"));
     assert!(skill.starts_with("---\nname: modgrad\n") && skill.contains("http://obs.test/pipe.py"));
+    let (_, h, mcp) = get_with(&app, "/skills/mcp.md", &[]).await;
+    assert!(h["content-type"].to_str().unwrap().starts_with("text/markdown"));
+    assert!(mcp.starts_with("---\nname: modgrad-mcp\n") && mcp.contains("http://obs.test/mcp") && !mcp.contains("{base}"), "{mcp}");
+    // every tool the server lists is named in the skill
+    for t in ["list_runs", "summarize", "read_metric", "compare", "make_board", "log", "ingest_log"] {
+        assert!(mcp.contains(&format!("`{t}`")), "skill misses {t}");
+    }
     let (_, _, pipe) = get_with(&app, "/pipe.py", &[]).await;
     assert!(pipe.contains(r#"os.environ.get("MODGRAD_URL", "http://obs.test")"#));
     // a 404 points at the quickstart first

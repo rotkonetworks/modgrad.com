@@ -9,6 +9,8 @@
 pub const QUICKSTART: &str = include_str!("onboard/quickstart.txt");
 /// A Claude Code `SKILL.md`: add modgrad logging to any repo.
 pub const SKILL_MD: &str = include_str!("onboard/skill.md");
+/// A Claude Code skill for using the MCP tools well (`/skills/mcp.md`).
+pub const MCP_SKILL_MD: &str = include_str!("onboard/mcp_skill.md");
 /// `python -u train.py 2>&1 | python3 modgrad_pipe.py <run>`: tees stdout,
 /// posts lines to `.../text` in batches, finishes the run at EOF.
 pub const PIPE_PY: &str = include_str!("onboard/pipe.py");

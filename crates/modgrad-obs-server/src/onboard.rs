@@ -11,7 +11,7 @@ use axum::extract::State as AxState;
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use modgrad_obs::onboard::{PIPE_PY, SKILL_MD, render};
+use modgrad_obs::onboard::{MCP_SKILL_MD, PIPE_PY, SKILL_MD, render};
 
 const TEXT: &str = "text/plain; charset=utf-8";
 
@@ -44,6 +44,10 @@ async fn llms(AxState(st): AxState<AppState>, h: HeaderMap) -> Response {
 
 async fn skill(AxState(st): AxState<AppState>, h: HeaderMap) -> Response {
     ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], render(SKILL_MD, &st.base_url(&h))).into_response()
+}
+
+async fn mcp_skill(AxState(st): AxState<AppState>, h: HeaderMap) -> Response {
+    ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], render(MCP_SKILL_MD, &st.base_url(&h))).into_response()
 }
 
 async fn pipe(AxState(st): AxState<AppState>, h: HeaderMap) -> Response {
@@ -82,7 +86,7 @@ nav a{{margin-right:16px}}
 <body><main>
 <h1>modgrad quickstart</h1>
 <p>Send training metrics from any script to this server and watch them live. The same text is at <a href="{b}/llms.txt">{b}/llms.txt</a> for coding agents.</p>
-<nav><a href="{b}/">Dashboard</a><a href="{b}/#new">New project</a><a href="{b}/api/v1">API reference</a><a href="{b}/skill.md">Agent skill</a><a href="{b}/pipe.py">pipe.py</a></nav>
+<nav><a href="{b}/">Dashboard</a><a href="{b}/#new">New project</a><a href="{b}/api/v1">API reference</a><a href="{b}/skill.md">Agent skill</a><a href="{b}/skills/mcp.md">MCP skill</a><a href="{b}/pipe.py">pipe.py</a></nav>
 <pre>{body}</pre>
 </main></body></html>
 "#
@@ -99,5 +103,6 @@ pub fn routes() -> Router<AppState> {
         .route("/docs", get(docs))
         .route("/docs/", get(docs))
         .route("/skill.md", get(skill))
+        .route("/skills/mcp.md", get(mcp_skill))
         .route("/pipe.py", get(pipe))
 }

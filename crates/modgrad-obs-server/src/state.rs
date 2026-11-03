@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::{Ready, ready};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tokio::sync::watch;
 
@@ -180,6 +181,20 @@ pub fn valid_run_name(name: &str) -> bool {
         && segs.iter().all(|s| !s.is_empty() && *s != "." && *s != ".." && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)))
 }
 
+/// Whether client hostnames are stored with runs (`modgrad-server --keep-hostnames`).
+/// Off by default: a hosted server publishes boards, and the name of the machine a run
+/// came from is personal data the user did not choose to share.
+static KEEP_HOSTNAMES: AtomicBool = AtomicBool::new(false);
+
+/// Set once at startup from `--keep-hostnames`.
+pub fn set_keep_hostnames(on: bool) {
+    KEEP_HOSTNAMES.store(on, Ordering::Relaxed);
+}
+
+pub fn keep_hostnames() -> bool {
+    KEEP_HOSTNAMES.load(Ordering::Relaxed)
+}
+
 impl State {
     /// Open (or create) a store at `root`, reopening every existing run
     /// under `root/runs` (torn tails are repaired). Returns the writer and
@@ -253,12 +268,15 @@ impl State {
                     let mut meta = Meta::detect();
                     meta.project = project;
                     meta.git = None; // the server's checkout says nothing about the client
+                    meta.hostname = None; // nor its machine name; the client's is kept only with --keep-hostnames
                     if let Some(Value::Object(mut c)) = client {
                         if let Some(g) = c.remove("git") {
                             meta.git = g.as_str().map(String::from);
                         }
                         if let Some(h) = c.remove("hostname").and_then(|h| h.as_str().map(String::from)) {
-                            meta.hostname = Some(h);
+                            if keep_hostnames() {
+                                meta.hostname = Some(h);
+                            }
                         }
                         if !c.is_empty() {
                             meta.extra = Some(Value::Object(c));

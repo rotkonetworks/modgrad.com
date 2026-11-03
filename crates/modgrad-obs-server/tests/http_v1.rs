@@ -151,7 +151,8 @@ async fn explicit_create_mints_a_run_token() {
     let (c, v) = send(&app, "POST", "/api/v1/runs", Some(&rt), r#"{"name": "p/a"}"#).await;
     assert_eq!((c, v["created"].clone(), v.get("token").is_none()), (StatusCode::OK, json!(false), true));
     let (_, cfg) = send(&app, "GET", "/api/v1/runs/p/a/config", None, "").await;
-    assert_eq!((cfg["config"]["lr"].clone(), cfg["meta"]["git"].clone(), cfg["meta"]["hostname"].clone()), (json!(0.1), json!("abc123"), json!("box")));
+    // hostnames are not stored unless the server runs with --keep-hostnames (and never the server's own)
+    assert_eq!((cfg["config"]["lr"].clone(), cfg["meta"]["git"].clone(), cfg["meta"]["hostname"].clone()), (json!(0.1), json!("abc123"), Value::Null));
     // envelope: config merge, events, summary, finish
     let (c, v) = send(&app, "POST", "/api/v1/runs/p/a/log", Some(&rt), r#"{"rows": [{"x": 2}], "events": ["ckpt"], "config": {"bs": 8}, "finish": {"exit_code": 0}}"#).await;
     assert_eq!(c, StatusCode::OK, "{v}");

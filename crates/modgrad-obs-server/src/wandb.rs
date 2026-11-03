@@ -29,7 +29,7 @@ use crate::files::{clean_path, signed_url};
 use crate::http::{ApiError, AppState};
 use crate::ingest::IngestRequest;
 use crate::read::{ReadRequest, ReadResponse};
-use crate::state::{AUTO_STEP, Record};
+use crate::state::{AUTO_STEP, Record, keep_hostnames};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State as AxState};
@@ -597,7 +597,7 @@ async fn upsert_bucket(st: &AppState, c: &Caller, v: &Value) -> R<Value> {
     }
     if !exists(st, &id) {
         patch.insert("source".into(), json!("wandb"));
-        if let Some(h) = str_var(v, "host") {
+        if let Some(h) = str_var(v, "host").filter(|_| keep_hostnames()) {
             patch.insert("hostname".into(), json!(h));
         }
         if let Some(g) = str_var(v, "commit") {

@@ -105,7 +105,8 @@ async fn upsert_bucket_creates_and_updates_the_run() {
     let e = &cfg["meta"]["extra"];
     assert_eq!((e["display_name"].as_str(), e["group"].as_str(), e["notes"].as_str(), e["job_type"].as_str()), (Some("nice name"), Some("grp"), Some("first try"), Some("train")));
     assert_eq!(e["tags"], json!(["a", "b"]));
-    assert_eq!(cfg["meta"]["hostname"], "box");
+    // the SDK sends the machine name ("host"); it is not stored without --keep-hostnames
+    assert!(cfg["meta"].get("hostname").map_or(true, Value::is_null), "hostname kept: {}", cfg["meta"]);
     // the SDK's later upserts carry nulls (and the echoed entity): nothing is clobbered
     upsert(&a, "abc123", json!({ "displayName": null, "groupName": null, "notes": null, "jobType": null, "tags": null, "entity": "p",
         "config": r#"{"lr":{"value":0.2},"_wandb":{"value":{"e":{}}}}"# })).await;

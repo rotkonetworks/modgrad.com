@@ -87,6 +87,8 @@ const USAGE: &str = "usage:
   (hourly; default: never). --retention-dry-run logs what would be deleted, deletes nothing.
 --trust-proxy: peers (besides loopback) whose X-Real-IP / X-Forwarded-For give the client
   address for per-client limits, e.g. the container network a reverse proxy runs on.
+--keep-hostnames stores the client machine name sent with a run (wandb's host, the v1 meta.hostname).
+  Off by default: boards can be public, and a machine name is the user's, not ours to publish.
 --public-url is the sign-in origin (cookies, zafu, passkeys); default: the request's Host.
   A path in it is a reverse-proxy mount (https://host/app); none means the server owns the origin.
 --ssh-host: the host[:port] the sign-in page prints for `ssh … login` (port default 22).
@@ -102,7 +104,7 @@ const VALUED: &[&str] = &[
     "--root", "--listen", "--static", "--anon-expiry-days", "--quota-account-mb", "--quota-anon-mb", "--quota-runs-per-project", "--anon-retention-days", "--min-free-gb", "--trust-proxy", "--h3", "--tls-cert", "--tls-key", "--h3-advertise",
     "--ssh", "--ssh-idle", "--ssh-max-conns", "--ssh-max-per-key", "--ssh-host", "--public-url", "--mail", "--mail-from", "--idp-broker-socket", "--idp-broker-uid",
 ];
-const SWITCHES: &[&str] = &["--no-static", "--dev", "--no-anon", "--mcp", "--h3-self-signed", "--json", "--retention-dry-run", "--quota-any-account"];
+const SWITCHES: &[&str] = &["--no-static", "--dev", "--no-anon", "--mcp", "--h3-self-signed", "--json", "--retention-dry-run", "--quota-any-account", "--keep-hostnames"];
 
 /// `--help` prints the usage; an unknown flag or a missing value is an error, not something to
 /// ignore while starting a server on the default port
@@ -159,6 +161,7 @@ async fn main() {
     let flag = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned());
     let has = |k: &str| args.iter().any(|a| a == k);
     let root = PathBuf::from(flag("--root").unwrap_or_else(|| "obs".into()));
+    modgrad_obs_server::state::set_keep_hostnames(has("--keep-hostnames"));
     let cfg = AuthConfig {
         dev: has("--dev"),
         anon_projects: !has("--no-anon"),

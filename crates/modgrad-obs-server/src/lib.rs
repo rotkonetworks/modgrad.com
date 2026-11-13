@@ -44,6 +44,7 @@ pub mod serve;
 #[cfg(feature = "ssh")]
 pub mod ssh;
 pub mod state;
+pub mod trials;
 pub mod upload;
 pub mod v1;
 pub mod wandb;

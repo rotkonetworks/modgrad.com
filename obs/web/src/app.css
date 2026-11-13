@@ -585,3 +585,37 @@ header.top a.explorelink.on { border-bottom-color: var(--accent); }
 .welcome-actions .btn { font: 13px var(--sans); color: var(--ink); background: var(--bg); border: 1px solid var(--muted); padding: 5px 12px; text-decoration: none; }
 .welcome-actions .btn:first-child { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 .welcome-actions .btn:hover { background: var(--hl); color: var(--ink); }
+
+/* Trials: task list and task page */
+.visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.portal.trials, .portal.trial { max-width: 1200px; }
+.tsum { display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.tname { white-space: normal; }
+.tprog b { color: var(--ink); }
+.tmetric { font-size: 11px; overflow-wrap: anywhere; }
+.tsummary { margin: 2px 0 8px; overflow-wrap: anywhere; }
+dl.tmeta { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 6px 0; font-size: 12px; }
+dl.tmeta dt { font: 600 11px var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+dl.tmeta dd { margin: 0; overflow-wrap: anywhere; }
+dl.tmeta dd .note { margin: 2px 0 0; }
+@media (max-width: 560px) { dl.tmeta { grid-template-columns: minmax(0, 1fr); gap: 0; } dl.tmeta dd { margin-bottom: 6px; } }
+.tfrontier { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; color: var(--wire); }
+.tfrontier svg.spark { width: 320px; max-width: 100%; height: 64px; }
+ol.tfpts { margin: 0; padding-left: 1.4em; font-size: 12px; color: var(--ink); }
+.tscroll { overflow-x: auto; max-width: 100%; border: 1px solid var(--rule); }
+.tscroll:focus-visible { outline: 2px solid var(--accent); }
+table.tattempts td { vertical-align: top; white-space: normal; }
+table.tattempts td.lab { max-width: 320px; overflow-wrap: anywhere; }
+table.tattempts td.act { text-align: left; min-width: 11em; }
+table.tattempts tr.tfront td:first-child { box-shadow: inset 3px 0 0 var(--c2); }
+table.tattempts tr:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tstat-accepted, .tverd-holds { color: var(--c2); }
+.tstat-rejected, .tverd-fails, .tverd-invalid, .tverd-not_reproduced { color: var(--c3); }
+.tstat-disputed { color: var(--c4); }
+.tstat-open { color: var(--muted); border-style: dashed; }
+.tflag { color: var(--accent); font-weight: 600; }
+ul.tchecks { list-style: none; margin: 6px 0 0; padding: 0; font-size: 11px; }
+ul.tchecks li { padding: 4px 0; border-top: 1px solid var(--rule); overflow-wrap: anywhere; }
+.tnotes { color: var(--muted); white-space: pre-wrap; margin-top: 2px; }
+pre.tryit { border: 1px solid var(--rule); background: var(--panel); padding: 8px 10px; margin: 6px 0; font-size: 12px; overflow-x: auto; max-width: 100%; }
+@media (max-width: 600px) { .tscroll { border: 0; } table.tattempts td.act { flex-basis: 100%; margin-left: 0; } }

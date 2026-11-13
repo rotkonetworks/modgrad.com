@@ -8,7 +8,7 @@ import { TABS, openMenu, openPopover, setPaletteOpen, simpleMode, boardProject, 
 import { resetDefault, exportBoard, inspector, setInspector } from '@/stores/board';
 import { openImport, SettingsPop } from '@/views/BoardView';
 import { anomaliesOpen, setAnomaliesOpen } from '@/components/Anomalies';
-import { accountId, accountLabel, available, goAccount, goExplore, goLogin, portalView, signOut } from '@/stores/account';
+import { accountId, accountLabel, available, goAccount, goExplore, goTrials, goLogin, portalView, signOut } from '@/stores/account';
 import { kindsOf } from '@/logic/chase';
 import { LEDGER_RUN } from '@/logic/research';
 import type { Run } from '@/logic/types';
@@ -85,6 +85,8 @@ export default function Header() {
       <Show when={available()}>
         <a href="#view=explore" classList={{ explorelink: true, on: portalView() === 'explore' }} aria-current={portalView() === 'explore' ? 'page' : undefined}
           title="public boards: what people track here" onClick={(e) => { e.preventDefault(); goExplore(); }}>Explore</a>
+        <a href="#view=trials" classList={{ explorelink: true, on: portalView() === 'trials' || portalView() === 'trial' }} aria-current={portalView() === 'trials' || portalView() === 'trial' ? 'page' : undefined}
+          title="trials: tasks anyone can try to improve, checked by others" onClick={(e) => { e.preventDefault(); goTrials(); }}>Trials</a>
       </Show>
       <AccountButton />
       <nav class="tabs" aria-label="views">

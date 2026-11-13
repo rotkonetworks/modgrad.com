@@ -43,13 +43,15 @@ pub struct AppState {
     pub portal: crate::portal::Portal,
     /// The caches behind `GET /api/v1/explore` (per server, not per process).
     pub explore: crate::explore::Explore,
+    /// The index behind `GET /api/v1/trials` (see [`crate::trials`]).
+    pub trials: crate::trials::Trials,
 }
 
 impl AppState {
     /// Wire the v1 extras around an ingest/read pair (spawns the [`Live`] task).
     pub fn new(ingest: IngestService, read: ReadState, static_dir: Option<PathBuf>, auth: Auth) -> AppState {
         let live = Live::spawn(read.clone());
-        AppState { ingest, read, static_dir, auth, live, boards: None, mcp_self: None, public_url: None, portal: Default::default(), explore: Default::default() }
+        AppState { ingest, read, static_dir, auth, live, boards: None, mcp_self: None, public_url: None, portal: Default::default(), explore: Default::default(), trials: Default::default() }
     }
     /// Store boards under `dir` (`<obs root>/boards`, the same place
     /// `modgrad mcp --dir` writes them).
@@ -840,6 +842,7 @@ pub fn router(st: AppState) -> Router {
         .merge(crate::wandb::routes())
         .merge(crate::portal::routes(st.clone()))
         .merge(crate::extroutes::routes())
+        .merge(crate::trials::routes())
         .route("/api/runs/:run/config", get(config))
         .route("/api/runs/:run/summary", get(summary))
         .route("/api/runs/:run/events", get(events))

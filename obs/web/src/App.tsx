@@ -40,6 +40,8 @@ import AccountView from '@/views/AccountView';
 import ProfileView from '@/views/ProfileView';
 import ClaimView from '@/views/ClaimView';
 import ExploreView from '@/views/ExploreView';
+import TrialsView from '@/views/TrialsView';
+import TrialView from '@/views/TrialView';
 
 /** palette actions: the same operations as the chips, menus and inspector */
 function runAction(a: Action): void {
@@ -140,6 +142,8 @@ export default function App() {
           <Match when={portalView() === 'profile'}><ProfileView /></Match>
           <Match when={portalView() === 'claim'}><ClaimView /></Match>
           <Match when={portalView() === 'explore'}><ExploreView /></Match>
+          <Match when={portalView() === 'trials'}><TrialsView /></Match>
+          <Match when={portalView() === 'trial'}><TrialView /></Match>
           <Match when={!ready()}><div class="note">loading…</div></Match>
           {/* nothing to show yet (no board in the URL, no public runs): the ways in, not an empty dashboard */}
           <Match when={!boardProject() && !waitingFor() && S.runs.length === 0}><Welcome /></Match>

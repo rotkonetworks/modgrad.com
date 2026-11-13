@@ -1074,6 +1074,7 @@ async fn delete_me(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PR
     }
     st.auth.delete_account(&account)?;
     st.explore.clear();
+    st.trials.clear();
     let mut r = StatusCode::NO_CONTENT.into_response();
     r.headers_mut().insert(header::SET_COOKIE, set_cookie(&st, &h, "", 0));
     Ok(r)
@@ -1133,6 +1134,8 @@ async fn patch_me(AxState(st): AxState<AppState>, h: HeaderMap, b: Bytes) -> PRe
         return Err(perr(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "the handle can change a few times a day; try again tomorrow"));
     }
     let set = st.auth.set_handle(&account, handle)?;
+    // a record's author is its owner's handle
+    st.trials.clear();
     Ok(axum::Json(json!({ "handle": set })).into_response())
 }
 
@@ -1177,8 +1180,9 @@ async fn patch_project(AxState(st): AxState<AppState>, Path(name): Path<String>,
     if let Some(d) = &desc {
         st.auth.set_description(&account, &name, d.as_deref())?;
     }
-    // Explore shows the change at once
+    // Explore and Trials show the change at once
     st.explore.clear();
+    st.trials.clear();
     let o = st.auth.owned(&name).ok_or_else(|| perr(StatusCode::NOT_FOUND, "not_found", "project not found"))?;
     Ok(axum::Json(json!({ "name": name, "visibility": o.visibility.as_str(), "description": o.description })).into_response())
 }

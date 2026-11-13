@@ -6,13 +6,16 @@
 //   view=<tab>      samples | evals | cross | arrays | chase | research | runs (board is the default)
 //   panel=<id>      focus view of one panel (the legacy form #panel-<id> is accepted too)
 //   view=profile&u=<handle>  an account's public profile (its public projects)
+//   view=trials     public trials: tasks anyone can try to improve (GET /api/v1/trials)
+//   view=trial&t=<project>/<slug>  one task: frontier, attempts, checks
+//   fixture=1       (trials views only) show the built-in sample data instead of calling the server
 //   view=explore    public boards (GET /api/v1/explore), newest first; `#explore` alone is the same
 import { createSignal } from 'solid-js';
 
 export const BOARD_NAME = /^[A-Za-z0-9._~-]+$/;
 const PANEL_ID = /^[A-Za-z0-9-]+$/;
 
-export interface HashState { run: string | null; project: string | null; isNew: boolean; board: string | null; view: string | null; panel: string | null; user: string | null }
+export interface HashState { run: string | null; project: string | null; isNew: boolean; board: string | null; view: string | null; panel: string | null; user: string | null; trial: string | null; fixture: boolean }
 const HANDLE = /^[a-z0-9-]{3,32}$/;
 /** a run id as the server accepts it: 1 to 3 "/"-separated segments of [A-Za-z0-9_.-], none
  *  "." or "..". Anything else is dropped: the value is shown in copy-paste shell commands
@@ -23,7 +26,7 @@ const okId = (s: string | null, re: RegExp): string | null => (s && s.length <= 
 export function parseHash(h = location.hash): HashState {
   const raw = h.replace(/^#/, '');
   const legacy = raw.match(/^panel-([A-Za-z0-9-]+)$/);
-  if (legacy) return { run: null, project: null, isNew: false, board: null, view: null, panel: legacy[1], user: null };
+  if (legacy) return { run: null, project: null, isNew: false, board: null, view: null, panel: legacy[1], user: null, trial: null, fixture: false };
   const p = new URLSearchParams(raw);
   const board = p.get('board'), panel = p.get('panel');
   return {
@@ -32,6 +35,9 @@ export function parseHash(h = location.hash): HashState {
     // `#explore` (the landing page's link) is `#view=explore`
     view: p.get('view') ?? (p.has('explore') ? 'explore' : null), panel: panel && PANEL_ID.test(panel) ? panel : null,
     user: (() => { const u = (p.get('u') || '').toLowerCase(); return HANDLE.test(u) ? u : null; })(),
+    // a task id is <project>/<slug>: exactly two segments (the SDK's slug rule is [a-z0-9-]{1,40})
+    trial: (() => { const t = p.get('t'); return t && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(t) && okId(t, RUN_ID) ? t : null; })(),
+    fixture: p.get('fixture') === '1',
   };
 }
 function format(s: HashState): string {
@@ -43,6 +49,8 @@ function format(s: HashState): string {
   if (s.view && s.view !== 'board') parts.push('view=' + s.view);
   if (s.panel) parts.push('panel=' + s.panel);
   if (s.user) parts.push('u=' + s.user);
+  if (s.trial && s.view === 'trial') parts.push('t=' + enc(s.trial));
+  if (s.fixture) parts.push('fixture=1');
   return parts.length ? '#' + parts.join('&') : '';
 }
 const [hash, setHashSig] = createSignal<HashState>(parseHash());

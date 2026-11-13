@@ -235,7 +235,22 @@ Accounts (sign in on the web)
                                    of a loss-like metric of the newest run) | null}]}. Owned public projects
                                    with runs only (a claimed anon-… one once made public): never private,
                                    unclaimed or an SSH key's project. Cached up to 60 s.
-                                   Access-Control-Allow-Origin: https://modgrad.com (this route alone)
+                                   Access-Control-Allow-Origin: https://modgrad.com (this route and the two below)
+  GET    /api/v1/trials            tasks anyone may try to improve: {tasks: [{id: "<project>/<slug>", title, summary, metric,
+                                   author (handle | null), attempts, accepted, frontier_score, baseline_score,
+                                   last_unix}], truncated}. No sign-in; reads no cookie or token. Built from runs
+                                   of public projects whose meta.extra.trial.kind is task, attempt or check
+                                   (names <project>/task.<slug>, attempt.<slug>.<n>, check.<slug>.<n>; file
+                                   task.json, attempt.json, check.json, ≤64 KiB, strict); invalid ones are
+                                   skipped. Cached up to 60 s. Design: docs/design/trials.md
+  GET    /api/v1/trials/<project>/<slug>
+                                   {task: <task.json>, author, attempts: [{run, author, attempt: <attempt.json>,
+                                   dev: {gain, se}, checks: [{run, author, listed (author is one of the task's
+                                   verifiers), check: <check.json>, hidden: {gain, se}}], status: accepted |
+                                   rejected | disputed | open (from checks by listed verifiers)}], frontier: [run
+                                   ids from the baseline], truncated}; gain, se: paired by seed from the scores
+                                   (sign flipped when lower is better). At most 200 tasks, 2000 attempts per task,
+                                   20 checks per attempt (truncated: true). 404: unknown task or not public.
   POST   /api/v1/me/projects       {"name", "visibility"?: "private"|"public"} -> 201; 409 name_taken; 400 bad_name
                                    name: 3-40 of a-z 0-9 '-', not anon-…, not reserved
   PATCH  /api/v1/me/projects/<name> {"visibility"?, "description"?: "<one line, ≤200 chars>" | null} (at least one;

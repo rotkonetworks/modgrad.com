@@ -3,6 +3,7 @@
 // (accountMock.ts, dev only) can drive every path, including the byte conversions, without a server,
 // an authenticator or the extension.
 import { dataURL } from '@/lib/base';
+import type { TrialDetail, TrialsList } from '@/logic/trials';
 import { detectZafu, zafuSign, type ZafuHandle } from '@/logic/zafu';
 
 // ------------------------------------------------------------------ wire types
@@ -194,6 +195,9 @@ export const api = {
   // keepalive: sent as the page is left (an in-app move that reloads the page, review r27)
   extCancel: () => call<void>('DELETE', 'auth/ext/pending', undefined, undefined, { keepalive: true }),
   profile: (handle: string) => call<Profile>('GET', 'u/' + encodeURIComponent(handle)),
+  trials: () => call<TrialsList>('GET', 'trials'),
+  // <project>/<slug>: each segment encoded, the "/" kept (as run ids are in the other run URLs)
+  trial: (id: string) => call<TrialDetail>('GET', 'trials/' + id.split('/').map(encodeURIComponent).join('/')),
   explore: (limit: number, offset = 0) => call<ExplorePage>('GET', `explore?limit=${limit}&offset=${offset}`),
 };
 

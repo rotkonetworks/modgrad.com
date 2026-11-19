@@ -4,7 +4,7 @@ import { ApiError } from '@/logic/account';
 import { loadTrial } from '@/logic/trialsData';
 import {
   type AttemptRow, type CheckRow, type TrialDetail,
-  fmtGain, fmtScore, frontierSeries, ruleInWords, shortCommit, shownCheck, sortedAttempts, statusLabel, tryItCommands, verdictLabel,
+  effectiveVerdict, fmtGain, fmtScore, frontierSeries, lineageText, ruleInWords, shortHash, TIE_BAND_TEXT, shortCommit, shownCheck, sortedAttempts, statusLabel, tryItCommands, verdictLabel,
 } from '@/logic/trials';
 import { When } from '@/components/PortalBits';
 import Sparkline from '@/components/Sparkline';
@@ -34,7 +34,7 @@ function VerdictChip(props: { v: string }) {
 const FLAGS: [keyof CheckRow['check'] & string, string][] = [
   ['surface_ok', 'surface'], ['sealed_ok', 'sealed files'], ['budget_ok', 'budget'], ['dev_digest_match', 'dev digest'],
 ];
-function Checks(props: { rows: CheckRow[]; unit: string }) {
+function Checks(props: { rows: CheckRow[]; unit: string; weight: boolean }) {
   return (
     <ul class="tchecks">
       <For each={props.rows}>{(c) => (
@@ -42,8 +42,9 @@ function Checks(props: { rows: CheckRow[]; unit: string }) {
           <a class="mono" href={runHref(c.run)} title="open the check run">{c.run}</a>{' '}
           by <Who handle={c.author} />{' '}
           <span class={'tag' + (c.listed ? ' cur' : '')} title={c.listed ? 'a listed verifier: this check can decide the attempt' : 'not a listed verifier: shown as a replication, it does not change the status'}>{c.listed ? 'listed verifier' : 'replication'}</span>{' '}
-          <VerdictChip v={c.check.verdict} />{' '}
+          <VerdictChip v={props.weight && c.check.content_ok !== true ? 'invalid' : c.check.verdict} />{' '}
           <span class="mono">hidden {fmtGain(c.hidden?.gain, c.hidden?.se)}{props.unit ? ' ' + props.unit : ''}</span>{' '}
+          <Show when={props.weight && c.check.content_ok !== true}><span class="rv tflag" title="the rebuilt child's content hash was not confirmed: a weight attempt's check counts as invalid without content_ok"><span aria-hidden="true">⚠ </span>content hash {c.check.content_ok === false ? 'mismatch' : 'not confirmed'}</span>{' '}</Show>
           <For each={FLAGS}>{([k, label]) => (
             <Show when={c.check[k] === false}><span class="rv tflag" title={`${label}: failed`}><span aria-hidden="true">⚠ </span>{label} failed</span>{' '}</Show>
           )}</For>
@@ -67,6 +68,9 @@ function AttemptTr(props: { a: AttemptRow; d: TrialDetail; open: boolean; toggle
       <td data-h="author"><Who handle={a().author} /></td>
       <td class="lab" data-h="attempt">
         <a href={runHref(a().run)} title={`open the attempt run ${a().run}`}>{a().attempt.title}</a>
+        <Show when={a().attempt.weights}>{(w) => (
+          <div class="note">weights <span class="mono">{w().format}</span> · <span class="mono" title={'content hash ' + w().content_hash}>{shortHash(w().content_hash)}</span></div>
+        )}</Show>
       </td>
       <td data-h="parent">
         <Show when={a().attempt.parent !== 'baseline'} fallback={<span>baseline</span>}>
@@ -74,16 +78,18 @@ function AttemptTr(props: { a: AttemptRow; d: TrialDetail; open: boolean; toggle
             <button type="button" class="mini" aria-label={'go to the parent attempt ' + a().attempt.parent} onClick={() => props.goto(a().attempt.parent)}>↑ parent attempt</button>
           </Show>
         </Show>
+        <Show when={lineageText(a())}>{(l) => <div class="note mono" title="content hash lineage: parent content hash → this attempt's content hash">{l()}</div>}</Show>
       </td>
       <td class="num" data-h="predicted">{fmtGain(a().attempt.predicted_gain, null)}</td>
       <td class="num" data-h="dev">{fmtGain(a().dev?.gain, a().dev?.se)}</td>
       <td class="num" data-h="hidden" title={shown() ? (shown()!.check.verdict === 'holds' ? 'from the deciding check' : 'from the latest listed check') : 'no listed check yet'}>{fmtGain(hidden()?.gain, hidden()?.se)}</td>
-      <td data-h="status"><StatusChip status={a().status} frontier={onFrontier()} /></td>
+      <td data-h="status"><StatusChip status={a().status} frontier={onFrontier()} />
+        <Show when={a().tied_with_frontier_step === true}>{' '}<span class="tag ttie" tabindex="0" title={TIE_BAND_TEXT} aria-label={'tied with frontier step. ' + TIE_BAND_TEXT}>tied with frontier step</span></Show></td>
       <td class="act">
         <Show when={a().checks.length} fallback={<span class="dim">no checks</span>}>
           <button type="button" aria-expanded={props.open} aria-controls={pid()} onClick={props.toggle}>{props.open ? 'hide' : 'show'} {a().checks.length} check{a().checks.length === 1 ? '' : 's'}</button>
         </Show>
-        <Show when={props.open}><div id={pid()} class="tdrop"><Checks rows={a().checks} unit={unit()} /></div></Show>
+        <Show when={props.open}><div id={pid()} class="tdrop"><Checks rows={a().checks} unit={unit()} weight={!!a().attempt.weights} /></div></Show>
       </td>
     </tr>
   );
@@ -102,6 +108,10 @@ function TaskHead(props: { d: TrialDetail }) {
         <dt>rule</dt><dd>{ruleInWords(t())} Dev seeds are public ({t().protocol.dev_seeds.length}); {t().protocol.hidden_seeds} hidden seeds are kept by the verifiers.</dd>
         <dt>package</dt><dd><RepoRef repo={p().repo} /> at <span class="mono" title={p().commit}>{shortCommit(p().commit)}</span>, in <span class="mono">{p().path}</span>
           <div class="note">An attempt may change only: <span class="mono">{p().surface.join(', ') || 'nothing'}</span></div></dd>
+        <Show when={p().weights}>{(w) => (
+          <><dt>weights</dt><dd>Attempts may change weights: formats <span class="mono">{w().formats.join(', ')}</span>, base <span class="mono" title={w().base_content_hash}>{shortHash(w().base_content_hash)}</span>
+            <Show when={w().frozen.length}><div class="note">Frozen (a change is invalid): <span class="mono">{w().frozen.join(', ')}</span></div></Show></dd></>
+        )}</Show>
         <dt>verifiers</dt><dd><span class="dim">named by the task author: </span><Show when={t().verifiers.length} fallback={<span class="dim">none listed (no attempt can be accepted)</span>}>
           <For each={t().verifiers}>{(v, i) => <>{i() ? ', ' : ''}<a href={profileHref(v)}>@{v}</a></>}</For></Show></dd>
       </dl>

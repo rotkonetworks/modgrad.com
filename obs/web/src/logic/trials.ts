@@ -4,7 +4,10 @@
 
 export interface Metric { name: string; unit: string; higher_better: boolean }
 export interface SealedFile { path: string; sha256: string }
-export interface Package { repo: string; commit: string; path: string; surface: string[]; sealed: SealedFile[] }
+export type WeightFormat = 'lora' | 'sparse-diff' | 'dense-diff';
+/** schema 2: the task accepts weight attempts */
+export interface WeightsSpec { base_content_hash: string; formats: WeightFormat[]; frozen: string[] }
+export interface Package { repo: string; commit: string; path: string; surface: string[]; sealed: SealedFile[]; weights?: WeightsSpec }
 export interface Budget { wall_seconds: number; max_params: number }
 export interface Protocol { dev_seeds: number[]; hidden_seeds: number; min_effect: number; se_multiple: number }
 export interface Baseline { dev_scores: number[]; rows_digest: string }
@@ -14,10 +17,17 @@ export interface Task {
   metric: Metric; package: Package; budget: Budget; protocol: Protocol; baseline: Baseline;
   verifiers: string[]; created_unix: number;
 }
+/** schema 2: a weight change in place of a patch */
+export interface WeightsChange {
+  format: WeightFormat; parent_content_hash: string; content_hash: string;
+  artifacts: { name: string; sha256: string; size_bytes: number }[];
+}
 /** attempt.json */
 export interface Attempt {
   trial_schema: number; kind: 'attempt'; task: string; parent: string; title: string; rationale: string;
-  predicted_gain: number; source: { repo: string; commit: string }; patch_sha256: string;
+  predicted_gain: number; source: { repo: string; commit: string };
+  /** schema 1: always; schema 2: exactly one of patch_sha256 and weights */
+  patch_sha256?: string; weights?: WeightsChange;
   dev: { scores: number[]; parent_scores: number[]; rows_digest: string }; created_unix: number;
 }
 export type Verdict = 'holds' | 'fails' | 'invalid' | 'not_reproduced';
@@ -25,6 +35,8 @@ export type Verdict = 'holds' | 'fails' | 'invalid' | 'not_reproduced';
 export interface Check {
   trial_schema: number; kind: 'check'; task: string; attempt: string;
   surface_ok: boolean; sealed_ok: boolean; budget_ok: boolean; dev_digest_match: boolean;
+  /** schema 2: the rebuilt child has the attempt's content hash; a weight attempt's check without true is invalid */
+  content_ok?: boolean;
   hidden: { scores: number[]; parent_scores: number[] }; verdict: Verdict; notes: string; created_unix: number;
 }
 export type Status = 'accepted' | 'rejected' | 'disputed' | 'open';
@@ -39,7 +51,11 @@ export interface TaskSummary {
 export interface TrialsList { tasks: TaskSummary[] }
 
 export interface CheckRow { run: string; author: string | null; listed: boolean; check: Check; hidden: GainSe | null }
-export interface AttemptRow { run: string; author: string | null; attempt: Attempt; dev: GainSe | null; checks: CheckRow[]; status: Status }
+export interface AttemptRow {
+  run: string; author: string | null; attempt: Attempt; dev: GainSe | null; checks: CheckRow[]; status: Status;
+  /** G3: null when not applicable (the step itself, no deciding check, no frontier step on the parent) */
+  tied_with_frontier_step?: boolean | null;
+}
 /** GET api/v1/trials/<project>/<slug> */
 export interface TrialDetail { task: Task; author: string | null; attempts: AttemptRow[]; frontier: string[] }
 
@@ -75,14 +91,30 @@ export function ruleInWords(task: Task): string {
   const eff = plain(min_effect) + (unit ? ` ${unit}` : '');
   const dir = higher_better ? 'gain over' : 'reduction from';
   const lower = higher_better ? '' : ' (lower is better, so a gain is a decrease)';
-  return `An attempt holds if its ${dir} its parent on the hidden seeds is at least ${eff} and more than ${String(se_multiple)} standard errors${lower}.`;
+  return `An attempt holds if its ${dir} its parent on the hidden seeds is at least ${eff} and more than ${String(se_multiple)} standard errors${lower}. Siblings whose gain is within the tie band of the frontier step on the same parent are marked as tied.`;
 }
+
+/** G3 tie band: a verified gain (g, s) is tied with the best (gBest, sBest) on the same parent when
+ *  gBest - g <= 1.96 * sqrt(s^2 + sBest^2). The server computes it; this mirrors the rule for the tooltip and tests. */
+export const TIE_Z = 1.96;
+export function isTied(g: number, s: number, gBest: number, sBest: number): boolean {
+  return gBest - g <= TIE_Z * Math.sqrt(s * s + sBest * sBest);
+}
+export const TIE_BAND_TEXT = 'Tied: best gain on this parent minus this gain is at most 1.96 × √(se² + se_best²), so a lucky draw is not read as a better idea. The frontier still follows the earliest accepting check.';
+
+/** a check's verdict as the rule counts it: a weight attempt's check without content_ok === true is invalid */
+export function effectiveVerdict(a: AttemptRow, c: CheckRow): Verdict {
+  return a.attempt.weights && c.check.content_ok !== true ? 'invalid' : c.check.verdict;
+}
+
+/** a content hash shown short */
+export const shortHash = (h: string): string => h.slice(0, 12);
 
 // ------------------------------------------------------------------ frontier
 /** the check that decided an attempt: the earliest `holds` check by a listed verifier */
 export function decidingCheck(a: AttemptRow): CheckRow | null {
   let best: CheckRow | null = null;
-  for (const c of a.checks) if (c.listed && c.check.verdict === 'holds' && (!best || c.check.created_unix < best.check.created_unix)) best = c;
+  for (const c of a.checks) if (c.listed && effectiveVerdict(a, c) === 'holds' && (!best || c.check.created_unix < best.check.created_unix)) best = c;
   return best;
 }
 /** the check a row's hidden gain is read from: the deciding one, else the latest listed one, else null */
@@ -93,6 +125,11 @@ export function shownCheck(a: AttemptRow): CheckRow | null {
   return last;
 }
 export interface FrontierPoint { label: string; score: number; run: string | null }
+/** the attempt's content hash lineage step: "parent → child" short hashes, or null for a code attempt */
+export function lineageText(a: AttemptRow): string | null {
+  const w = a.attempt.weights; if (!w) return null;
+  return `${shortHash(w.parent_content_hash)} → ${shortHash(w.content_hash)}`;
+}
 /** verified score along the accepted chain, baseline first (run null) */
 export function frontierSeries(d: TrialDetail): FrontierPoint[] {
   const out: FrontierPoint[] = [{ label: 'baseline', score: mean(d.task.baseline.dev_scores), run: null }];

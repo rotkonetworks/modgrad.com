@@ -18,6 +18,12 @@
 //!   indexed task, with the slug of its run name; a check's `attempt` is the `attempt` of its run
 //!   meta and an indexed attempt of the same task; score counts match the task's protocol.
 //!
+//! Schema 1 and 2 records are read. Schema 2 (design G1) adds `package.weights` on a task and
+//! `weights` (instead of `patch_sha256`) on an attempt; a schema-1 record with `weights` is skipped,
+//! as is a weight attempt whose task lists no such format or whose `parent_content_hash` differs from
+//! its parent's content hash. A weight attempt's check counts as `invalid` unless `content_ok` is true.
+//! Each attempt in the detail carries `tied_with_frontier_step` (design G3).
+//!
 //! The server does not decide verdicts: a check's stated verdict is reported, with the paired
 //! gain and standard error computed from its scores so a page can show them. The status of an
 //! attempt and the frontier follow "The rule" of the design from the stated verdicts of checks by
@@ -89,6 +95,38 @@ pub struct Package {
     pub path: String,
     pub surface: Vec<String>,
     pub sealed: Vec<Sealed>,
+    /// schema 2: the task accepts weight attempts
+    #[serde(default)]
+    pub weights: Option<WeightsSpec>,
+}
+
+/// Weight formats a task may list (design G1).
+const FORMATS: [&str; 3] = ["lora", "sparse-diff", "dense-diff"];
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeightsSpec {
+    pub base_content_hash: String,
+    pub formats: Vec<String>,
+    pub frozen: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Artifact {
+    pub name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+/// schema 2: a weight change in place of a patch.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeightsChange {
+    pub format: String,
+    pub parent_content_hash: String,
+    pub content_hash: String,
+    pub artifacts: Vec<Artifact>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -157,7 +195,11 @@ pub struct Attempt {
     pub rationale: String,
     pub predicted_gain: f64,
     pub source: Source,
-    pub patch_sha256: String,
+    /// schema 1: always; schema 2: exactly one of `patch_sha256` and `weights`
+    #[serde(default)]
+    pub patch_sha256: Option<String>,
+    #[serde(default)]
+    pub weights: Option<WeightsChange>,
     pub dev: Dev,
     pub created_unix: f64,
 }
@@ -189,6 +231,10 @@ pub struct Check {
     pub sealed_ok: bool,
     pub budget_ok: bool,
     pub dev_digest_match: bool,
+    /// schema 2: the child rebuilt from the parent and the artifact has the attempt's content hash.
+    /// A weight attempt's check without `true` here is invalid.
+    #[serde(default)]
+    pub content_ok: Option<bool>,
     pub hidden: Hidden,
     pub verdict: Verdict,
     pub notes: String,
@@ -266,7 +312,7 @@ fn slug_of_task_id(id: &str) -> Option<&str> {
 
 impl Task {
     pub fn validate(&self) -> Res {
-        ensure(self.trial_schema == 1 && self.kind == "task", "schema")?;
+        ensure((self.trial_schema == 1 || self.trial_schema == 2) && self.kind == "task", "schema")?;
         ensure(valid_slug(&self.slug), "slug")?;
         text(&self.title, TITLE_MAX, false)?;
         text(&self.summary, TEXT_MAX, true)?;
@@ -276,6 +322,17 @@ impl Task {
         ensure(hex(&self.package.commit, 40), "commit")?;
         text(&self.package.path, TEXT_MAX, false)?;
         ensure(self.package.surface.len() <= LIST_MAX && self.package.sealed.len() <= LIST_MAX, "list")?;
+        if let Some(w) = &self.package.weights {
+            ensure(self.trial_schema == 2, "weights need schema 2")?;
+            ensure(hex(&w.base_content_hash, 64), "base_content_hash")?;
+            let mut seen = HashSet::new();
+            ensure(!w.formats.is_empty() && w.formats.iter().all(|f| FORMATS.contains(&f.as_str()) && seen.insert(f.as_str())), "formats")?;
+            ensure(w.frozen.len() <= LIST_MAX, "list")?;
+            for f in &w.frozen {
+                ensure(!f.is_empty(), "frozen")?;
+                text(f, TEXT_MAX, false)?;
+            }
+        }
         for s in &self.package.surface {
             text(s, TEXT_MAX, false)?;
         }
@@ -298,14 +355,28 @@ impl Task {
 
 impl Attempt {
     pub fn validate(&self) -> Res {
-        ensure(self.trial_schema == 1 && self.kind == "attempt", "schema")?;
+        ensure((self.trial_schema == 1 || self.trial_schema == 2) && self.kind == "attempt", "schema")?;
+        match (&self.patch_sha256, &self.weights) {
+            (Some(h), None) => ensure(hex(h, 64), "hex")?,
+            (None, Some(w)) => {
+                ensure(self.trial_schema == 2, "weights need schema 2")?;
+                ensure(FORMATS.contains(&w.format.as_str()) && hex(&w.parent_content_hash, 64) && hex(&w.content_hash, 64), "weights")?;
+                ensure((1..=LIST_MAX).contains(&w.artifacts.len()), "artifacts")?;
+                for a in &w.artifacts {
+                    ensure(!a.name.is_empty(), "artifact name")?;
+                    text(&a.name, TEXT_MAX, false)?;
+                    ensure(hex(&a.sha256, 64), "sha256")?;
+                }
+            }
+            _ => return Err("patch or weights"),
+        }
         ensure(slug_of_task_id(&self.task).is_some(), "task id")?;
         ensure(self.parent == "baseline" || slug_of_run("attempt", &self.parent).is_some(), "parent")?;
         text(&self.title, TITLE_MAX, false)?;
         text(&self.rationale, TEXT_MAX, true)?;
         ensure(self.predicted_gain.is_finite(), "predicted_gain")?;
         url(&self.source.repo)?;
-        ensure(hex(&self.source.commit, 40) && hex(&self.patch_sha256, 64), "hex")?;
+        ensure(hex(&self.source.commit, 40), "hex")?;
         scores_ok(&self.dev.scores)?;
         ensure(self.dev.scores.len() == self.dev.parent_scores.len() && self.dev.parent_scores.iter().all(|x| x.is_finite()), "dev lengths")?;
         ensure(digest(&self.dev.rows_digest), "digest")?;
@@ -315,7 +386,7 @@ impl Attempt {
 
 impl Check {
     pub fn validate(&self) -> Res {
-        ensure(self.trial_schema == 1 && self.kind == "check", "schema")?;
+        ensure((self.trial_schema == 1 || self.trial_schema == 2) && self.kind == "check", "schema")?;
         ensure(slug_of_task_id(&self.task).is_some() && slug_of_run("attempt", &self.attempt).is_some(), "ids")?;
         scores_ok(&self.hidden.scores)?;
         ensure(self.hidden.scores.len() == self.hidden.parent_scores.len() && self.hidden.parent_scores.iter().all(|x| x.is_finite()), "hidden lengths")?;
@@ -414,6 +485,12 @@ pub fn frontier(accepted: &[Accepted]) -> Vec<String> {
         head = next.run;
     }
     out
+}
+
+/// The tie band (design G3): a verified gain `(g, s)` is tied with the best `(best, s_best)` on the
+/// same parent when `best - g <= 1.96 * sqrt(s^2 + s_best^2)`.
+pub fn tied(g: f64, s: f64, best: f64, s_best: f64) -> bool {
+    best - g <= 1.96 * (s * s + s_best * s_best).sqrt()
 }
 
 /// Nine decimals: float noise (1.8799999999999983) is not a measurement.
@@ -592,6 +669,15 @@ struct CheckE {
     author: Option<String>,
     listed: bool,
     hidden: Paired,
+    /// the check is of a weight attempt
+    weight: bool,
+}
+
+impl CheckE {
+    /// The stated verdict, except that a weight attempt's check without `content_ok: true` is invalid.
+    fn verdict(&self) -> Verdict {
+        if self.weight && self.rec.rec.content_ok != Some(true) { Verdict::Invalid } else { self.rec.rec.verdict }
+    }
 }
 
 struct AttemptE {
@@ -603,11 +689,11 @@ struct AttemptE {
 
 impl AttemptE {
     fn status(&self) -> Status {
-        status(&self.checks.iter().map(|c| (c.rec.rec.verdict, c.listed)).collect::<Vec<_>>())
+        status(&self.checks.iter().map(|c| (c.verdict(), c.listed)).collect::<Vec<_>>())
     }
     /// The earliest check by a listed verifier that says `holds`.
     fn deciding(&self) -> Option<&CheckE> {
-        self.checks.iter().filter(|c| c.listed && c.rec.rec.verdict == Verdict::Holds).min_by(|a, b| a.rec.start.total_cmp(&b.rec.start).then_with(|| a.rec.run.cmp(&b.rec.run)))
+        self.checks.iter().filter(|c| c.listed && c.verdict() == Verdict::Holds).min_by(|a, b| a.rec.start.total_cmp(&b.rec.start).then_with(|| a.rec.run.cmp(&b.rec.run)))
     }
 }
 
@@ -650,11 +736,16 @@ fn build(st: &AppState) -> Index {
             b.skips.add("unknown task");
             continue;
         };
-        let (tid, ndev) = (task_id(&tasks[ti]), tasks[ti].rec.protocol.dev_seeds.len());
+        let (tid, ndev, spec) = (task_id(&tasks[ti]), tasks[ti].rec.protocol.dev_seeds.len(), tasks[ti].rec.package.weights.clone());
         let r = b.load::<Attempt>("attempt", "attempt.json", &c, |m| m.get("task").and_then(Value::as_str) == Some(tid.as_str()), |a| {
             a.validate()?;
             ensure(a.task == tid, "task mismatch")?;
-            ensure(a.dev.scores.len() == ndev, "dev count")
+            ensure(a.dev.scores.len() == ndev, "dev count")?;
+            match (&a.weights, &spec) {
+                (Some(w), Some(sp)) => ensure(sp.formats.contains(&w.format), "weights format"),
+                (Some(_), None) => Err("task takes no weights"),
+                _ => Ok(()),
+            }
         });
         attempts[ti].extend(r);
     }
@@ -667,6 +758,22 @@ fn build(st: &AppState) -> Index {
             list.truncate(MAX_ATTEMPTS);
             b.truncated = true;
         }
+        // weight lineage: `parent_content_hash` is the base for `baseline`, else the parent attempt's
+        // `content_hash` (an unindexed parent cannot be compared and is left to the frontier, which never reaches it)
+        let content: HashMap<String, Option<String>> = list.iter().map(|a| (a.run.clone(), a.rec.weights.as_ref().map(|w| w.content_hash.clone()))).collect();
+        let base = tasks[ti].rec.package.weights.as_ref().map(|w| w.base_content_hash.clone());
+        list.retain(|a| {
+            let Some(w) = &a.rec.weights else { return true };
+            let ok = if a.rec.parent == "baseline" {
+                base.as_ref() == Some(&w.parent_content_hash)
+            } else {
+                content.get(&a.rec.parent).is_none_or(|c| c.as_ref() == Some(&w.parent_content_hash))
+            };
+            if !ok {
+                b.skips.add("weights lineage");
+            }
+            ok
+        });
         let hb = tasks[ti].rec.metric.higher_better;
         built.push(
             list.into_iter()
@@ -718,7 +825,8 @@ fn build(st: &AppState) -> Index {
         };
         let author = b.author(&rec.project);
         let listed = author.as_ref().is_some_and(|h| tasks[ti].rec.verifiers.contains(h));
-        built[ti][ai].checks.push(CheckE { rec, author, listed, hidden });
+        let weight = built[ti][ai].rec.rec.weights.is_some();
+        built[ti][ai].checks.push(CheckE { rec, author, listed, hidden, weight });
     }
     for l in &mut built {
         for a in l.iter_mut() {
@@ -755,11 +863,21 @@ fn build(st: &AppState) -> Index {
                 "frontier_score": round9(frontier_score), "baseline_score": round9(baseline_score), "last_unix": last,
             }),
         ));
+        // G3: the frontier step on each parent, and the attempts tied with it
+        let step: HashMap<&str, &AttemptE> = chain.iter().filter_map(|r| atts.iter().find(|a| a.rec.run == *r)).map(|a| (a.rec.rec.parent.as_str(), a)).collect();
+        let tie = |a: &AttemptE| -> Value {
+            let (Some(d), Some(best)) = (a.deciding(), step.get(a.rec.rec.parent.as_str())) else { return Value::Null };
+            let Some(bd) = best.deciding() else { return Value::Null };
+            if best.rec.run == a.rec.run {
+                return Value::Null;
+            }
+            Value::Bool(tied(d.hidden.gain, d.hidden.se, bd.hidden.gain, bd.hidden.se))
+        };
         let attempts: Vec<Value> = atts
             .iter()
             .map(|a| {
                 let checks: Vec<Value> = a.checks.iter().map(|c| json!({ "run": c.rec.run, "author": c.author, "listed": c.listed, "check": c.rec.raw, "hidden": gain_se(&c.hidden) })).collect();
-                json!({ "run": a.rec.run, "author": a.author, "attempt": a.rec.raw, "dev": gain_se(&a.dev), "checks": checks, "status": a.status().as_str() })
+                json!({ "run": a.rec.run, "author": a.author, "attempt": a.rec.raw, "dev": gain_se(&a.dev), "checks": checks, "status": a.status().as_str(), "tied_with_frontier_step": tie(a) })
             })
             .collect();
         let body = json!({ "task": task.raw, "author": author, "attempts": attempts, "frontier": chain, "truncated": truncated });
@@ -858,6 +976,45 @@ mod tests {
     }
 
     #[test]
+    fn tie_band() {
+        // design vectors: 0.5 <= 1.96 * sqrt(0.13) = 0.70668 -> tied; 1.0 > 0.43827 -> not tied
+        assert!(tied(1.0, 0.3, 1.5, 0.2));
+        assert!(!tied(0.5, 0.1, 1.5, 0.2));
+        assert!(tied(2.0, 0.0, 1.5, 0.0), "a larger gain is never separated from the best");
+        assert!(tied(1.5, 0.0, 1.5, 0.0), "equal gains tie");
+        assert!(!tied(1.0, 0.0, 1.5, 0.0), "no noise, no band");
+    }
+
+    fn attempt(f: impl FnOnce(&mut Value)) -> Res {
+        let mut v = json!({
+            "trial_schema": 2, "kind": "attempt", "task": "lab/ex", "parent": "baseline", "title": "t", "rationale": "r", "predicted_gain": 1.0,
+            "source": { "repo": "https://example.org/f", "commit": "d".repeat(40) },
+            "dev": { "scores": [1.0, 2.0], "parent_scores": [1.0, 2.0], "rows_digest": format!("sha256:{}", "f".repeat(64)) }, "created_unix": 0
+        });
+        f(&mut v);
+        serde_json::from_value::<Attempt>(v).map_err(|_| "parse").and_then(|a| a.validate())
+    }
+
+    #[test]
+    fn attempt_patch_or_weights() {
+        let patch = |v: &mut Value| v["patch_sha256"] = json!("e".repeat(64));
+        let weights = |v: &mut Value| {
+            v["weights"] = json!({ "format": "lora", "parent_content_hash": "a".repeat(64), "content_hash": "b".repeat(64),
+                                   "artifacts": [ { "name": "weights.safetensors", "sha256": "c".repeat(64), "size_bytes": 1024 } ] })
+        };
+        assert!(attempt(patch).is_ok(), "schema 2 patch");
+        assert!(attempt(weights).is_ok(), "schema 2 weights");
+        assert!(attempt(|v| { patch(v); v["trial_schema"] = json!(1) }).is_ok(), "schema 1 patch");
+        assert!(attempt(|v| { weights(v); v["trial_schema"] = json!(1) }).is_err(), "schema 1 with weights");
+        assert!(attempt(|v| { patch(v); weights(v) }).is_err(), "both");
+        assert!(attempt(|_| {}).is_err(), "neither");
+        assert!(attempt(|v| { weights(v); v["weights"]["format"] = json!("pickle") }).is_err());
+        assert!(attempt(|v| { weights(v); v["weights"]["content_hash"] = json!("b") }).is_err());
+        assert!(attempt(|v| { weights(v); v["weights"]["artifacts"] = json!([]) }).is_err());
+        assert!(attempt(|v| { weights(v); v["weights"]["artifacts"][0]["extra"] = json!(1) }).is_err());
+    }
+
+    #[test]
     fn statuses() {
         use Verdict::*;
         assert_eq!(status(&[]), Status::Open);
@@ -916,7 +1073,20 @@ mod tests {
     #[test]
     fn task_validation() {
         assert_eq!(check_task(|_| {}), Ok(()));
-        assert!(check_task(|v| v["trial_schema"] = json!(2)).is_err());
+        assert!(check_task(|v| v["trial_schema"] = json!(3)).is_err());
+        assert!(check_task(|v| v["trial_schema"] = json!(2)).is_ok(), "schema 2 without weights");
+        let w = |f: &dyn Fn(&mut Value)| check_task(|v| {
+            v["trial_schema"] = json!(2);
+            v["package"]["weights"] = json!({ "base_content_hash": "a".repeat(64), "formats": ["lora", "sparse-diff"], "frozen": ["embed."] });
+            f(v);
+        });
+        assert!(w(&|_| {}).is_ok());
+        assert!(w(&|v| v["trial_schema"] = json!(1)).is_err(), "schema 1 with weights");
+        assert!(w(&|v| v["package"]["weights"]["formats"] = json!([])).is_err());
+        assert!(w(&|v| v["package"]["weights"]["formats"] = json!(["pickle"])).is_err());
+        assert!(w(&|v| v["package"]["weights"]["formats"] = json!(["lora", "lora"])).is_err());
+        assert!(w(&|v| v["package"]["weights"]["base_content_hash"] = json!("a".repeat(63))).is_err());
+        assert!(w(&|v| v["package"]["weights"]["extra"] = json!(1)).is_err());
         assert!(check_task(|v| v["kind"] = json!("attempt")).is_err());
         assert!(check_task(|v| v["slug"] = json!("Bad_Slug")).is_err());
         assert!(check_task(|v| v["slug"] = json!("a".repeat(41))).is_err());

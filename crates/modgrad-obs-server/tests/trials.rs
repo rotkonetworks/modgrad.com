@@ -327,3 +327,124 @@ async fn frontier_follows_accepted_parents() {
     let (_, l) = json_call(&t, "GET", "/api/v1/trials", None, None, Value::Null).await;
     assert_eq!((l["tasks"][0]["attempts"].as_u64(), l["tasks"][0]["accepted"].as_u64()), (Some(5), Some(3)));
 }
+
+fn weights_attempt(task: &str, parent: &str, parent_hash: &str, content_hash: &str, format: &str) -> Value {
+    let mut a = attempt_json(task, "Weight change", [85.0, 86.1, 85.4]);
+    a["trial_schema"] = json!(2);
+    a["parent"] = json!(parent);
+    a.as_object_mut().unwrap().remove("patch_sha256");
+    a["weights"] = json!({
+        "format": format, "parent_content_hash": parent_hash, "content_hash": content_hash,
+        "artifacts": [ { "name": "weights.safetensors", "sha256": hex('9', 64), "size_bytes": 1024 } ]
+    });
+    a
+}
+
+/// Schema 2: weight attempts are accepted when the task opts in and the lineage matches, schema-1
+/// records with weights and malformed ones are skipped, and a weight attempt's check counts only
+/// with `content_ok: true`.
+#[tokio::test]
+async fn weight_attempts_schema_2() {
+    let t = app("weights");
+    let (_a, ada) = account(&t, "ada@example.org", Some("ada-lab"), &[("task-lab", true)]).await;
+    let (_b, bob) = account(&t, "bob@example.org", Some("bob-play"), &[("play-lab", true)]).await;
+    let (_c, carol) = account(&t, "carol@example.org", Some("carol-ver"), &[("ver-lab", true)]).await;
+    let id = "task-lab/wts";
+    let base = hex('1', 64);
+    let mut task = task_json("wts");
+    task["trial_schema"] = json!(2);
+    task["package"]["weights"] = json!({ "base_content_hash": base, "formats": ["lora", "sparse-diff"], "frozen": ["embed."] });
+    upload(&t, &ada[0], "task-lab", "task.wts", json!({ "kind": "task" }), "task.json", bytes(&task)).await;
+    // a schema-1 task with weights is skipped
+    let mut old = task.clone();
+    old["trial_schema"] = json!(1);
+    old["slug"] = json!("old");
+    upload(&t, &ada[0], "task-lab", "task.old", json!({ "kind": "task" }), "task.json", bytes(&old)).await;
+
+    let up = |n: u32, a: Value| {
+        let (t, tok) = (&t, &bob[0]);
+        async move { upload(t, tok, "play-lab", &format!("attempt.wts.{n}"), json!({ "kind": "attempt", "task": id }), "attempt.json", bytes(&a)).await }
+    };
+    let run = |n: u32| format!("play-lab/attempt.wts.{n}");
+    up(1, weights_attempt(id, "baseline", &base, &hex('2', 64), "lora")).await; // ok, content_ok true -> accepted
+    up(2, weights_attempt(id, "baseline", &base, &hex('3', 64), "sparse-diff")).await; // ok, check lacks content_ok -> rejected
+    up(3, weights_attempt(id, "baseline", &base, &hex('4', 64), "lora")).await; // ok, content_ok false -> rejected
+    up(4, weights_attempt(id, &run(1), &hex('2', 64), &hex('5', 64), "lora")).await; // chained, open
+    // skipped
+    let mut s1 = weights_attempt(id, "baseline", &base, &hex('6', 64), "lora");
+    s1["trial_schema"] = json!(1);
+    up(5, s1).await; // schema 1 with weights
+    let mut both = weights_attempt(id, "baseline", &base, &hex('6', 64), "lora");
+    both["patch_sha256"] = json!(hex('e', 64));
+    up(6, both).await; // both
+    let mut neither = weights_attempt(id, "baseline", &base, &hex('6', 64), "lora");
+    neither.as_object_mut().unwrap().remove("weights");
+    up(7, neither).await; // neither
+    up(8, weights_attempt(id, "baseline", &base, &hex('6', 64), "dense-diff")).await; // format not offered
+    up(9, weights_attempt(id, "baseline", &hex('7', 64), &hex('6', 64), "lora")).await; // wrong base hash
+    up(10, weights_attempt(id, &run(1), &base, &hex('6', 64), "lora")).await; // does not continue its parent's hash
+    // a patch attempt (schema 2) on the same task is fine
+    let mut patch = attempt_json(id, "Patch", [85.0, 86.1, 85.4]);
+    patch["trial_schema"] = json!(2);
+    up(11, patch).await;
+
+    let ck = |n: u32, attempt: &str, content_ok: Option<bool>| {
+        let mut c = check_json(id, attempt, "holds", [85.2, 85.9, 85.1]);
+        c["trial_schema"] = json!(2);
+        if let Some(v) = content_ok {
+            c["content_ok"] = json!(v);
+        }
+        (n, c)
+    };
+    for (n, attempt, ok) in [(1, run(1), Some(true)), (2, run(2), None), (3, run(3), Some(false)), (4, run(11), None)] {
+        let (n, c) = ck(n, &attempt, ok);
+        upload(&t, &carol[0], "ver-lab", &format!("check.wts.{n}"), json!({ "kind": "check", "task": id, "attempt": attempt }), "check.json", bytes(&c)).await;
+    }
+
+    let (c, d) = json_call(&t, "GET", "/api/v1/trials/task-lab/wts", None, None, Value::Null).await;
+    assert_eq!(c, StatusCode::OK, "{d}");
+    let got: Vec<(String, String)> = d["attempts"].as_array().unwrap().iter().map(|a| (a["run"].as_str().unwrap().to_string(), a["status"].as_str().unwrap().to_string())).collect();
+    let want: Vec<(String, &str)> = vec![(run(1), "accepted"), (run(2), "rejected"), (run(3), "rejected"), (run(4), "open"), (run(11), "accepted")];
+    assert_eq!(got, want.iter().map(|(r, s)| (r.clone(), s.to_string())).collect::<Vec<_>>(), "{d}");
+    // a schema-2 patch attempt's check needs no content_ok
+    assert_eq!(d["attempts"][4]["attempt"]["trial_schema"], 2);
+    assert_eq!(d["attempts"][0]["attempt"]["weights"]["format"], "lora");
+    assert!(d["attempts"][0]["attempt"].get("patch_sha256").is_none());
+    assert_eq!(d["task"]["package"]["weights"]["formats"], json!(["lora", "sparse-diff"]));
+    let (_, l) = json_call(&t, "GET", "/api/v1/trials", None, None, Value::Null).await;
+    assert_eq!(l["tasks"].as_array().unwrap().len(), 1, "the schema-1 task with weights is skipped: {l}");
+}
+
+/// G3: siblings on the frontier step's parent are marked tied or not by the band; the step itself,
+/// attempts without a deciding check and attempts on other parents get null.
+#[tokio::test]
+async fn tie_band_marks_siblings() {
+    let t = app("tie");
+    let (_a, ada) = account(&t, "ada@example.org", Some("ada-lab"), &[("task-lab", true)]).await;
+    let (_b, bob) = account(&t, "bob@example.org", Some("bob-play"), &[("play-lab", true)]).await;
+    let (_c, carol) = account(&t, "carol@example.org", Some("carol-ver"), &[("ver-lab", true)]).await;
+    let id = "task-lab/tie";
+    upload(&t, &ada[0], "task-lab", "task.tie", json!({ "kind": "task" }), "task.json", bytes(&task_json("tie"))).await;
+    let run = |n: u32| format!("play-lab/attempt.tie.{n}");
+    for (n, parent) in [(1, "baseline".to_string()), (2, "baseline".into()), (3, "baseline".into()), (4, "baseline".into()), (5, run(1))] {
+        let mut a = attempt_json(id, &format!("a{n}"), [85.0, 86.1, 85.4]);
+        a["parent"] = json!(parent);
+        upload(&t, &bob[0], "play-lab", &format!("attempt.tie.{n}"), json!({ "kind": "attempt", "task": id }), "attempt.json", bytes(&a)).await;
+    }
+    // hidden parent scores are [83.4, 83.8, 83.3]
+    // 1: diffs 2.2, 1.8, 2.0 -> gain 2.0, se 0.1155 (the frontier step, first holding check)
+    // 2: diffs 1.9, 1.5, 1.7 -> gain 1.7, se 0.1155: 0.3 <= 1.96 * 0.1633 = 0.320 -> tied
+    // 3: diffs 1.6, 1.4, 1.5 -> gain 1.5, se 0.0577: 0.5 > 1.96 * 0.1291 = 0.253 -> not tied
+    // 4: no check -> null
+    for (k, n, d) in [(1, 1, [2.2, 1.8, 2.0]), (2, 2, [1.9, 1.5, 1.7]), (3, 3, [1.6, 1.4, 1.5])] {
+        let s = [83.4 + d[0], 83.8 + d[1], 83.3 + d[2]];
+        let a = run(n);
+        upload(&t, &carol[0], "ver-lab", &format!("check.tie.{k}"), json!({ "kind": "check", "task": id, "attempt": a }), "check.json", bytes(&check_json(id, &a, "holds", s))).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+    let (c, d) = json_call(&t, "GET", "/api/v1/trials/task-lab/tie", None, None, Value::Null).await;
+    assert_eq!(c, StatusCode::OK, "{d}");
+    assert_eq!(d["frontier"], json!([run(1)]));
+    let tie: Vec<&Value> = d["attempts"].as_array().unwrap().iter().map(|a| &a["tied_with_frontier_step"]).collect();
+    assert_eq!(tie, [&Value::Null, &json!(true), &json!(false), &Value::Null, &Value::Null], "{d}");
+}

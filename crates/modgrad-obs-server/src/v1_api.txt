@@ -242,14 +242,22 @@ Accounts (sign in on the web)
                                    of public projects whose meta.extra.trial.kind is task, attempt or check
                                    (names <project>/task.<slug>, attempt.<slug>.<n>, check.<slug>.<n>; file
                                    task.json, attempt.json, check.json, ≤64 KiB, strict); invalid ones are
-                                   skipped. Cached up to 60 s. Design: docs/design/trials.md
+                                   skipped. trial_schema 1 and 2 are read; schema 2 adds package.weights on a task and
+                                   attempt.weights (format, parent_content_hash, content_hash, artifacts) instead of
+                                   patch_sha256 (exactly one; schema 1 with weights is skipped), and the optional
+                                   check flag content_ok (a weight attempt's check without true is invalid).
+                                   Cached up to 60 s. Design: docs/design/trials.md
   GET    /api/v1/trials/<project>/<slug>
                                    {task: <task.json>, author, attempts: [{run, author, attempt: <attempt.json>,
                                    dev: {gain, se}, checks: [{run, author, listed (author is one of the task's
                                    verifiers), check: <check.json>, hidden: {gain, se}}], status: accepted |
                                    rejected | disputed | open (from checks by listed verifiers)}], frontier: [run
                                    ids from the baseline], truncated}; gain, se: paired by seed from the scores
-                                   (sign flipped when lower is better). At most 200 tasks, 2000 attempts per task,
+                                   (sign flipped when lower is better). Each attempt also has tied_with_frontier_step:
+                                   true | false | null (design G3: for an attempt with a deciding check on the
+                                   same parent as a frontier step, true when best_gain - gain <= 1.96 * sqrt(se^2
+                                   + se_best^2) of the deciding hidden gains; null for the step itself, an attempt
+                                   without a deciding check, or a parent with no frontier step). At most 200 tasks, 2000 attempts per task,
                                    20 checks per attempt (truncated: true). 404: unknown task or not public.
   POST   /api/v1/me/projects       {"name", "visibility"?: "private"|"public"} -> 201; 409 name_taken; 400 bad_name
                                    name: 3-40 of a-z 0-9 '-', not anon-…, not reserved

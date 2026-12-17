@@ -22,7 +22,7 @@ export default function CopyCode(props: { text: string; label: string; class?: s
   };
   return (
     <div class={`relative ${props.class ?? ""}`}>
-      <pre class="code !pr-24 !m-0 text-[.84rem]" tabindex="0" aria-label={props.label}><code>{props.text}</code></pre>
+      <pre class="code !pr-24 lt-sm:!pr-4 lt-sm:!pt-11 !m-0 text-[.84rem]" tabindex="0" aria-label={props.label}><code>{props.text}</code></pre>
       <button
         type="button"
         onClick={copy}

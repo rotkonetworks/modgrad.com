@@ -8,13 +8,12 @@ on:
 env:
   CONTAINER_NAME: modgrad-com
   API_CONTAINER: modgrad-api
-  # modgrad-server (deploy/obs/Containerfile): the dashboard, sign-in and API under /app
-  APP_CONTAINER: modgrad-app
-  APP_VOLUME: modgrad-app-data
-  APP_PUBLIC_URL: https://modgrad.com/app
-  # the SSH door (python train.py | ssh -p 2222 modgrad.com); see the run step
-  APP_SSH_PORT: 2222
-  # cargo parallelism for the image build on the host (keep modest)
+  # RETIRED: the old modgrad-server that ran here at https://modgrad.com/app. The app is
+  # https://app.modgrad.com on its own host, deployed separately (deploy/app/); this workflow no
+  # longer builds or runs it, and nginx redirects /app and /app/* there. The names below are kept
+  # only so the "Retire the old /app" part of the deploy script can export its data and remove it.
+  OLD_APP_CONTAINER: modgrad-app
+  OLD_APP_VOLUME: modgrad-app-data
   NETWORK: modgrad-net
   CONTAINER_PORT: 55560
   API_PORT: 3001
@@ -42,31 +41,8 @@ jobs:
             exit 1
           fi
 
-          # The app image is rebuilt only when its sources change: tag it with
-          # a hash of the trees that go into it.
-          echo "APP_SRC=$(git ls-tree -r HEAD -- Cargo.toml Cargo.lock .containerignore crates obs/web deploy/obs | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
-
-          # ship the static site, the node services and the nginx config; the app
-          # image is built below, on this runner (the host has 2 cores and ~1 GB)
+          # ship the static site, the node services and the nginx config
           tar czf site.tar.gz dist/ server/ deploy/
-
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3 (pinned by commit: these steps hold DEPLOY_KEY)
-
-      # modgrad-server + CLI (native) and the dashboard with its wasm, in one
-      # image; layers and the cargo cache mounts persist in the Actions cache
-      - name: Build app image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6 (pinned by commit: these steps hold DEPLOY_KEY)
-        with:
-          context: .
-          file: deploy/obs/Containerfile
-          build-args: JOBS=4
-          tags: localhost/${{ env.APP_CONTAINER }}:${{ env.APP_SRC }}
-          load: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Save app image
-        run: docker save localhost/${{ env.APP_CONTAINER }}:${{ env.APP_SRC }} | gzip > app-image.tar.gz && ls -lh app-image.tar.gz
 
       - name: Upload site
         uses: appleboy/scp-action@5878fc908fe21ff5041828e0e01da8a0f89f18c5 # v0.1.5 (pinned by commit: these steps hold DEPLOY_KEY)
@@ -74,7 +50,7 @@ jobs:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
-          source: site.tar.gz,app-image.tar.gz
+          source: site.tar.gz
           target: /home/${{ secrets.DEPLOY_USER }}/
 
       - name: Deploy containers
@@ -83,12 +59,11 @@ jobs:
           JMAP_URL: ${{ secrets.JMAP_URL }}
           JMAP_USER: ${{ secrets.JMAP_USER }}
           JMAP_PASS: ${{ secrets.JMAP_PASS }}
-          APP_SRC: ${{ env.APP_SRC }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_KEY }}
-          envs: JMAP_URL,JMAP_USER,JMAP_PASS,APP_SRC
+          envs: JMAP_URL,JMAP_USER,JMAP_PASS
           command_timeout: 15m
           script: |
             set -e
@@ -110,65 +85,6 @@ jobs:
 
             # shared network for nginx ↔ api
             podman network exists ${{ env.NETWORK }} || podman network create ${{ env.NETWORK }}
-
-            # ── modgrad-app: modgrad-server + the dashboard, at https://modgrad.com/app ──
-            # Built on the Actions runner and shipped as app-image.tar.gz, tagged
-            # with APP_SRC (a hash of the trees that go into it); loaded only when
-            # this host does not have that tag yet.
-            : "${APP_SRC:?APP_SRC (the app source hash) was not passed}"
-            APP_IMAGE=localhost/${{ env.APP_CONTAINER }}:$APP_SRC
-            if ! podman image exists "$APP_IMAGE"; then
-              gunzip -c app-image.tar.gz | podman load
-              podman tag "$APP_IMAGE" localhost/${{ env.APP_CONTAINER }}:latest
-            fi
-            rm -f app-image.tar.gz
-            # accounts, sessions, tokens, runs, boards and the SSH host key; back it up
-            podman volume exists ${{ env.APP_VOLUME }} || podman volume create ${{ env.APP_VOLUME }}
-            podman stop ${{ env.APP_CONTAINER }} 2>/dev/null || true
-            podman rm ${{ env.APP_CONTAINER }} 2>/dev/null || true
-            # Sign-in mail goes out through the same Stalwart account as the contact
-            # form (From = JMAP_USER). The secrets go in by name (-e VAR), not on the
-            # command line. HTTP/3 is off (no --h3): QUIC would need a UDP port and a
-            # certificate on this host.
-            # SSH door: published on the host's loopback port APP_SSH_PORT only. It is
-            # reachable from outside once the OPERATOR forwards a public TCP port to
-            # 127.0.0.1:APP_SSH_PORT (haproxy tcp mode, or the firewall; plain TCP, not
-            # HTTP). Until then the sign-in page shows an `ssh -p 2222 modgrad.com login`
-            # that does not connect.
-            MODGRAD_JMAP_URL="${JMAP_URL%/}/.well-known/jmap" \
-            MODGRAD_JMAP_USER="$JMAP_USER" \
-            MODGRAD_JMAP_PASS="$JMAP_PASS" \
-            podman run -d \
-              --name ${{ env.APP_CONTAINER }} \
-              --network ${{ env.NETWORK }} \
-              -p 127.0.0.1:${{ env.APP_SSH_PORT }}:2222 \
-              -v ${{ env.APP_VOLUME }}:/data \
-              -e MODGRAD_JMAP_URL -e MODGRAD_JMAP_USER -e MODGRAD_JMAP_PASS \
-              --memory 700m --memory-swap 700m --pids-limit 512 \
-              --cap-drop ALL --security-opt no-new-privileges \
-              --restart unless-stopped \
-              "$APP_IMAGE" \
-              --public-url ${{ env.APP_PUBLIC_URL }} \
-              --mail jmap \
-              --ssh 0.0.0.0:2222 \
-              --mcp \
-              --quota-account-mb 1024 --quota-any-account --quota-anon-mb 200 --quota-runs-per-project 100 \
-              --anon-retention-days 30 --retention-dry-run \
-              --trust-proxy 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7
-            # (free-tier sizes: placeholders until decided; docs/design/obs-storage.md §2.3)
-            # retention only logs what it would delete until --retention-dry-run is removed
-            # nginx resolves modgrad-app when it starts: refuse to go on (and leave
-            # the running nginx alone) if the app did not come up
-            sleep 3
-            if [ "$(podman inspect -f '{{.State.Running}}' ${{ env.APP_CONTAINER }} 2>/dev/null)" != "true" ]; then
-              echo "modgrad-app failed to start"
-              podman logs ${{ env.APP_CONTAINER }}
-              exit 1
-            fi
-            # keep the current image and :latest; drop older source-hash tags
-            podman images --format '{{.Repository}}:{{.Tag}}' \
-              | grep '/${{ env.APP_CONTAINER }}:' | grep -v ":$APP_SRC\$" | grep -v ':latest$' \
-              | xargs -r podman rmi 2>/dev/null || true
 
             # build + (re)start the contact-form service
             podman build -t ${{ env.API_CONTAINER }}:latest ./modgrad-src/server
@@ -221,21 +137,54 @@ jobs:
               exit 1
             fi
 
-            # the app through nginx: sign-in methods (API) and the dashboard page
-            if ! curl -fs http://127.0.0.1:${{ env.CONTAINER_PORT }}/app/api/v1/auth/methods | grep -q '"email":true'; then
-              echo "modgrad-app API not responding through nginx at /app/"
-              podman logs --tail 50 ${{ env.APP_CONTAINER }}
-              exit 1
+            # /app and /app/* redirect to the app's own origin, path and query kept
+            got="$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' http://127.0.0.1:${{ env.CONTAINER_PORT }}/app)"
+            [ "$got" = "301 https://app.modgrad.com/" ] || { echo "/app: expected a 301 to https://app.modgrad.com/, got: $got"; exit 1; }
+            got="$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' 'http://127.0.0.1:${{ env.CONTAINER_PORT }}/app/a/b?q=1')"
+            [ "$got" = "301 https://app.modgrad.com/a/b?q=1" ] || { echo "/app/a/b?q=1: expected a 301 to https://app.modgrad.com/a/b?q=1, got: $got"; exit 1; }
+
+            # ── Retire the old /app (modgrad-server at https://modgrad.com/app) ──
+            # It ran here until the app moved to https://app.modgrad.com. Its volume holds accounts,
+            # sessions, tokens, runs, boards and the SSH host key, so it is NOT deleted until a safety
+            # export of it exists: a tar in the deploy user's home,
+            #   ~/modgrad-app-data-<UTC timestamp>.tar   (mode 600: it holds session tokens and keys)
+            # The container is stopped first so the export is a consistent snapshot (nothing writes
+            # during it); stopping is reversible. If the export fails or does not read back as a tar,
+            # the container is started again and the deploy fails, with the volume untouched.
+            # Only after a verified export are the container and the volume removed. The image
+            # (localhost/modgrad-app:*) is kept: image + tar is the way back. Done after the site is
+            # up and checked, so a failure here never leaves the site down. Every later deploy finds
+            # neither the container nor the volume and does nothing here.
+            # Restore, if ever needed: podman volume create modgrad-app-data &&
+            #   podman volume import modgrad-app-data ~/modgrad-app-data-<ts>.tar
+            #   (or untar it into the volume's mountpoint from `podman volume inspect`).
+            if podman container exists ${{ env.OLD_APP_CONTAINER }} || podman volume exists ${{ env.OLD_APP_VOLUME }}; then
+              podman stop ${{ env.OLD_APP_CONTAINER }} 2>/dev/null || true
+              if podman volume exists ${{ env.OLD_APP_VOLUME }}; then
+                EXPORT="/home/${{ secrets.DEPLOY_USER }}/${{ env.OLD_APP_VOLUME }}-$(date -u +%Y%m%dT%H%M%SZ).tar"
+                OLD_UMASK="$(umask)"; umask 077
+                podman volume export ${{ env.OLD_APP_VOLUME }} --output "$EXPORT" 2>/dev/null || rm -f "$EXPORT"
+                if ! { [ -s "$EXPORT" ] && tar -tf "$EXPORT" > /dev/null 2>&1; }; then
+                  # older podman (no `volume export`) or it could not read the files: read the volume
+                  # through a container instead (nginx:alpine is already on this host)
+                  podman run --rm -v ${{ env.OLD_APP_VOLUME }}:/data:ro --entrypoint tar docker.io/library/nginx:alpine \
+                    -C /data -cf - . > "$EXPORT" || rm -f "$EXPORT"
+                fi
+                umask "$OLD_UMASK"
+                if [ -s "$EXPORT" ] && tar -tf "$EXPORT" > /dev/null 2>&1; then
+                  chmod 600 "$EXPORT"
+                  echo "old /app data exported: $EXPORT ($(tar -tf "$EXPORT" | wc -l) entries, $(du -h "$EXPORT" | cut -f1))"
+                else
+                  echo "old /app: the safety export of ${{ env.OLD_APP_VOLUME }} failed; nothing removed, the container is started again"
+                  rm -f "$EXPORT"
+                  podman start ${{ env.OLD_APP_CONTAINER }} 2>/dev/null || true
+                  exit 1
+                fi
+              fi
+              podman rm -f ${{ env.OLD_APP_CONTAINER }} 2>/dev/null || true
+              podman volume rm ${{ env.OLD_APP_VOLUME }} 2>/dev/null || true
+              echo "old /app retired: container ${{ env.OLD_APP_CONTAINER }} and volume ${{ env.OLD_APP_VOLUME }} removed"
             fi
-            # `/` answers curl's */* with the plain-text quickstart; ask for HTML like a browser
-            curl -fs -H 'Accept: text/html' http://127.0.0.1:${{ env.CONTAINER_PORT }}/app/ | grep -q 'id="app"' || {
-              echo "modgrad-app dashboard not served at /app/"
-              exit 1
-            }
-            curl -fs http://127.0.0.1:${{ env.CONTAINER_PORT }}/app/llms.txt | grep -q 'QUICKSTART' || {
-              echo "modgrad-app quickstart not served at /app/llms.txt"
-              exit 1
-            }
 
             rm -f site.tar.gz
             rm -rf modgrad-src

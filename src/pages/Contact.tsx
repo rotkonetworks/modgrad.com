@@ -13,7 +13,7 @@ export default function Contact() {
   useDocMeta(() => ({
     title: "Community & contact",
     description:
-      "Ask questions in the open on GitHub Discussions, file issues, or get in touch about building on modgrad or funding where it's headed.",
+      "Ask questions on GitHub Discussions, file issues, or write to us about building on modgrad or funding it.",
     path: "/contact",
   }));
 
@@ -63,9 +63,8 @@ export default function Contact() {
         Get in <span class="grad-text">touch.</span>
       </h1>
       <p class="mt-4 text-dim text-[1.05rem] max-w-[58ch] leading-relaxed">
-        Technical questions are best asked in the open, where the answers help
-        everyone. For private inquiries (building on modgrad, or funding where it's
-        headed), use the form.
+        Ask technical questions in the open, where the answers help everyone. For
+        anything private, such as building on modgrad or funding it, use the form.
       </p>
 
       <div use:reveal class="grid lg:grid-cols-[1.1fr_0.9fr] gap-5 mt-10">
@@ -78,8 +77,7 @@ export default function Contact() {
                 <div class="text-3xl grad-text font-mono mb-3">∇</div>
                 <h2 class="text-xl mb-2">Message sent.</h2>
                 <p class="text-dim text-sm leading-relaxed max-w-[34ch] mx-auto">
-                  Thanks. It's on its way to the team, and we'll reply to the address
-                  you gave.
+                  Thanks. We'll reply to the address you gave.
                 </p>
               </div>
             }
@@ -109,7 +107,7 @@ export default function Contact() {
                 {status() === "sending" ? "Sending…" : "Send message →"}
               </button>
               <p class="text-xs text-mute leading-relaxed">
-                Goes straight to the modgrad inbox. We never share your address.
+                We never share your address.
               </p>
             </form>
           </Show>
@@ -121,8 +119,7 @@ export default function Contact() {
             <div class="eyebrow mb-3">Open forum</div>
             <h2 class="text-lg mb-2">Ask in public</h2>
             <p class="text-sm text-dim leading-relaxed mb-4">
-              Questions, ideas, and design discussion happen on GitHub Discussions,
-              searchable, and open to everyone.
+              Questions, ideas and design discussion, on GitHub Discussions.
             </p>
             <a href={site.discussions} target="_blank" rel="noopener" class="btn btn-ghost w-full justify-center">
               Open Discussions ↗
@@ -132,12 +129,12 @@ export default function Contact() {
             <div class="eyebrow mb-3">Found a bug?</div>
             <h2 class="text-lg mb-2">File an issue</h2>
             <p class="text-sm text-dim leading-relaxed mb-4">
-              Bug reports and feature requests live on the issue tracker, next to the
-              source.
+              Bugs and feature requests: one tracker for app.modgrad.com, one for the
+              Rust SDK.
             </p>
             <div class="flex gap-2">
-              <a href={site.issues} target="_blank" rel="noopener" class="btn btn-ghost flex-1 justify-center">Issues ↗</a>
-              <a href={site.repo} target="_blank" rel="noopener" class="btn btn-ghost flex-1 justify-center">Source ↗</a>
+              <a href={site.trackerIssues} target="_blank" rel="noopener" class="btn btn-ghost flex-1 justify-center">App issues ↗</a>
+              <a href={site.issues} target="_blank" rel="noopener" class="btn btn-ghost flex-1 justify-center">SDK issues ↗</a>
             </div>
           </div>
         </div>

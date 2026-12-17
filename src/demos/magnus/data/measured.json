@@ -1,0 +1,71 @@
+{
+  "script": "scripts/measure-magnus.ts",
+  "what": "Top 5 nearest stored entries vote; the page names the game with the most votes (ties: the earlier hit). right_game: that game is the cue's game. right_white/right_black: the named game's White/Black is the cue game's.",
+  "not_section_12": "carlsen-test.md section 12 grades an 8-way choice per question; this is the open recall the page shows, so the numbers differ.",
+  "store": {
+    "budget_bytes_per_game": 32,
+    "code_bytes": 316504,
+    "code_entries": 39563,
+    "encoder_params": 426560,
+    "games": 10000,
+    "near_sub_bytes": 320000,
+    "near_sub_entries": 10000
+  },
+  "far_mean_plies_to_nearest_kept": {
+    "learned": 4.762,
+    "near-sub": 20.73
+  },
+  "results": {
+    "near": {
+      "cues": 2000,
+      "arms": {
+        "raw": {
+          "right_game": 0.507,
+          "right_white": 0.5145,
+          "right_black": 0.5115
+        },
+        "sketch": {
+          "right_game": 0.427,
+          "right_white": 0.434,
+          "right_black": 0.43
+        },
+        "learned": {
+          "right_game": 0.7035,
+          "right_white": 0.706,
+          "right_black": 0.7065
+        }
+      }
+    },
+    "far": {
+      "cues": 2000,
+      "arms": {
+        "raw": {
+          "right_game": 0.1495,
+          "right_white": 0.1605,
+          "right_black": 0.1585
+        },
+        "sketch": {
+          "right_game": 0.3905,
+          "right_white": 0.3945,
+          "right_black": 0.396
+        },
+        "learned": {
+          "right_game": 0.6455,
+          "right_white": 0.656,
+          "right_black": 0.653
+        }
+      }
+    }
+  },
+  "parity": {
+    "cues_checked": 200,
+    "mismatches": 0
+  },
+  "timing_ms": {
+    "load": 19,
+    "recall_median": 0.47,
+    "recall_p99": 2.2
+  },
+  "sdk_commit": "8a0adfed0b33fb924a49ebe65a1571e175b895ef",
+  "measured": "2026-11-02"
+}

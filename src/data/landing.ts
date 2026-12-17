@@ -1,88 +1,107 @@
 // Landing-page copy, as plain data. Home.tsx renders it and prerender.ts writes the
 // same text into the static HTML, so crawlers and no-JS readers get the real page.
-// Claims here must match docs/design/obs-*.md and deploy/app/lxc/README.md, and the
-// quickstart must work against the live app as written (checked 2026-11-02 with the
-// unmodified wandb package).
+// Every number comes from a recorded result (src/research/results.md, which cites the
+// design notes); the tracker quickstart was run against the live app (2026-11-02).
+
+import { repos } from "./copy";
 
 export const hero = {
-  h1: "Track your training runs. No signup to start.",
-  sub: "Keep the wandb package you already use and point it here. Run your script, open the board, watch it live. Open source, on our own servers.",
-  stepGet: "1. Get a project. No account: this prints its board link and a token.",
-  get: `curl -s -X POST \\
-  https://app.modgrad.com/api/v1/projects`,
-  stepRun: "2. Run your wandb script unchanged, with the token.",
-  run: `export WANDB_BASE_URL=https://app.modgrad.com
-export WANDB_API_KEY=<token>
-python train.py`,
-  note: "Leave the project name out of wandb.init(), or set it to the one the token is for.",
-  shot: "/board.webp",
-  shotAlt: "A modgrad board: loss and accuracy charts for seven runs, with mean and standard deviation over seeds",
-  shotCaption: "A real board: seven runs of three model sizes, mean ± sd over seeds.",
-  primary: "Start tracking",
-  secondary: "Open the app",
+  h1: "AI that remembers, and that you can see inside.",
+  sub: "We are a small research lab working on memory and interpretability. We build Continuous Thought Machines in Rust, publish our test verdicts, misses included, and built the tracker we use to watch it all.",
+  primary: "See the demos",
+  primaryHref: "/demos",
+  secondary: "Track your own runs",
+  secondaryHref: "#track",
 } as const;
 
-export const sections = {
-  noAccount: {
-    id: "no-account",
-    h2: "No account to start.",
-    body: [
-      "A project needs no account. You get a token that can write to it and a board link anyone you send it to can watch.",
-      "The project is kept for 30 days. Sign in any time before then and claim it, and it is yours to keep, private or public.",
-    ],
+// Three results, each with the demo or research note that shows it.
+export const evidence = {
+  id: "evidence",
+  h2: "What we have measured.",
+  cards: [
+    {
+      tag: "reasoning",
+      title: "Solves bigger mazes when given more ticks",
+      body: "Trained only on 11×11 mazes, a CTM that marks the path square by square (a simpler setup than the CTM paper's, which writes the route out as moves) solves 99.4% of new 11×11 mazes. A plain recurrent network that is not a CTM does that too. The CTM's edge is on bigger mazes, and it is modest: with the same budget for both, 4 ticks per side, it marks the exact path in 71% of 25×25 and 50% of 33×33 mazes, against 67% and 37% for that network. Walking the path it marks, it solves 89% and 77%, and 93% and 81% at 160 ticks, the most we tested (mean of 3 training seeds).",
+      href: "/demos/maze",
+      link: "Watch it solve a maze",
+    },
+    {
+      tag: "memory",
+      title: "Learns what to remember",
+      body: "Given 32 bytes per chess game, a small trained encoder recalls who played a position 26–27 points more often than random codes of the same size, picking among 8 players. It works on positions far from anything a raw-board memory keeps. The demo asks a different question, naming the one game out of 10,000, so its numbers differ.",
+      href: "/demos/magnus",
+      link: "Try the recall test",
+    },
+    {
+      tag: "interpretability",
+      title: "Records every neuron, checkpoint by checkpoint",
+      body: "Our neuron export records, for every neuron of a CTM at every saved checkpoint, the inputs that push it up and down. With it we tested a claim from Goodfire's essay “Neural Networks Are Already Clean”: that a neuron grows outward from what it already responds to. In two chess training runs it did not, by our pre-registered bar. We don't claim to know what the neurons compute yet. In our development SDK, not published yet.",
+      href: "/research/already-clean",
+      link: "Read the tests and their verdicts",
+    },
+  ],
+} as const;
+
+export const open = {
+  id: "open-science",
+  h2: "We publish the misses too.",
+  body: [
+    "The tests behind this site's claims are pre-registered: the question, the bar and the verdict rule are written down before the run. Then we publish the verdict, NO included. Several of our ideas failed that way, and the results page says so.",
+  ],
+  link: ["All results, with verdicts", "/research/results"],
+} as const;
+
+export const track = {
+  id: "track",
+  h2: "Track your own runs.",
+  sub: "The tracker we built for our research is free to use. Keep using wandb: point it here and watch the board update live. No signup to start.",
+  stepGet: "1. Press Start tracking. You get a board, its project name and a token.",
+  stepRun: "2. Run your script with them:",
+  run: `export WANDB_BASE_URL=https://app.modgrad.com
+export WANDB_API_KEY=<token>
+export WANDB_PROJECT=<project>
+python train.py`,
+  note: "If your script passes project= to wandb.init(), remove it: a token writes to one project.",
+  primary: "Start tracking",
+  primaryHref: "https://app.modgrad.com/#new",
+  shot: "/board.webp",
+  shotAlt: "A modgrad board: loss and accuracy charts for seven runs, with mean and standard deviation over seeds",
+  shotCaption: "Seven of our own runs, three model sizes, mean ± sd over seeds.",
+  // Boards people made public, fetched in the browser from the app; not in the static HTML, and
+  // hidden when the fetch fails or lists none (components/PublicBoards.tsx).
+  publicBoards: {
+    id: "public-boards",
+    h3: "Public boards",
+    sub: "Runs other people chose to share. Open one to see the whole board.",
+    api: "https://app.modgrad.com/api/v1/explore?limit=6",
+    limit: 6,
+    boardHref: "https://app.modgrad.com/#project=",
+    open: "Open board",
+    updated: "updated",
+    all: "Explore all",
+    allHref: "https://app.modgrad.com/#explore",
   },
-  browser: {
-    id: "your-browser",
-    h2: "Your browser reads your data.",
-    body: [
-      "A run is a plain append-only file. The server stores it and serves the bytes, nothing more. Your browser parses it (Rust compiled to wasm, on several threads) and draws the charts, trends and forecasts.",
-      "That is why the server stays fast when many people watch live runs. It is also why private projects are simple: the server never has to understand your data. End-to-end encrypted projects build on the same split. They are designed, not built yet.",
-    ],
-  },
-  works: {
-    id: "works-with",
-    h2: "Works with what you have.",
-    items: [
-      ["The W&B SDK", "The unmodified wandb package, conformance-tested against its client. A modgrad package with the same API is coming to PyPI."],
-      ["Plain HTTP", "A small JSON API. Log from curl, from Rust, from anything."],
-      ["An SSH pipe", "python train.py 2>&1 | ssh ssh.modgrad.com. Your SSH key is your account."],
-      ["MCP for agents", "An endpoint where an agent can read your runs and analyse them."],
-    ],
-  },
-  neurons: {
-    id: "neurons",
-    h2: "Next: watch the neurons, not just the loss.",
-    body: [
-      "Trackers show you scalars. Interpretability tools study a finished model. We are building the view in between: at each checkpoint, every unit's strongest inputs up and down, how its activations are spread, and who reads it, so you can follow one neuron through training.",
-      "The same summaries give early warnings any run can use: one unit swallowing the signal, units going dead, a layer collapsing to a few directions. The summaries are computed in your training process, at about 3% of a forward pass. Raw activations never leave it.",
-      "This is in progress, not in the app yet. The format and the health metrics are built; the view comes next.",
-    ],
-  },
-  pricing: {
-    id: "pricing",
-    h2: "Free to start.",
-    body: [
-      "Every account gets 1 GB of storage free. Anonymous projects get 200 MB for their 30 days. Paid plans for bigger runs and longer history are coming.",
-    ],
-  },
-  research: {
-    id: "research",
-    h2: "What we build with it.",
-    body: [
-      "modgrad started as a Rust library for Continuous Thought Machines: small recurrent networks that think over many internal ticks, wired together as a brain of regions. The tracker is what we built to watch those runs. The research goes on, and it is open.",
-    ],
-    links: [
-      ["The Continuous Thought Machine", "/docs/continuous-thought-machine"],
-      ["The Rust crates", "/docs/crates"],
-      ["Watch a small brain think, in your browser", "/play"],
-    ],
-  },
-  status: {
-    id: "status",
-    h2: "Status: early beta.",
-    body: [
-      "Passkeys, SSH keys and zafu sign-in work. Email sign-in is off for now, and Hugging Face and GitHub sign-in are coming soon.",
-      "It runs on Rotko Networks' own servers, hardened, and has been through repeated rounds of adversarial security review. It is still early: expect rough edges, and tell us about them on GitHub.",
-    ],
-  },
+  // [term, description, docs page the term links to]
+  works: [
+    ["wandb", "The unmodified Python package. 25 compatibility tests, all passing.", "/docs/quickstart"],
+    ["HTTP", "A small JSON API, for curl or any language.", "/docs/http-api"],
+    ["SSH", "python train.py 2>&1 | ssh ssh.modgrad.com — your key is your identity.", "/docs/ssh"],
+    ["MCP", "Let an agent read and analyse your runs.", "/docs/mcp"],
+    ["Rust", "Print step lines and pipe them over SSH, or post JSON rows.", "/docs/log-from-rust"],
+  ],
+  details: [
+    "Every board has a link you can send to anyone. Sign in and claim a board to keep it, public or private; an unclaimed board started with Start tracking or a token is deleted after 30 days without new data.",
+    "Your browser draws the charts: the server sends a run's bytes and Rust compiled to WebAssembly parses them, so a popular run costs the server little.",
+    "1 GB free per account, 200 MB for an unclaimed board. Paid plans for bigger runs are coming.",
+  ],
+} as const;
+
+export const status = {
+  id: "status",
+  h2: "Early beta.",
+  body: [
+    "Sign in with a passkey, an SSH key or zafu; Hugging Face and GitHub sign-in are coming. Everything runs on Rotko Networks' own servers.",
+  ],
+  issues: ["Report a problem", repos.trackerIssues],
 } as const;

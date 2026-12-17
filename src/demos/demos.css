@@ -1,0 +1,27 @@
+/* /demos: chess squares and small pieces shared by the demos. */
+:root, [data-theme="light"] {
+  --sq-light: #ece4d4;
+  --sq-dark: #b9a98d;
+  --sq-mark: rgba(98, 67, 217, 0.28);
+  --sq-coord: rgba(27, 24, 34, 0.55);
+}
+[data-theme="dark"] {
+  --sq-light: #cfc6b4;
+  --sq-dark: #8f8169;
+  --sq-mark: rgba(167, 139, 250, 0.45);
+  --sq-coord: rgba(20, 19, 26, 0.6);
+}
+.seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: 6px; overflow: hidden; }
+.seg button { padding: .42rem .8rem; font-size: .9rem; color: var(--text-dim); background: transparent; border: 0; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--line-2); }
+.seg button[aria-pressed="true"] { background: var(--text); color: var(--bg); }
+.seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.skel { background: linear-gradient(90deg, var(--bg-2), var(--bg-3), var(--bg-2)); background-size: 200% 100%; animation: skel 1.3s ease-in-out infinite; border-radius: 4px; }
+@keyframes skel { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .skel { animation: none; } }
+.ok { color: var(--pos); }
+.miss { color: var(--warn); }
+.hit-true { outline: 2px solid var(--pos); outline-offset: 1px; border-radius: 3px; }
+.fade-in { animation: fadein .25s ease both; }
+@keyframes fadein { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+input[type="range"].scrub { width: 100%; accent-color: var(--accent); }

@@ -1,17 +1,32 @@
-import { A, useParams } from "@solidjs/router";
-import { For, Show, createMemo } from "solid-js";
+import { A, Navigate, useLocation, useParams } from "@solidjs/router";
+import { For, Show, createEffect, createMemo, onCleanup } from "solid-js";
 import { useDocMeta } from "@/lib/meta";
-import { adjacent, getPage, sections } from "@/lib/docs";
+import { adjacent, collections, getPage, type Collection } from "@/lib/docs";
+import { redirects } from "@/data/redirects";
 
-export default function Docs() {
+export function DocsPage() {
+  return <DocsView c={collections.docs} />;
+}
+
+export function ResearchPage() {
+  return <DocsView c={collections.research} />;
+}
+
+export default DocsPage;
+
+function DocsView(props: { c: Collection }) {
   const params = useParams();
-  const page = createMemo(() => getPage(params.slug));
+  const loc = useLocation();
+  const c = () => props.c;
+  const sections = () => c().sections;
+  const page = createMemo(() => getPage(c(), params.slug));
+  const moved = () => (page() ? undefined : redirects[loc.pathname.replace(/\/$/, "")]);
 
   useDocMeta(() => {
     const p = page();
     return p
-      ? { title: p.title, description: p.description, path: `/docs/${p.slug}` }
-      : { title: "Docs", path: "/docs" };
+      ? { title: p.title, description: p.description, path: `${c().base}/${p.slug}` }
+      : { title: c().label, path: c().base };
   });
 
   return (
@@ -19,18 +34,18 @@ export default function Docs() {
       {/* sidebar */}
       <aside class="hidden lg:block">
         <nav class="sticky top-[78px] flex flex-col gap-6 max-h-[calc(100vh-100px)] overflow-y-auto pr-2">
-          <For each={sections}>
+          <For each={sections()}>
             {(sec) => (
               <div>
                 <div class="eyebrow mb-2.5">{sec.title}</div>
                 <ul class="flex flex-col gap-0.5 border-l border-line">
                   <For each={sec.pages}>
                     {(p) => {
-                      const active = () => params.slug === p.slug;
+                      const active = () => (params.slug ?? c().pages[0]?.slug) === p.slug;
                       return (
                         <li>
                           <A
-                            href={`/docs/${p.slug}`}
+                            href={`${c().base}/${p.slug}`}
                             class="block pl-3.5 py-1 text-[.875rem] -ml-px border-l transition-colors"
                             classList={{
                               "border-transparent text-dim hover:text-base": !active(),
@@ -52,29 +67,68 @@ export default function Docs() {
       </aside>
 
       {/* content */}
-      <main class="min-w-0">
+      <div class="min-w-0">
+        {/* below lg the sidebar is hidden: the same list, folded */}
+        <details class="lg:hidden mb-8 border border-line rounded">
+          <summary class="cursor-pointer px-4 py-2.5 text-[.9rem] font-550">{c().label}: all pages</summary>
+          <nav class="px-4 pb-3 flex flex-col gap-4">
+            <For each={sections()}>
+              {(sec) => (
+                <div>
+                  <div class="eyebrow mb-1.5">{sec.title}</div>
+                  <ul class="flex flex-col gap-0.5">
+                    <For each={sec.pages}>
+                      {(p) => (
+                        <li>
+                          <A
+                            href={`${c().base}/${p.slug}`}
+                            class="block py-1 text-[.9rem]"
+                            onClick={(e) => e.currentTarget.closest("details")?.removeAttribute("open")}
+                            classList={{
+                              "text-dim": (params.slug ?? c().pages[0]?.slug) !== p.slug,
+                              "text-base font-550": (params.slug ?? c().pages[0]?.slug) === p.slug,
+                            }}
+                          >
+                            {p.title}
+                          </A>
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                </div>
+              )}
+            </For>
+          </nav>
+        </details>
         <Show
           when={page()}
           fallback={
-            <div class="prose">
-              <h1>Page not found</h1>
-              <p>
-                That doc doesn’t exist. <A href="/docs">Back to the docs index →</A>
-              </p>
-            </div>
+            <Show
+              when={moved()}
+              fallback={
+                <div class="prose">
+                  <h1>Page not found</h1>
+                  <p>
+                    That page doesn’t exist. <A href="/docs">Docs →</A> <A href="/research">Research →</A>
+                  </p>
+                </div>
+              }
+            >
+              {(to) => <Navigate href={to()} />}
+            </Show>
           }
         >
           {(p) => (
             <>
               <div class="eyebrow mb-3">{p().section}</div>
-              <article class="prose" innerHTML={p().html} />
+              <article class="prose" innerHTML={p().html} ref={(el) => mountFigures(el, () => p().html)} />
 
               <nav class="grad-rule mt-14 mb-6" />
-              <PrevNext slug={p().slug} />
+              <PrevNext c={c()} slug={p().slug} />
             </>
           )}
         </Show>
-      </main>
+      </div>
 
       {/* on-page toc */}
       <aside class="hidden xl:block">
@@ -99,13 +153,46 @@ export default function Docs() {
   );
 }
 
-function PrevNext(props: { slug: string }) {
-  const nav = createMemo(() => adjacent(props.slug));
+/** Mounts the interactive figures of a page (```figure <name> slots, see docs-build.ts) when
+ *  they come near the viewport; the figure code is a separate chunk loaded only then. */
+function mountFigures(el: HTMLElement, html: () => string) {
+  createEffect(() => {
+    html(); // re-run when the page (and so the article's HTML) changes
+    const slots = [...el.querySelectorAll<HTMLElement>("[data-figure]")];
+    if (!slots.length) return;
+    const disposers: (() => void)[] = [];
+    let dead = false;
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (!e.isIntersecting) continue;
+          io.unobserve(e.target);
+          const fig = e.target as HTMLElement;
+          import("@/research/already-clean/figures").then((m) => {
+            const slot = fig.querySelector<HTMLElement>(".note-fig-slot");
+            if (dead || !slot) return;
+            disposers.push(m.mountFigure(fig.dataset.figure!, slot));
+          });
+        }
+      },
+      { rootMargin: "400px 0px" },
+    );
+    slots.forEach((s) => io.observe(s));
+    onCleanup(() => {
+      dead = true;
+      io.disconnect();
+      disposers.forEach((d) => d());
+    });
+  });
+}
+
+function PrevNext(props: { c: Collection; slug: string }) {
+  const nav = createMemo(() => adjacent(props.c, props.slug));
   return (
     <div class="grid sm:grid-cols-2 gap-3">
       <Show when={nav().prev} fallback={<span />}>
         {(prev) => (
-          <A href={`/docs/${prev().slug}`} class="card card-hover">
+          <A href={`${props.c.base}/${prev().slug}`} class="card card-hover">
             <div class="text-xs text-mute mb-1">← Previous</div>
             <div class="font-550">{prev().title}</div>
           </A>
@@ -113,7 +200,7 @@ function PrevNext(props: { slug: string }) {
       </Show>
       <Show when={nav().next}>
         {(next) => (
-          <A href={`/docs/${next().slug}`} class="card card-hover text-right">
+          <A href={`${props.c.base}/${next().slug}`} class="card card-hover text-right">
             <div class="text-xs text-mute mb-1">Next →</div>
             <div class="font-550">{next().title}</div>
           </A>

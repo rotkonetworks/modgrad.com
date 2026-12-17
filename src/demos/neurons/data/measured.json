@@ -1,0 +1,141 @@
+{
+  "script": "scripts/build-neurons-data.py",
+  "run": "benchmarks/t_growth2/seed0 (SDK)",
+  "neurons": 128,
+  "positions": 8459,
+  "checkpoints": [
+    6000,
+    12000,
+    18000,
+    24000,
+    30000,
+    36000,
+    42000,
+    48000
+  ],
+  "eval_match_by_checkpoint": {
+    "6000": 0.1054,
+    "12000": 0.1196,
+    "18000": 0.1346,
+    "24000": 0.1494,
+    "30000": 0.1583,
+    "36000": 0.1622,
+    "42000": 0.1663,
+    "48000": 0.1732
+  },
+  "final_match": 0.17318832013240334,
+  "match_chance": 0.034488309680835175,
+  "pass_threshold": 0.75,
+  "selection": "Seed 0 (the first of the run's three seeds), final checkpoint. The feature list, the curation rule (best-AUROC feature per neuron, at most 2 neurons per feature, top 10, plus the sink and the most double-negative neuron) and the near-miss rule (same game, one ply apart, pass at 0.75) were written into this script after an exploratory look at which features the neurons' values correlate with, and before any near-miss result was computed. Nothing was changed after.",
+  "cards": [
+    {
+      "neuron": 61,
+      "why": "tuned",
+      "headline": "Higher in the first 8 moves of the game",
+      "auroc": 0.9562,
+      "near_miss_pairs": 194,
+      "near_miss_on_side": 0.5824742268041238,
+      "pass": false
+    },
+    {
+      "neuron": 6,
+      "why": "tuned",
+      "headline": "Higher in the first 8 moves of the game",
+      "auroc": 0.9493,
+      "near_miss_pairs": 194,
+      "near_miss_on_side": 0.5567010309278351,
+      "pass": false
+    },
+    {
+      "neuron": 120,
+      "why": "tuned",
+      "headline": "Higher in late positions: 30 points of material or less on the board",
+      "auroc": 0.9081,
+      "near_miss_pairs": 123,
+      "near_miss_on_side": 0.5528455284552846,
+      "pass": false
+    },
+    {
+      "neuron": 70,
+      "why": "tuned",
+      "headline": "Lower in late positions: 30 points of material or less on the board",
+      "auroc": 0.1074,
+      "near_miss_pairs": 123,
+      "near_miss_on_side": 0.6829268292682927,
+      "pass": false
+    },
+    {
+      "neuron": 99,
+      "why": "tuned",
+      "headline": "Lower in positions where the teacher's next move is a queen move",
+      "auroc": 0.3808,
+      "near_miss_pairs": 1063,
+      "near_miss_on_side": 0.5446848541862653,
+      "pass": false
+    },
+    {
+      "neuron": 17,
+      "why": "tuned",
+      "headline": "Higher in positions where the teacher's next move is a knight move",
+      "auroc": 0.6113,
+      "near_miss_pairs": 1553,
+      "near_miss_on_side": 0.47070186735350933,
+      "pass": false
+    },
+    {
+      "neuron": 43,
+      "why": "tuned",
+      "headline": "Higher in positions with no queens left",
+      "auroc": 0.5952,
+      "near_miss_pairs": 160,
+      "near_miss_on_side": 0.65,
+      "pass": false
+    },
+    {
+      "neuron": 65,
+      "why": "tuned",
+      "headline": "Lower in positions where the teacher's next move is a capture",
+      "auroc": 0.4106,
+      "near_miss_pairs": 1806,
+      "near_miss_on_side": 0.5083056478405316,
+      "pass": false
+    },
+    {
+      "neuron": 117,
+      "why": "tuned",
+      "headline": "Lower in positions where the teacher's next move is a capture",
+      "auroc": 0.4199,
+      "near_miss_pairs": 1806,
+      "near_miss_on_side": 0.5913621262458472,
+      "pass": false
+    },
+    {
+      "neuron": 47,
+      "why": "tuned",
+      "headline": "Lower in positions where the teacher's next move is a queen move",
+      "auroc": 0.4255,
+      "near_miss_pairs": 1063,
+      "near_miss_on_side": 0.5174035747883349,
+      "pass": false
+    },
+    {
+      "neuron": 23,
+      "why": "sink",
+      "headline": "Higher in the first 8 moves of the game",
+      "auroc": 0.8084,
+      "near_miss_pairs": 194,
+      "near_miss_on_side": 0.5103092783505154,
+      "pass": false
+    },
+    {
+      "neuron": 44,
+      "why": "double-negative",
+      "headline": "Higher in the first 8 moves of the game",
+      "auroc": 0.6355,
+      "near_miss_pairs": 194,
+      "near_miss_on_side": 0.4845360824742268,
+      "pass": false
+    }
+  ],
+  "sdk_commit": "8a0adfed0b33fb924a49ebe65a1571e175b895ef"
+}

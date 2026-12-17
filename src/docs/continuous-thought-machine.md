@@ -1,121 +1,119 @@
 ---
-title: Continuous Thought Machine
-section: Architecture
-order: 30
-description: The mechanics of a CTM in modgrad. The per-tick loop, U-Net synapse, non-local memory, synchronization read-out, learned early exit, the loss blend, and backpropagation through time.
+title: The CTM
+section: Rust SDK
+order: 110
+description: How a Continuous Thought Machine works in modgrad-ctm. The per-tick loop, U-Net synapse, neuron-level memory, synchronization read-out, learned early exit, the loss, backpropagation through time, and the region graph.
 ---
 
-# Continuous Thought Machine
+# The Continuous Thought Machine
 
-The Continuous Thought Machine (CTM) is the core of modgrad: a recurrent
-architecture whose depth comes from **internal ticks**, not stacked layers. A
-single neuron pool of width `d_model` is iterated over `T` ticks before it
-commits to an answer. It is a Rust port of the
-[Sakana AI CTM](https://arxiv.org/abs/2505.05522), following the reference
-`ContinuousThoughtMachine.forward()` and `SynapseUNET`, with gradients through
-every tick.
+The Continuous Thought Machine (CTM) is a recurrent architecture from Sakana AI
+([Darlow et al., arXiv 2505.05522](https://arxiv.org/abs/2505.05522)). Its depth
+comes from **internal ticks**, not stacked layers: one pool of `d_model` neurons runs
+`T` times before it answers. `modgrad-ctm` is a Rust port of the reference
+`ContinuousThoughtMachine.forward()` and `SynapseUNET`, with gradients through every
+tick.
 
 ## The tick loop
 
-Each forward pass runs the same body `T` times. At tick `t`, the pool holds a
-post-activation vector; the model then:
+At each of the `T` ticks the model:
 
-1. **Attends.** A query is projected from the current activations and runs
-   multi-head attention over the (layer-normed) input tokens, returning context.
-2. **Synapses.** The context is concatenated with the activations and passed
-   through the **U-Net synapse**, producing the next pre-activations for every
-   neuron.
-3. **Remembers.** Each neuron appends its new pre-activation to an `M`-length
-   **non-local memory** trace, and a per-neuron network maps that trace to the
-   neuron's next post-activation.
-4. **Synchronizes.** A **synchronization** read-out pairs neurons and accumulates
-   a decaying dot-product over ticks, yielding the vectors used for output and
-   for action/attention queries.
-5. **Predicts.** The output synchronization is projected to a prediction and a
-   certainty for this tick.
+1. **Attends.** A query from the current activations attends over the
+   (layer-normed) input tokens.
+2. **Mixes.** The attention output and the activations go through the **U-Net
+   synapse**, giving each neuron its next pre-activation.
+3. **Remembers.** Each neuron keeps a trace of its last `M` pre-activations, and a
+   small per-neuron network maps it to the next activation.
+4. **Synchronizes.** Pairs of neurons accumulate a decaying product of their
+   activations: one vector for the output, one for the attention query.
+5. **Predicts.** The output synchronization gives a prediction and a certainty for
+   this tick.
 
-Because the loop is recurrent over a single pool, more thinking costs more
-ticks, not more parameters.
+More thinking costs more ticks, not more parameters.
 
 ## The U-Net synapse
 
-Inter-neuron mixing is not a single linear layer. The synapse (`SynapseUNet`) is
-a skip-connected U-Net whose intermediate widths follow a `linspace` bottleneck,
-so the signal is compressed and re-expanded with a residual skip at each level.
+`SynapseUNet` is a U-Net whose widths narrow and widen again (a `linspace`
+bottleneck), with a skip connection at each level.
 
-## Non-local memory (NLM)
+## Neuron-level memory
 
-Every neuron keeps a sliding window of its last `memory_length` pre-activations.
-A small per-neuron network turns that history into the neuron's next state. Two
-variants ship:
-
-- **deep**: a two-stage SuperLinear map `M → H → 2` with GLU gating;
-- **shallow**: a single `M → 2` map.
-
-So a neuron's output depends on its own recent trajectory, not only on the
-current input.
+Every neuron keeps its last `memory_length` pre-activations. A per-neuron map turns
+that history into the next activation: `M → H → 2` with GLU gating with
+`deep_nlms`, otherwise `M → 2`. A neuron's output depends on its own recent
+history, not only the current input.
 
 ## Synchronization read-out
 
-The CTM's output is not the raw activations. Neurons are paired by random left/
-right index sets, and for each pair the model accumulates a **decaying
-multiplicative synchronization** across ticks (an `α ⊙ β` term with a learnable
-per-pair decay). Two synchronization vectors are produced: one drives the output
-projection, one drives the action/attention query. The 8-region brains on
-[/play](/play) read out 96 to 256 global sync pairs, depending on width.
+The output is read from pairs of neurons, not raw activations. For each pair (from
+left and right index lists) the model accumulates
+
+```
+αᵢ ← decayᵢ · αᵢ + act[leftᵢ] · act[rightᵢ]
+βᵢ ← decayᵢ · βᵢ + 1
+syncᵢ = αᵢ / sqrt(βᵢ)
+```
+
+with a learned decay per pair. In the published code the pairs are self-pairs for
+power-of-two widths; see [known issues](/docs/sdk#known-issues-in-the-published-code).
 
 ## Adaptive early exit
 
-A CTM can stop before its tick budget. `CtmConfig::exit_strategy` selects one of
-three modes:
+`CtmConfig::exit_strategy` chooses when to stop:
 
 | strategy | behavior |
-|----------|----------|
-| **None** | run all `T` ticks |
-| **Certainty** | halt when an entropy-derived certainty exceeds a threshold |
-| **AdaptiveGate** | a learned linear halt gate on the output synchronization, regularized with a KL term; per-region β of 0.05–0.15 and a threshold of 0.99 in the 8-region presets |
+|---|---|
+| `None` | run all `T` ticks |
+| `Certainty` | stop when an entropy-derived certainty passes a threshold |
+| `AdaptiveGate` | a learned linear halt gate on the synchronization: each tick gives λ, and the loop stops when the cumulative exit probability passes a threshold |
 
-Details in [adaptive compute](/docs/adaptive-compute).
+The gate is regularized with a KL term. Depth then depends on the input, and λ can
+be read at every tick.
 
 ## Loss
 
-The default `CtmLoss` does not take the last tick. It blends the **lowest-loss
-tick** with the **most-certain tick** (50/50), so the model is trained both to
-be right at some tick and to be confident when it is right. Two optional losses
-extend this:
-
-- **ThinkingLoss** rewards improvement across ticks;
-- an **imagination** loss splits the tick budget into a silent "imagination"
-  phase and a graded "commit" phase.
+The default `CtmLoss` does not use the last tick. It averages the loss at the
+**lowest-loss tick** and at the **most-certain tick**, as in the paper.
+`ThinkingLoss` adds a reward for improving across ticks; `ImaginationLoss` splits the
+ticks into an ungraded first part and a graded second part. `LastTickCE` is plain
+cross-entropy on the last tick.
 
 ## Data structures
 
-A CTM is a handful of explicit, serializable structs:
-
 | type | role |
-|------|------|
-| `CtmConfig` | hyperparameters: `iterations`/ticks, `d_model`, `memory_length`, synapse depth, exit strategy |
-| `CtmWeights` | all trainable parameters: synapse U-Net blocks, NLM stages, query/KV projections + LayerNorm, MHA in/out, sync decays, output projection, optional exit gate |
-| `CtmState` | per-forward state: activations, NLM history, sync accumulators, optional episodic ring buffer |
-| `CtmCache` | tick-by-tick intermediates kept for the backward pass |
-| `CtmGradients` | accumulated gradients, mirroring `CtmWeights` |
+|---|---|
+| `CtmConfig` | ticks, `d_model`, `memory_length`, synapse depth, exit strategy |
+| `CtmWeights` | every trainable parameter |
+| `CtmState` | per-forward state: activations, traces, sync accumulators |
+| `CtmCache` | per-tick intermediates kept for the backward pass |
+| `CtmGradients` | gradients, mirroring `CtmWeights` |
 
-For inspection, `ctm_forward_with_attn_trace` returns the attention weights for
-every tick and head (`[ticks][heads][tokens]`).
+`ctm_forward_with_attn_trace` also returns the attention weights for every tick and
+head, `[ticks][heads][tokens]`.
 
 ## Backpropagation through time
 
-Training unrolls all `T` ticks and computes gradients for every weight: the
-U-Net blocks, both NLM stages, the sync decays, the attention projections, the
-output projection, and the exit gate. The unrolled backward is checked against
-finite differences in the test suite. Hot-path operations (matmul, layer norm,
-SiLU/GLU backward, outer products) go through `modgrad-device`, so the same
-forward and backward run on CPU or a GPU backend.
+Training unrolls all `T` ticks and computes gradients for every weight. Tests check
+the backward pass against finite differences. Hot operations go through
+`modgrad-device`, so the same code runs on the CPU or a [GPU backend](/docs/compute-gpu).
 
-## Related: the CMM
+## The region graph
 
-`modgrad-ctm` also contains a CTM core with a pluggable working memory, after
-the Continuous Memory Machine (CMM; Regan et al., Sakana, 2026), in
-`modgrad_ctm::cmm`.
+`modgrad_ctm::graph` wires CTMs into a directed graph of regions (`RegionalConfig`,
+`RegionalWeights`). Regions pass activations over learned linear connections, an
+optional router learns which regions feed which on each tick, and a global
+synchronization over all regions feeds one read-out. `eight_region_small` has four
+cortical regions of 32 neurons and four of 8, named input, attention, output, motor,
+cerebellum, basal ganglia, insula and hippocampus. No test shows the regions take on
+those roles.
 
-Next: compose many CTMs into a [multi-region brain →](/docs/brain-composition).
+The brain that used to run on /play was an `eight_region_small` brain (cortex width
+32), trained on 9×9 maze images to predict a 20-step route. It got the first step right
+on 199 of 200 random mazes but the whole route on none. The
+[maze demo](/demos/maze) uses a different, single-block model: the spatial maze CTM
+from the [results](/research/results#mazes).
+
+A graph of blocks did no better than one block at matched parameters, so new work
+uses one block; see [results](/research/results).
+
+Next: [the crates →](/docs/crates)

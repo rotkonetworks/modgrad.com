@@ -1,0 +1,17 @@
+{
+  "sdk_commit": "8a0adfed0b33fb924a49ebe65a1571e175b895ef",
+  "sdk_dirty_files": 0,
+  "exporter": "crates/modgrad-wasm/examples/maze_demo_export.rs",
+  "engine": "crates/modgrad-wasm (wasm32-unknown-unknown, release, wasm-bindgen 0.2.129)",
+  "checkpoints": {
+    "seed0": {"file": "S2_spatial_11_s0.ckpt.json", "sha256": "6b8e64a941dd9c591712f3675a3295c00722e8ea17ff9fe1278de2dac2d7ee40"},
+    "seed1": {"file": "S2_spatial_11_s1.ckpt.json", "sha256": "f6c7bd3720773d19456c75c0f74cdf7041cbbe5176912e02f3a4948255f08879"},
+    "seed2": {"file": "S2_spatial_11_s2.ckpt.json", "sha256": "c7f780f133e1e4ded12f955391aaa78ba53b23bf3a7b11e178bcd879f90c4fa5"}
+  },
+  "choices": {
+    "seeds": "all three S2 training seeds are shipped; the page opens on seed 0, the first training seed (a fixed rule, not chosen by results); the headline numbers are the 3-seed means",
+    "mazes": "maze_spatial's own held-out eval sets 11s, 17a, 25a, 33a (regenerated with its seeds and exclusions); every maze in each set is measured; the page picks one at random",
+    "ticks": "160, the largest budget of the S2 evaluation; the table shows 40, the registered 4 per side, and 160",
+    "sets": "17a (any distance >= 4) rather than 17s (distance 4-16) so that 17x17 matches 25a/33a; the results page's 17x17 figure is 17s at 68 ticks"
+  }
+}

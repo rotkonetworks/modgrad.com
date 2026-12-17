@@ -31,6 +31,7 @@ export default function Header() {
               item.ext ? (
                 <a
                   href={item.href}
+                  title={item.title}
                   target="_blank"
                   rel="noopener"
                   class="px-3 py-1.5 text-[.92rem] text-dim hover:text-base transition-colors"
@@ -61,7 +62,7 @@ export default function Header() {
           >
             {theme() === "dark" ? "☾" : "☀"}
           </button>
-          <a href={appUrl} rel="external" class="hidden lg:inline-flex btn btn-primary h-9 ml-2 px-4 text-[.88rem]">
+          <a href={appUrl} rel="external" class="inline-flex btn btn-primary h-9 ml-2 px-4 text-[.88rem]">
             Open app
           </a>
         </nav>
@@ -81,7 +82,7 @@ export default function Header() {
             <For each={nav}>
               {(item) =>
                 item.ext ? (
-                  <a href={item.href} target="_blank" rel="noopener" class="py-2 text-dim">
+                  <a href={item.href} title={item.title} target="_blank" rel="noopener" class="py-2 text-dim">
                     {item.label} ↗
                   </a>
                 ) : item.app ? (

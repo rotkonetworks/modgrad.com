@@ -4,9 +4,11 @@
 import { readFileSync, writeFileSync, mkdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
-import { buildDocs } from "./docs-build";
+import { buildDocs, buildResearch, type DocPage } from "./docs-build";
+import { redirects } from "./src/data/redirects";
 import { siteCopy } from "./src/data/copy";
-import { hero, sections as sec } from "./src/data/landing";
+import { evidence, hero, open, status, track } from "./src/data/landing";
+import { DEMOS_DESCRIPTION, DEMOS_INTRO, demos, listedDemos } from "./src/demos/registry";
 
 const dist = join(dirname(fileURLToPath(import.meta.url)), "dist");
 let template = readFileSync(join(dist, "index.html"), "utf-8");
@@ -19,7 +21,8 @@ if (cssLink) {
   template = template.replace(cssLink[0], `<style>${css}</style>`);
 }
 
-const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+const esc = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 function variant(title: string, desc: string, path: string): string {
   const url = SITE + path;
@@ -50,63 +53,84 @@ const DEFAULT_DESC = siteCopy.description;
 const h = esc;
 const p = (t: string) => `<p>${h(t)}</p>`;
 const homeBody =
-  `<main data-prerender><h1>${h(hero.h1)}</h1><p>${h(hero.sub)}</p>` +
-  `<p>${h(hero.stepGet)}</p><pre><code>${h(hero.get)}</code></pre>` +
-  `<p>${h(hero.stepRun)}</p><pre><code>${h(hero.run)}</code></pre><p>${h(hero.note)}</p>` +
-  `<figure><img src="${hero.shot}" alt="${h(hero.shotAlt)}" width="1400" height="860"><figcaption>${h(hero.shotCaption)}</figcaption></figure>` +
-  `<p><a href="${process.env.VITE_APP_URL || "https://app.modgrad.com"}/">${h(hero.secondary)}</a></p>` +
-  `<h2>${h(sec.noAccount.h2)}</h2>${sec.noAccount.body.map(p).join("")}` +
-  `<h2>${h(sec.browser.h2)}</h2>${sec.browser.body.map(p).join("")}` +
-  `<h2>${h(sec.works.h2)}</h2><ul>${sec.works.items.map(([a, b]) => `<li><strong>${h(a)}</strong> ${h(b)}</li>`).join("")}</ul>` +
-  `<h2>${h(sec.neurons.h2)}</h2>${sec.neurons.body.map(p).join("")}` +
-  `<h2>${h(sec.pricing.h2)}</h2>${sec.pricing.body.map(p).join("")}` +
-  `<h2>${h(sec.research.h2)}</h2>${sec.research.body.map(p).join("")}` +
-  `<ul>${sec.research.links.map(([a, b]) => `<li><a href="${b}">${h(a)}</a></li>`).join("")}</ul>` +
-  `<h2>${h(sec.status.h2)}</h2>${sec.status.body.map(p).join("")}</main>`;
+  `<main data-prerender><h1>${h(hero.h1)}</h1>${p(hero.sub)}` +
+  `<p><a href="${hero.primaryHref}">${h(hero.primary)}</a> · <a href="${hero.secondaryHref}">${h(hero.secondary)}</a></p>` +
+  `<h2>${h(evidence.h2)}</h2>` +
+  evidence.cards.map((c) => `<h3>${h(c.title)}</h3>${p(c.body)}<p><a href="${c.href}">${h(c.link)}</a></p>`).join("") +
+  `<h2>${h(open.h2)}</h2>${open.body.map(p).join("")}<p><a href="${open.link[1]}">${h(open.link[0])}</a></p>` +
+  `<h2 id="${track.id}">${h(track.h2)}</h2>${p(track.sub)}` +
+  `<p>${h(track.stepGet)} <a href="${track.primaryHref}">${h(track.primary)}</a></p>` +
+  `<p>${h(track.stepRun)}</p><pre><code>${h(track.run)}</code></pre>${p(track.note)}` +
+  `<figure><img src="${track.shot}" alt="${h(track.shotAlt)}" width="1400" height="860"><figcaption>${h(track.shotCaption)}</figcaption></figure>` +
+  `<ul>${track.works.map(([a, b, c]) => `<li><strong><a href="${c}">${h(a)}</a></strong> ${h(b)}</li>`).join("")}</ul>` +
+  track.details.map(p).join("") +
+  `<h2>${h(status.h2)}</h2>${status.body.map(p).join("")}` +
+  `<p><a href="${status.issues[1]}">${h(status.issues[0])}</a></p></main>`;
 emit("/", variant(siteCopy.title, DEFAULT_DESC, "/").replace('<div id="app"></div>', `<div id="app">${homeBody}</div>`));
 
-// docs index
+// demos: the hub and one page per demo, their text written into <div id="app"> as for the home page
+const withText = (html: string, body: string) => html.replace('<div id="app"></div>', `<div id="app"><main data-prerender>${body}</main></div>`);
+const hubDesc = DEMOS_DESCRIPTION;
 emit(
-  "/docs",
-  variant(
-    "Documentation — modgrad",
-    "modgrad documentation — architecture, the SDK crates, compute, and the runtime.",
-    "/docs",
+  "/demos",
+  withText(
+    variant("Demos — modgrad", hubDesc, "/demos"),
+    `<h1>Our models, running in your browser.</h1>${p(DEMOS_INTRO)}` +
+      listedDemos().map((d) => `<h2><a href="/demos/${d.slug}">${h(d.title)}</a></h2>${p(d.line)}${p(`${d.number}: ${d.numberNote}`)}`).join(""),
   ),
 );
-
-// play — interactive demo
-emit(
-  "/play",
-  variant(
-    "Watch it think — modgrad",
-    "A small 8-region CTM brain looks at a maze image and predicts a 20-step route over its internal ticks, live in your browser. Nothing else plans or decides. It is early: it usually gets the first steps right and then drifts. Runs client-side via wasm.",
-    "/play",
-  ),
-);
+for (const d of demos) {
+  const html = withText(variant(`${d.title} — modgrad`, d.description, `/demos/${d.slug}`), `<h1>${h(d.title)}</h1>${d.text.map(p).join("")}`);
+  // an unlisted demo stays reachable by its URL but is kept out of search results
+  emit(`/demos/${d.slug}`, d.listed ? html : html.replace("</head>", `<meta name="robots" content="noindex">\n</head>`));
+}
 
 // community / contact
 emit(
   "/contact",
   variant(
     "Community & contact — modgrad",
-    "Ask questions in the open on GitHub Discussions, file issues, or get in touch about building on modgrad or funding where it's headed.",
+    "Ask questions on GitHub Discussions, file issues, or write to us about building on modgrad or funding it.",
     "/contact",
   ),
 );
 
-// one page per doc
-const { pages } = buildDocs();
-for (const p of pages) {
-  emit(`/docs/${p.slug}`, variant(`${p.title} — modgrad`, p.description || DEFAULT_DESC, `/docs/${p.slug}`));
+// docs and research: one page per markdown file, its text written into <div id="app"> as for
+// the home page, and each collection's index (/docs, /research) as its first page.
+const docBody = (p: DocPage) => `<main data-prerender><article>${p.html}</article></main>`;
+const withBody = (html: string, p: DocPage) => html.replace('<div id="app"></div>', `<div id="app">${docBody(p)}</div>`);
+const docs = buildDocs().pages;
+const research = buildResearch().pages;
+const indexDesc = {
+  "/docs": "modgrad docs: track training runs on app.modgrad.com (wandb, HTTP, SSH, MCP, projects, limits) and the Rust SDK for Continuous Thought Machines.",
+  "/research": "modgrad research: Continuous Thought Machines in Rust, memory, and a dated log of pre-registered results with their verdicts.",
+};
+const pagePaths: string[] = [];
+for (const [base, pages, label] of [["/docs", docs, "Docs"], ["/research", research, "Research"]] as const) {
+  // the index duplicates its first page (canonical points there), so it is not in the sitemap
+  emit(base, withBody(variant(`${label} — modgrad`, indexDesc[base], `${base}/${pages[0].slug}`), pages[0]));
+  for (const p of pages) {
+    emit(`${base}/${p.slug}`, withBody(variant(`${p.title} — modgrad`, p.description || DEFAULT_DESC, `${base}/${p.slug}`), p));
+    pagePaths.push(`${base}/${p.slug}`);
+  }
+}
+
+// old docs URLs: a page that sends readers (and crawlers, via canonical) to the new home
+for (const [from, to] of Object.entries(redirects)) {
+  const target = to.split("#")[0];
+  const html = variant("Moved — modgrad", DEFAULT_DESC, target)
+    .replace("</head>", `<meta http-equiv="refresh" content="0; url=${esc(to)}"><meta name="robots" content="noindex"></head>`)
+    .replace('<div id="app"></div>', `<div id="app"><main data-prerender><p>This page moved to <a href="${esc(to)}">${esc(to)}</a>.</p></main></div>`);
+  emit(from, html);
 }
 
 // sitemap.xml
-const urls = ["/", "/play", "/contact", "/docs", ...pages.map((p) => `/docs/${p.slug}`)];
+// unlisted demos (reachable by URL only) are left out of the sitemap
+const urls = ["/", "/demos", ...listedDemos().map((d) => `/demos/${d.slug}`), "/contact", ...pagePaths];
 const sitemap =
   `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
   urls.map((u) => `  <url><loc>${SITE}${u}</loc></url>`).join("\n") +
   `\n</urlset>\n`;
 writeFileSync(join(dist, "sitemap.xml"), sitemap);
 
-console.log(`prerendered ${pages.length + 4} routes + sitemap`);
+console.log(`prerendered ${pagePaths.length + 8} routes, ${Object.keys(redirects).length} redirects + sitemap`);

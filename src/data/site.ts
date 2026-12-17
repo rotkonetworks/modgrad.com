@@ -1,13 +1,18 @@
-import { siteCopy } from "@/data/copy";
+import { repos, siteCopy } from "@/data/copy";
 
 export const site = {
   name: "modgrad",
   tagline: siteCopy.tagline,
   description: siteCopy.description,
   url: "https://modgrad.com",
-  repo: "https://github.com/rotkonetworks/modgrad",
+  /** the Rust SDK */
+  repo: repos.sdk,
+  /** GitHub Discussions are enabled only on the SDK repository; label links to it so */
   discussions: "https://github.com/rotkonetworks/modgrad/discussions",
-  issues: "https://github.com/rotkonetworks/modgrad/issues",
+  issues: repos.sdkIssues,
+  /** the tracker (app.modgrad.com) and this site */
+  trackerRepo: repos.tracker,
+  trackerIssues: repos.trackerIssues,
   org: "Rotko Networks",
 } as const;
 
@@ -17,15 +22,15 @@ export const site = {
 const APP = ((import.meta.env.VITE_APP_URL as string | undefined) || "/app").replace(/\/$/, "");
 export const appUrl = `${APP}/`;
 
-/** Primary header navigation. External links carry `ext: true`; `app: true`
- *  links go to modgrad-server at APP (a full page load, not a route here). */
-export const nav: readonly { label: string; href: string; ext?: boolean; app?: boolean }[] = [
-  { label: "app", href: appUrl, app: true },
-  { label: "docs", href: "/docs" },
-  { label: "research", href: "/docs/continuous-thought-machine" },
-  { label: "sdk", href: "/docs/crates" },
-  { label: "play", href: "/play" },
-  { label: "community", href: "/contact" },
-  { label: "sign in", href: `${APP}/login`, app: true },
-  { label: "github", href: site.repo, ext: true },
+/** Primary header navigation. External links carry `ext: true`. "Open app" (and sign-in,
+ *  which lives inside the app) is the header's button, not a nav item. */
+export const nav: readonly { label: string; href: string; ext?: boolean; app?: boolean; title?: string }[] = [
+  { label: "Docs", href: "/docs" },
+  { label: "Research", href: "/research" },
+  { label: "Demos", href: "/demos" },
+  {
+    label: "GitHub",
+    href: "https://github.com/rotkonetworks",
+    ext: true,
+  },
 ];

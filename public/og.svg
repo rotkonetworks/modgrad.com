@@ -1,6 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630">
   <rect width="1200" height="630" fill="#FAF8F3"/>
-  <rect x="60" y="56" width="1080" height="518" rx="14" fill="#FFFFFF" stroke="#D8D2C3" stroke-width="2"/>
   <rect x="68" y="66" width="1080" height="518" rx="14" fill="#1B1822" opacity="0.06"/>
   <rect x="60" y="56" width="1080" height="518" rx="14" fill="#FFFFFF" stroke="#D8D2C3" stroke-width="2"/>
 
@@ -13,10 +12,10 @@
     <g><polygon points="39,29 46,32.5 39,36 32,32.5" fill="#FBB024"/><polygon points="32,32.5 39,36 39,43 32,39.5" fill="#D0921E"/><polygon points="39,36 46,32.5 46,39.5 39,43" fill="#A87618"/></g>
     <g><polygon points="32,40 39,43.5 32,47 25,43.5" fill="#FB5E6D"/><polygon points="25,43.5 32,47 32,54 25,50.5" fill="#D04E5A"/><polygon points="32,47 39,43.5 39,50.5 32,54" fill="#A83F49"/></g>
   </g>
-  <text x="232" y="166" font-family="-apple-system, Segoe UI, Roboto, sans-serif" font-size="40" font-weight="600" fill="#1B1822">modgrad</text>
+  <text x="232" y="166" font-family="Inter, 'Adwaita Sans', -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="40" font-weight="600" fill="#1B1822">modgrad</text>
 
-  <text x="108" y="320" font-family="-apple-system, Segoe UI, Roboto, sans-serif" font-size="80" font-weight="700" fill="#1B1822" letter-spacing="-3">A Rust SDK for <tspan fill="#6243D9">composable brains.</tspan></text>
-  <text x="108" y="392" font-family="-apple-system, Segoe UI, Roboto, sans-serif" font-size="32" fill="#4C4856">Continuous Thought Machines and multi-region brains, as Rust crates.</text>
+  <text x="108" y="300" font-family="Inter, 'Adwaita Sans', -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="72" font-weight="700" fill="#1B1822" letter-spacing="-2">AI that remembers,</text>
+  <text x="108" y="388" font-family="Inter, 'Adwaita Sans', -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="72" font-weight="700" fill="#6243D9" letter-spacing="-2">and that you can see inside.</text>
 
-  <text x="108" y="520" font-family="ui-monospace, monospace" font-size="24" fill="#6A6676">No framework.  No YAML.  You own the training loop.</text>
+  <text x="108" y="520" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="24" fill="#6A6676">memory · interpretability · Continuous Thought Machines</text>
 </svg>

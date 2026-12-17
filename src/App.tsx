@@ -1,4 +1,4 @@
-import { Router, Route, useLocation } from "@solidjs/router";
+import { Navigate, Router, Route, useLocation } from "@solidjs/router";
 import { createEffect, lazy, Suspense, type JSX } from "solid-js";
 import Header from "@/components/Header";
 import Footer from "@/components/Footer";
@@ -6,9 +6,11 @@ import Footer from "@/components/Footer";
 // Home is the landing page — import it directly so it paints in the first mount
 // (lazy-loading it inserts content after Header/Footer and causes a large CLS).
 import Home from "@/pages/Home";
-const Docs = lazy(() => import("@/pages/Docs"));
+const Docs = lazy(() => import("@/pages/Docs").then((m) => ({ default: m.DocsPage })));
+const Research = lazy(() => import("@/pages/Docs").then((m) => ({ default: m.ResearchPage })));
 const Contact = lazy(() => import("@/pages/Contact"));
-const Play = lazy(() => import("@/pages/Play"));
+const DemoHub = lazy(() => import("@/pages/Demos").then((m) => ({ default: m.DemoHub })));
+const DemoPage = lazy(() => import("@/pages/Demos").then((m) => ({ default: m.DemoPage })));
 
 function Layout(props: { children?: JSX.Element }) {
   const loc = useLocation();
@@ -36,7 +38,11 @@ export default function App() {
       <Route path="/" component={Home} />
       <Route path="/docs" component={Docs} />
       <Route path="/docs/:slug" component={Docs} />
-      <Route path="/play" component={Play} />
+      <Route path="/research" component={Research} />
+      <Route path="/research/:slug" component={Research} />
+      <Route path="/demos" component={DemoHub} />
+      <Route path="/play/*" component={() => <Navigate href="/demos" />} />
+      <Route path="/demos/:name" component={DemoPage} />
       <Route path="/contact" component={Contact} />
       <Route path="*" component={Docs} />
     </Router>

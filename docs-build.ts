@@ -1,14 +1,39 @@
-// Build-time docs pipeline. Reads src/docs/*.md, parses frontmatter, renders
-// HTML with markdown-it, injects heading ids + a table of contents.
+// Build-time docs pipeline. Reads a collection of markdown pages (src/docs/*.md: the
+// tracker docs at /docs; src/research/*.md: the research pages at /research), parses
+// frontmatter, renders HTML with markdown-it, injects heading ids + a table of contents.
 // Shared by the Vite virtual-module plugin (dev/build) and prerender.ts (SEO).
 import { readFileSync, readdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
 import MarkdownIt from "markdown-it";
 
-const DOCS_DIR = join(dirname(fileURLToPath(import.meta.url)), "src/docs");
+const ROOT = dirname(fileURLToPath(import.meta.url));
+
+/** The two page collections: their source directory and their URL base. */
+export const COLLECTIONS = {
+  docs: { dir: join(ROOT, "src/docs"), base: "/docs" },
+  research: { dir: join(ROOT, "src/research"), base: "/research" },
+} as const;
+export type Collection = keyof typeof COLLECTIONS;
 
 const md = new MarkdownIt({ html: false, linkify: true, typographer: true });
+// only link text that carries its scheme: a bare "app.modgrad.com" would become http://
+md.linkify.set({ fuzzyLink: false });
+
+// ```figure <name> fences become an interactive-figure slot: the fence body is the caption
+// (inline markdown), written into the static HTML; src/pages/Docs.tsx mounts the figure
+// component <name> into the slot when it scrolls near the viewport (lazy chunk).
+const defaultFence = md.renderer.rules.fence!;
+md.renderer.rules.fence = (tokens, idx, options, env, self) => {
+  const t = tokens[idx];
+  const m = t.info.trim().match(/^figure\s+([a-z0-9-]+)$/);
+  if (!m) return defaultFence(tokens, idx, options, env, self);
+  return (
+    `<figure class="note-fig" data-figure="${m[1]}">` +
+    `<div class="note-fig-slot" style="min-height:300px"></div>` +
+    `<figcaption>${md.renderInline(t.content.trim())}</figcaption></figure>\n`
+  );
+};
 
 export type TocItem = { level: number; text: string; id: string };
 export type DocPage = {
@@ -54,13 +79,16 @@ function render(body: string): { html: string; toc: TocItem[] } {
     toc.push({ level: Number(lvl), text, id });
     return `<h${lvl} id="${id}">${inner}</h${lvl}>`;
   });
+  // Wide tables scroll sideways inside their own box on narrow screens (the page body does not scroll).
+  html = html.replace(/<table>/g, '<div class="table-scroll"><table>').replace(/<\/table>/g, "</table></div>");
   return { html, toc };
 }
 
-export function buildDocs(): { pages: DocPage[]; sections: DocSection[] } {
-  const files = readdirSync(DOCS_DIR).filter((f) => f.endsWith(".md"));
+export function buildCollection(c: Collection): { pages: DocPage[]; sections: DocSection[] } {
+  const dir = COLLECTIONS[c].dir;
+  const files = readdirSync(dir).filter((f) => f.endsWith(".md"));
   const pages: DocPage[] = files.map((file) => {
-    const raw = readFileSync(join(DOCS_DIR, file), "utf-8");
+    const raw = readFileSync(join(dir, file), "utf-8");
     const { meta, body } = parseFrontmatter(raw);
     const { html, toc } = render(body);
     return {
@@ -88,3 +116,6 @@ export function buildDocs(): { pages: DocPage[]; sections: DocSection[] } {
 
   return { pages, sections };
 }
+
+export const buildDocs = () => buildCollection("docs");
+export const buildResearch = () => buildCollection("research");

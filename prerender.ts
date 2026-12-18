@@ -76,7 +76,10 @@ emit(
   withText(
     variant("Demos — modgrad", hubDesc, "/demos"),
     `<h1>Our models, running in your browser.</h1>${p(DEMOS_INTRO)}` +
-      listedDemos().map((d) => `<h2><a href="/demos/${d.slug}">${h(d.title)}</a></h2>${p(d.line)}${p(`${d.number}: ${d.numberNote}`)}`).join(""),
+      listedDemos().map((d) => `<h2><a href="/demos/${d.slug}">${h(d.title)}</a></h2>${p(d.line)}${p(`${d.number}: ${d.numberNote}`)}`).join("") +
+      `<h2><a href="https://warlok.xyz/?boss=cmm">Play against our strongest CMM</a></h2>` +
+      p("Fight our top zero-guardrail Continuous Memory Machine (v4_cmm/gen07) live in WebAssembly inside Warlok, a 240 Hz arena fighter.") +
+      p("418 KB: #1 of 84 entrants (1329 True MMR, 49.5% FFA WR across 6,600 rounds; int8 .wlcm8 in browser WASM)."),
   ),
 );
 for (const d of demos) {

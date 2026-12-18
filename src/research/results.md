@@ -17,6 +17,8 @@ verdict as recorded. The code is not published yet.
 
 | date | test | question | verdict |
 |---|---|---|---|
+| 2026-12-17 | [Warlok CMM](/research/warlok-cmm) | *(exploratory, not pre-registered)* CMM at 20–60 Hz RL: 39 ablations, GLM-5/Kimi K3, 84-entrant ladder, frozen-LM bridge | **EXPLORATORY** (1-seed arms) |
+| 2026-11-04 | CMM-repro | Does `modgrad-ctm`'s CMM reproduce the CMM paper on sort length-generalisation and recall? | **NOT REPRODUCED** (sort **PASS**, recall **FAIL**) |
 | 2026-11-02 | T-sink | Is the chess CTM's sink coordinate an artifact a normalisation removes? | **NO** |
 | 2026-11-02 | SM | Do ticks pay in memory laid out on a 2D sheet? | **INCONCLUSIVE** (untested: no arm learned the training task) |
 | 2026-11-01 | M3d | Is the CTM as good a memory key as an MLP? | **NO** (claim 1) |
@@ -34,6 +36,16 @@ verdict as recorded. The code is not published yet.
 | 2026-10-21 to 10-30 | C-series | Do extra ticks pay on two-hop recall? | mostly **NO** |
 | 2026-10-10 | S2 (spatial maze CTM) | Does a spatial CTM reach a decent maze level? | **DECENT** (the bar's level) |
 | 2026-10-10 | Graph vs block | Does a graph of CTM blocks beat one block? | **no difference** |
+
+## Continuous Memory Machines
+
+**CMM-repro, synthetic paper reproduction (2026-11-04): NOT REPRODUCED (sort-lg PASS, recall FAIL).**
+Pre-registered reproduction of Regan et al. (arXiv 2610.07907), 3 seeds each, matched parameter budgets (`60K` sort-lg, `500K` recall).
+- *Sort length-generalisation (`n = 50`, secondary):* **PASS.** CMM reached **74.9 ± 1.7%** bit accuracy vs plain CTM **70.6 ± 3.1%** (+4.3 points, ahead in all 3 seeds) and `CTM-Ext.` **59.2 ± 1.1%** (bar: CMM ≥ 65% and +2 points over best comparator).
+- *Associative recall (primary):* **FAIL.** CMM matched the paper's bit accuracy (**99.95%**, mean BCE `2.65e-3`), but plain CTM also solved it (**99.93%**, mean BCE `2.61e-3`, ratio `1.02` vs bar `≤ 0.1`), and `CTM-Ext.` reached `99.99%` (`5.35e-4`). The gap vanished on the baseline side, not the CMM side. Source: `docs/design/cmm-repro.md`.
+
+**Warlok CMM, 20–60 Hz real-time RL & frozen-LM bridge (2026-12-17): EXPLORATORY (not pre-registered).**
+Exploratory evaluation of `modgrad-ctm`'s CMM core in `warlok-sim` across 39 single-seed 16-iter PPO ablation arms (`13 + 18 + 8`, 192 held-out rounds per arm), a connected 84-entrant 6,600-round Plackett-Luce tournament, and a `modgrad-mouth` `GatedXAttn` bridge to frozen `SmolLM2-360M-Instruct`. Removing `TailRL` from signed PPO GAE gave an 11–18× lift; inter-round shop-phase consolidation (`v4_shop_dream`, `23.44%` vs `Big160-v2`, `0 µs` combat overhead) beat mid-combat ticking (`k=4`, `15.62%`), GLM-5 `SimpleGDN` (`6.25%`) and Per-Head Muon Split (`5.21%`), and Kimi K3 `KDA` (`9.90%`), `SiTU-GLU` (`12.50%`), `AttnRes` (`8.85%`), and Gated Attention (`8.85%`). Feeding only 16 internal CMM state vectors into frozen `SmolLM2-360M` yielded `ΔNLL = +3.0873 nats` (`21.9×` ppl drop) and `75.7%` counterfactual brain-swap accuracy on identical prompts (dropping to `57.5%` zero-shot 5 self-play generations later). Full tables, caveats, and raw CSV links: [CMM at 20–60 Hz (Warlok)](/research/warlok-cmm) (live browser match vs top CMM: [warlok.xyz/?boss=cmm](https://warlok.xyz/?boss=cmm)).
 
 ## Mazes
 

@@ -42,6 +42,25 @@ export function DemoHub() {
             </A>
           )}
         </For>
+        <a
+          href="https://warlok.xyz/?boss=cmm"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="card card-hover group flex flex-col gap-3"
+        >
+          <span class="eyebrow">real-time rl · cmm</span>
+          <h2 class="text-[1.25rem] leading-snug tracking-[-0.015em]">Play against our strongest CMM</h2>
+          <p class="text-dim leading-relaxed text-[.98rem]">
+            Fight our top zero-guardrail Continuous Memory Machine (v4_cmm/gen07) live in WebAssembly inside Warlok, a 240 Hz arena fighter.
+          </p>
+          <div class="mt-auto pt-3 border-t border-line">
+            <div class="stat-num text-[1.9rem] leading-none tabular-nums">418 KB</div>
+            <p class="mt-1.5 text-[.84rem] text-mute leading-snug">
+              #1 of 84 entrants (1329 True MMR, 49.5% FFA WR across 6,600 rounds; int8 .wlcm8 in browser WASM).
+            </p>
+          </div>
+          <span class="text-accent text-[.95rem] group-hover:underline underline-offset-4">Play on warlok.xyz →</span>
+        </a>
       </div>
     </section>
   );

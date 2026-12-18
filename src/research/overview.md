@@ -59,5 +59,15 @@ Most recent verdicts are NO, and we publish those too.
   coordinate made it larger instead (NO): the sink is a real unit. The note
   [Is a recurrent network already clean?](/research/already-clean) puts these and the
   other tests of the same outside hypothesis side by side, with figures.
+- **Continuous Memory Machines (CMM).** In our pre-registered synthetic reproduction
+  (2026-11-04), `modgrad-ctm`'s CMM passed sort length-generalisation (`74.9%` vs
+  `70.6%` for plain CTM at `n = 50`, 3 seeds) and failed associative recall as a
+  comparative claim because plain CTM tied it (`99.93%` vs `99.95%`). In an
+  exploratory real-time RL study in Warlok (`20–60 Hz`, 39 single-seed ablation arms,
+  an 84-entrant Plackett-Luce ladder, and a frozen `SmolLM2-360M` bridge reading pure
+  111 KB CMM state), explicit Matrix LTM + inter-round shop-phase dreaming beat
+  mid-combat inner ticks, linear delta recurrences (`SimpleGDN`, `KDA`), and Per-Head
+  Muon Split; see [CMM at 20–60 Hz (Warlok)](/research/warlok-cmm) or
+  [play live against the top CMM in Warlok](https://warlok.xyz/?boss=cmm).
 
 Every number above, with its date and verdict: [results](/research/results).

@@ -17,10 +17,10 @@ export type PortalView = 'login' | 'account' | 'profile' | 'claim' | 'explore' |
 export const portalView = (): PortalView | null => { const v = hash().view; return v === 'login' || v === 'account' || v === 'claim' || v === 'explore' || v === 'trials' || ((v === 'profile') && hash().user) || (v === 'trial' && hash().trial) ? (v as PortalView) : null; };
 export const goExplore = (): void => setHash({ view: 'explore', panel: null, project: null, run: null, board: null, user: null, trial: null }, true);
 export const goTrials = (): void => setHash({ view: 'trials', panel: null, project: null, run: null, board: null, user: null, trial: null }, true);
-export const goProfile = (handle: string): void => setHash({ view: 'profile', user: handle, panel: null, project: null, run: null });
-export const goLogin = (): void => setHash({ view: 'login', panel: null });
-export const goAccount = (): void => setHash({ view: 'account', panel: null });
-export const goBoard = (project: string): void => setHash({ view: null, panel: null, run: null, board: null, user: null, project });
+export const goProfile = (handle: string): void => setHash({ view: 'profile', user: handle, panel: null, project: null, run: null, board: null, trial: null }, true);
+export const goLogin = (): void => setHash({ view: 'login', panel: null, project: null, run: null, board: null, trial: null }, true);
+export const goAccount = (): void => setHash({ view: 'account', panel: null, project: null, run: null, board: null, trial: null }, true);
+export const goBoard = (project: string): void => setHash({ view: null, panel: null, run: null, board: null, user: null, trial: null, project }, true);
 
 // ------------------------------------------------------------------ a claim link opened in this tab (/claim#obsc_…)
 // The token is taken out of the URL and its history entry as the page loads, like a sign-in link's, and kept
@@ -55,8 +55,8 @@ export function takeEntry(): void {
   }
   const view: PortalView = m ? 'login' : (p![2] as PortalView);
   const path = p ? p[1] : location.pathname;
-  history.replaceState(null, '', path + location.search + '#view=' + view);
-  setHash({ run: null, project: null, board: null, panel: null, view });
+  history.replaceState(null, '', path + location.search);
+  setHash({ run: null, project: null, board: null, panel: null, user: null, trial: null, view }, false);
   extLoadedAt = place();
 }
 

@@ -1,8 +1,9 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
-import { f32 } from '@/lib/fmt';
+import { f32, fmt } from '@/lib/fmt';
 import { themeVersion } from '@/lib/theme';
 import { S, runsVersion, selection, arrayOf, err, runVersion, countRun } from '@/stores/runs';
 import { drawTrajectory, drawPoints, drawVolume, surface3d, heatmap, chart2d } from '@/charts/arrays';
+import { ridge3d } from '@/charts/ridge3d';
 import type { ArrayFile } from '@/logic/types';
 
 const [runId, setRunId] = createSignal('');
@@ -55,6 +56,16 @@ export default function ArraysView() {
       setNote(`${kind} of length ${nIdx}, ${steps.length} logged step${steps.length > 1 ? 's' : ''}.` + (edges ? " Bin centres use the selected step's edges." : '') + (steps.length < 2 ? ' One step only: the surface is a single curve.' : ''));
       const ilab = edges ? 'bin centre' : 'index';
       if (steps.length > 1) {
+        ridge3d(box, {
+          title: `${k}: 3D ridges (${ilab} × step)${synth}`,
+          xs: steps,
+          slices: Array.from({ length: nIdx }, (_, a) => recs.map((r) => r[a])),
+          sliceLabels: idx.map((v) => fmt(v)),
+          xlabel: 'step',
+          ylabel: k,
+          zlabel: ilab,
+          onpick: (s) => setStepIdx(s),
+        });
         surface3d(box, { title: `${k}: step x ${ilab}${synth}`, gx: idx, gy: steps, z, xlabel: ilab, ylabel: 'step', zlabel: k, onpick: (_, s) => setStepIdx(s) });
         heatmap(box, { title: `${k}${synth}`, gx: idx, gy: steps, z, xlabel: ilab, ylabel: 'step', zlabel: k, onpick: (_, s) => setStepIdx(s) });
       }
@@ -67,6 +78,14 @@ export default function ArraysView() {
       const z = Array.from(data);
       const lab0 = /tick/.test(k) ? 'tick' : 'axis 0', lab1 = /neuron/.test(k) ? 'neuron' : 'axis 1';
       setNote(`2-D array ${n0}x${n1} at step ${j.step[ri]}; move the step slider to scrub through ${n} logged steps.`);
+      ridge3d(box, {
+        title: `${k} 3D ridges at step ${j.step[ri]}${synth}`,
+        xs: gy,
+        slices: Array.from({ length: n0 }, (_, r) => Array.from(data.subarray(r * n1, (r + 1) * n1))),
+        xlabel: lab1,
+        ylabel: 'value',
+        zlabel: lab0,
+      });
       heatmap(box, { title: `${k} at step ${j.step[ri]}${synth}`, gx, gy, z, xlabel: lab0, ylabel: lab1, zlabel: k, H: 260 });
       surface3d(box, { title: `${k} at step ${j.step[ri]}${synth}`, gx, gy, z, xlabel: lab0, ylabel: lab1, zlabel: 'value' });
       return;

@@ -6,7 +6,7 @@ import { LiveClient, type HelloEv, type RowsEv, type CommittedEv, type RunEv, ty
 import { ssGet, ssSet } from '@/lib/storage';
 import { hash, setHash } from '@/lib/hash';
 import { ago } from '@/lib/fmt';
-import { DATA, dataURL, serverURL } from '@/lib/base';
+import { DATA, dataURL, isPathRoot, serverURL } from '@/lib/base';
 import { fetchEntry } from '@/logic/catalogue';
 import type { Run } from '@/logic/types';
 import { S, appendRows, upsertRuns, reloadIndex, indexURL, touchRuns, runsVersion, invalidateEvents, bumpRun, setSelection, changed } from '@/stores/runs';
@@ -27,15 +27,41 @@ export async function prepareLive(): Promise<void> {
     const j = await r.json() as { project: string; token: string; expires_unix?: number | null };
     ssSet(tokenKey(j.project), j.token);
     if (j.expires_unix) ssSet('obs-anon-expires:' + j.project, String(j.expires_unix));
-    setHash({ project: j.project, run: null });
+    setHash({ project: j.project, run: null }, false);
   } catch { /* static mode or server away */ }
 }
+
+/** A run is considered actively LIVE if it is unfinished and logged within the last 3 minutes. */
+export const LIVE_WINDOW_S = 180;
 
 const [status, setStatus] = createSignal('');
 export const liveStatus = status;
 const [tick, setTick] = createSignal(Date.now() / 1000);
+const [updatedVer, setUpdatedVer] = createSignal(0);
 const updated = new Map<string, number>(); // run -> server unix time of its last row
 let skew = 0; // server clock minus ours, seconds
+let tickTimer: ReturnType<typeof setInterval> | null = null;
+const markUpdated = (id: string, ts: number) => { if (ts > 0) { updated.set(id, ts); setUpdatedVer((v) => v + 1); } };
+
+export function lastUpdated(id: string): number {
+  updatedVer(); tick();
+  return updated.get(id) ?? 0;
+}
+export function runActivity(r: Run): number {
+  updatedVer(); runsVersion();
+  return updated.get(r.id) || r.meta?.start_unix || 0;
+}
+export function isLive(id: string): boolean {
+  const now = tick() + skew;
+  updatedVer(); runsVersion();
+  const r = S.byId.get(id), u = updated.get(id);
+  return !!r && !r.finished && !!u && (now - u) < LIVE_WINDOW_S;
+}
+export function runState(r: Run): 'live' | 'idle' | 'finished' {
+  runsVersion();
+  if (r.finished) return 'finished';
+  return isLive(r.id) ? 'live' : 'idle';
+}
 
 export function wanted(id: string): boolean {
   const t = hash();
@@ -50,20 +76,29 @@ export function waitingFor(): string | null {
 }
 export function liveBadge(id: string): { text: string; on: boolean; title: string } {
   const now = tick() + skew;
-  runsVersion();
+  updatedVer(); runsVersion();
   const r = S.byId.get(id), u = updated.get(id);
   if (!r || r.finished || !u) return { text: '', on: false, title: '' };
-  const a = now - u, on = a < 30;
-  return { text: on ? 'live ' + ago(a) : 'last row ' + ago(a) + ' ago', on, title: 'last row at ' + new Date(u * 1000).toISOString().replace('T', ' ').slice(0, 19) + ' UTC' };
+  const a = Math.max(0, now - u), on = a < LIVE_WINDOW_S;
+  return {
+    text: on ? 'LIVE ' + ago(a) : 'idle ' + ago(a),
+    on,
+    title: 'last row at ' + new Date(u * 1000).toISOString().replace('T', ' ').slice(0, 19) + ' UTC',
+  };
 }
 
 let client: LiveClient | null = null;
+export function reconnectLive(): void {
+  if (client) { client.stop(); client = null; }
+  if (S.api) attachLive();
+}
 export function attachLive(): LiveClient {
+  if (client) { client.stop(); client = null; }
   const t = hash();
   const opts = { manifests: () => S.catalogue === 'manifests' && readerUsable(), ...(t.run && t.run.startsWith('anon-') ? { runs: [t.run] } : t.project ? { project: t.project } : {}) };
-  const c = client = new LiveClient({ ...opts, base: DATA });
+  const c = client = new LiveClient({ ...opts, base: DATA || (isPathRoot() ? '/' : '') });
   setStatus('live: connecting');
-  setInterval(() => setTick(Date.now() / 1000), 1000);
+  if (!tickTimer) tickTimer = setInterval(() => setTick(Date.now() / 1000), 1000);
   c.addEventListener('status', (e) => { const d = (e as CustomEvent).detail as { mode: string; reason?: string }; setStatus('live: ' + (d.mode === 'sse' ? 'streaming' : d.mode === 'poll' ? 'polling (' + (d.reason || 'fallback') + ')' : d.mode)); });
 
   // rows arrive per step; batch them per run so a panel re-evaluates at most twice a second
@@ -79,13 +114,14 @@ export function attachLive(): LiveClient {
     const d = (e as CustomEvent).detail as HelloEv;
     skew = d.unix - Date.now() / 1000;
     for (const x of d.runs) if (x.updated_unix) updated.set(x.run, x.updated_unix);
+    setUpdatedVer((v) => v + 1);
     for (const r of S.runs) if (!r.finished && !r.local) c.watch(r.id, r.last_step ?? -1); // dropped runs live only in this browser
     touchRuns();
   });
   // a new run, or one whose config changed. With a manifest catalogue the entry is the run's manifest
   // (the stream's own entry is the server's parsed one); counts the manifest lacks stay as they are
   const applyEntry = (d: RunEv, entry: Run) => {
-    updated.set(d.run, d.unix);
+    markUpdated(d.run, d.unix);
     const known = S.byId.get(entry.id);
     if (wanted(entry.id) && !entry.config.synthetic) setSelection((s) => { s.add(entry.id); });
     if (known && entry.partial) {
@@ -121,7 +157,7 @@ export function attachLive(): LiveClient {
   c.addEventListener('rows', (e) => {
     const { run, rows, unix } = (e as CustomEvent).detail as RowsEv;
     if (!S.byId.has(run)) return; // its `run` event (or the next resync) brings it in
-    updated.set(run, unix);
+    markUpdated(run, unix);
     if (c.mode === 'poll') readerRefresh(run); // no `committed` events over polling: look at the manifest
     const q = pending.get(run); if (q) q.push(...rows); else pending.set(run, rows.slice());
     if (!timer) timer = setTimeout(flush, 500);
@@ -151,7 +187,7 @@ export function attachLive(): LiveClient {
   // offsets only: the run worker fetches the new byte range itself (a run it has not opened is ignored)
   c.addEventListener('committed', (e) => {
     const d = (e as CustomEvent).detail as CommittedEv;
-    updated.set(d.run, d.unix);
+    markUpdated(d.run, d.unix);
     readerCommitted(d.run, d.stream, d.committed, d.finished);
   });
   c.addEventListener('resync', () => {

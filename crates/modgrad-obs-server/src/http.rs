@@ -673,11 +673,52 @@ fn content_type(p: &std::path::Path) -> &'static str {
 
 /// Paths the app routes itself (the sign-in links point at `/login`);
 /// they serve the same page as `/`.
-const APP_PATHS: &[&str] = &["login", "account", "claim"];
+const APP_PATHS: &[&str] = &[
+    "login", "account", "claim", "explore", "trials",
+    "runs", "arrays", "cross", "samples", "evals", "chase", "research",
+];
+
+const VIEW_TABS: &[&str] = &["runs", "arrays", "cross", "samples", "evals", "chase", "research"];
+
+fn has_asset_ext(s: &str) -> bool {
+    s.ends_with(".json") || s.ends_with(".js") || s.ends_with(".mjs") || s.ends_with(".wasm") || s.ends_with(".css")
+}
+
+fn is_spa_route(rel: &str) -> bool {
+    if rel.is_empty() || APP_PATHS.contains(&rel) {
+        return true;
+    }
+    let segs: Vec<&str> = rel.split('/').collect();
+    if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return false;
+    }
+    match segs.as_slice() {
+        ["p", proj] => *proj != "api" && !has_asset_ext(proj),
+        ["p", proj, tab] => *proj != "api" && VIEW_TABS.contains(tab),
+        ["b", board] => !has_asset_ext(board),
+        ["b", _board, tab] => VIEW_TABS.contains(tab),
+        ["u", handle] => !has_asset_ext(handle),
+        ["trials", _proj, slug] => !has_asset_ext(slug),
+        ["r", rest @ ..] if (1..=4).contains(&rest.len()) => {
+            if rest.iter().any(|s| *s == "api" || has_asset_ext(s)) {
+                return false;
+            }
+            if rest.len() == 4 && !VIEW_TABS.contains(&rest[3]) {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
 
 /// First path segments that are never a W&B entity: the server's own routes and the app's and a
 /// store root's static directories.
-const NOT_ENTITIES: &[&str] = &["api", "auth", "files", "graphql", "mcp", "docs", "assets", "pkg", "pkg-mt", "runs", "boards", "login", "account", "claim", "static"];
+const NOT_ENTITIES: &[&str] = &[
+    "api", "auth", "files", "graphql", "mcp", "docs", "assets", "pkg", "pkg-mt",
+    "runs", "boards", "login", "account", "claim", "static",
+    "p", "r", "b", "u", "explore", "trials", "arrays", "cross", "samples", "evals", "chase", "research",
+];
 
 /// The board a link printed by the `wandb` SDK means, as a path relative to that link
 /// (crate::wandb): `<entity>/<project>/runs/<id>` ("View run at") is the run on its project's
@@ -725,7 +766,9 @@ async fn static_file(AxState(st): AxState<AppState>, method: axum::http::Method,
         }
     }
     // `/`: the obs root's dashboard.html, or the app's own index.html (obs/web/dist)
-    let rel = if !rel.is_empty() && !APP_PATHS.contains(&rel) { rel } else if root.join("dashboard.html").is_file() { "dashboard.html" } else { "index.html" };
+    let spa = rel.is_empty() || (!root.join(rel).is_file() && is_spa_route(rel));
+    let inject_base = spa;
+    let rel = if !spa { rel } else if root.join("dashboard.html").is_file() { "dashboard.html" } else { "index.html" };
     // secrets never, whatever the static dir is; and when it is the store root itself (a server
     // run without a built app), only what the static dashboard reads (review r5: the SSH host
     // key was served at /ssh_host_ed25519)
@@ -755,7 +798,25 @@ async fn static_file(AxState(st): AxState<AppState>, method: axum::http::Method,
     let bytes = tokio::task::spawn_blocking(move || std::fs::read(&full).map(|b| (b, full))).await.map_err(|e| ApiError::Bad(e.to_string()))?;
     match bytes {
         Ok((b, full)) => {
-            let mut r = ([(header::CONTENT_TYPE, content_type(&full))], Body::from(b)).into_response();
+            let body_bytes = if inject_base && content_type(&full).starts_with("text/html") {
+                let s = String::from_utf8_lossy(&b);
+                if !s.contains("<base ") {
+                    if let Some(pos) = s.find("<head>") {
+                        let mut out = String::with_capacity(s.len() + 18);
+                        out.push_str(&s[..pos + 6]);
+                        out.push_str("<base href=\"/\">");
+                        out.push_str(&s[pos + 6..]);
+                        out.into_bytes()
+                    } else {
+                        b
+                    }
+                } else {
+                    b
+                }
+            } else {
+                b
+            };
+            let mut r = ([(header::CONTENT_TYPE, content_type(&full))], Body::from(body_bytes)).into_response();
             if root_page {
                 crate::onboard::add_help_link(&mut r, &st.base_url(&h));
             }

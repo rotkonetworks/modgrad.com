@@ -383,3 +383,60 @@ export function genMeta(): string {
   return `${S.api ? 'server mode' : 'static mode'}, ${S.runs.length} run${S.runs.length === 1 ? '' : 's'} from ${n} source${n === 1 ? '' : 's'}${when ? ', index built ' + when : ''}`;
 }
 export const fmtConfig = (v: unknown): string => (typeof v === 'number' ? fmt(v) : String(v));
+
+// ------------------------------------------------------------ project hierarchy helpers
+export const projectOf = (r: Run): string =>
+  r.project || (r.id.includes('/') ? r.id.split('/')[0] : 'ungrouped');
+
+export const shortRunName = (r: Run): string => {
+  const p = projectOf(r);
+  return r.id.startsWith(p + '/') ? r.id.slice(p.length + 1) : r.id;
+};
+
+export interface ProjectSummary {
+  name: string;
+  count: number;
+  live: number;
+  latest: number;
+  liveRunId: string | null;
+}
+
+const [allProjectsSig, setAllProjects] = createSignal<ProjectSummary[]>([]);
+export const allProjects = allProjectsSig;
+
+function buildProjects(runs: Run[]): ProjectSummary[] {
+  const map = new Map<string, ProjectSummary>();
+  for (const r of runs) {
+    const name = projectOf(r);
+    const ts = r.meta?.start_unix || 0;
+    const isActive = !r.finished;
+    let p = map.get(name);
+    if (!p) { p = { name, count: 0, live: 0, latest: 0, liveRunId: null }; map.set(name, p); }
+    p.count += 1;
+    if (ts > p.latest) p.latest = ts;
+    if (isActive) {
+      p.live += 1;
+      if (!p.liveRunId) p.liveRunId = r.id;
+    }
+  }
+  return [...map.values()].sort((a, b) =>
+    (b.live > 0 ? 1 : 0) - (a.live > 0 ? 1 : 0) || b.latest - a.latest || a.name.localeCompare(b.name),
+  );
+}
+
+/** Refresh the global project list used by the header switcher (works even inside /p/<proj> or /r/<run>). */
+export async function refreshProjects(): Promise<void> {
+  if (!S.api) {
+    setAllProjects(buildProjects(S.runs));
+    return;
+  }
+  try {
+    const r = await fetch(dataURL('api/index'), { cache: 'no-store' });
+    if (r.ok) {
+      const j = await r.json() as Index;
+      setAllProjects(buildProjects(j.runs || []));
+      return;
+    }
+  } catch { /* fall back to currently loaded runs */ }
+  setAllProjects(buildProjects(S.runs));
+}

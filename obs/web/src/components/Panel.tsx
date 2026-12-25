@@ -11,6 +11,7 @@ import { lineageVersion } from '@/stores/lineage';
 import {
   findPanel, titleOf, parseQ, selPanel, setSelPanel, editing, toggleEditing, settings, results, seen, fresh, commit,
   setStage, setQuery, renamePanel, toggleFollow, deletePanel, duplicatePanel, movePanel, mergePanel, showAll, openFocus,
+  setPanelView,
   panelRuns, setInspector, focusId, board, boardFilters, boardCatalog,
 } from '@/stores/board';
 import { openMenu, openPopover } from '@/stores/ui';
@@ -217,6 +218,9 @@ export default function Panel(props: { panel: PanelT; inFocus?: boolean }) {
         <button type="button" class="mini wideonly" classList={{ on: props.panel.view.follow }} aria-pressed={props.panel.view.follow}
           title={props.panel.view.follow ? 'following the newest data; click to pause' : 'follow the newest data (keeps the zoom width, slides to the end)'}
           aria-label="follow the newest data" onClick={() => { const p = model(); if (p) toggleFollow(p); }}>{props.panel.view.follow ? '|| follow' : '> follow'}</button>
+        <button type="button" class="mini wideonly" classList={{ on: props.panel.view.kind === 'ridges' }} aria-pressed={props.panel.view.kind === 'ridges'}
+          title="toggle 3D staggered ridge view" aria-label="toggle 3D staggered ridge view"
+          onClick={() => { const p = model(); if (p) setPanelView(p, '3D ridge view', (pv) => { pv.kind = pv.kind === 'ridges' ? 'graph' : 'ridges'; }); }}>3D</button>
         <button type="button" class="mini wideonly" classList={{ on: editing().has(id) }} aria-pressed={editing().has(id)} title="edit the query as text" aria-label="edit the query as text" onClick={() => toggleEditing(id)}>text</button>
         <button type="button" class="mini wideonly" title="panel settings in the inspector" aria-label="inspect panel settings" onClick={() => { setSelPanel(id); setInspector(true); }}>inspect</button>
         <button type="button" class="mini" title="panel menu" aria-label="panel menu" onClick={(e) => panelMenu(e.currentTarget)}>menu</button>

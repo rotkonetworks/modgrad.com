@@ -90,7 +90,7 @@ export default function Inspector() {
                 <NumField label="y max" title="fixed upper bound of the y axis (empty: automatic)" value={p().view.ymax} onSet={(v) => { const m = model(); if (m) setPanelView(m, 'y max', (pv) => { pv.ymax = v; }); }} />
               </div>
               <div class="row">
-                <Sel label="show as" title="a line graph, big current numbers (stat), or a table of last/min/max/mean" value={p().view.kind || 'graph'} options={[['graph', 'graph'], ['stat', 'stat'], ['table', 'table']]}
+                <Sel label="show as" title="a line graph, 3D staggered ridges, big current numbers (stat), or a table of last/min/max/mean" value={p().view.kind || 'graph'} options={[['graph', 'graph'], ['ridges', '3D ridges'], ['stat', 'stat'], ['table', 'table']]}
                   onChange={(v) => { const m = model(); if (m) setPanelView(m, 'panel type', (pv) => { pv.kind = v as PanelKind; }); }} />
                 <Sel label="size" title="panel size on the board" value={p().view.size || 'normal'} options={[['normal', 'normal'], ['wide', 'full width'], ['tall', 'tall']]}
                   onChange={(v) => { const m = model(); if (m) setPanelView(m, 'panel size', (pv) => { pv.size = v as PanelSize; }); }} />

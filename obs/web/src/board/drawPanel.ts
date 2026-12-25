@@ -17,6 +17,7 @@ import {
 } from '@/stores/board';
 import { draggable } from '@/board/dnd';
 import { layerHeatmap } from '@/charts/layerHeatmap';
+import { ridge3d, tracesToRidgeData } from '@/charts/ridge3d';
 import { getStage, quote } from '@/logic/board';
 import { addToNew } from '@/stores/board';
 import { boardProject } from '@/stores/ui';
@@ -89,6 +90,26 @@ export function drawPanel(c: DrawCtx): DrawOut {
     el?.classList.toggle('wide', p.view.size === 'wide' && !c.focusOpen);
     el?.classList.remove('tall');
     drawNumbers(p, host, traces.filter((t) => !hiddenTrace(p, t)), meta.x_label);
+    return out;
+  }
+  if (p.view.kind === 'ridges') {
+    el?.classList.toggle('wide', p.view.size === 'wide' && !c.focusOpen);
+    el?.classList.toggle('tall', p.view.size === 'tall' && !c.focusOpen);
+    const visible = traces.filter((t) => !hiddenTrace(p, t));
+    const data = tracesToRidgeData(visible, (i) => PALETTE[i % PALETTE.length]);
+    ridge3d(host, {
+      title: c.title,
+      xs: data.xs,
+      slices: data.slices,
+      sliceLabels: data.sliceLabels,
+      sliceColors: data.sliceColors,
+      mean: data.mean,
+      xlabel: meta.x_label,
+      ylabel: meta.ylog ? 'log(y)' : 'value',
+      zlabel: visible.length > 1 ? 'series' : 'slices',
+      ylog: meta.ylog,
+      H: c.inFocus ? Math.max(380, innerHeight - 280) : 340,
+    });
     return out;
   }
   // colours

@@ -1,9 +1,9 @@
 import { For, Show } from 'solid-js';
 import { serverURL } from '@/lib/base';
 import { fmtTime } from '@/lib/fmt';
-import { hash } from '@/lib/hash';
+import { hash, hrefFor, setHash } from '@/lib/hash';
 import { S, runsVersion } from '@/stores/runs';
-import { liveBadge, wanted } from '@/stores/live';
+import { liveBadge, runState, wanted } from '@/stores/live';
 import { accountId, claimProject, claimTokenFor, goAccount, setClaimIntent } from '@/stores/account';
 import { advanced, setAdvanced, boardProject } from '@/stores/ui';
 import { CopyLine, Msg, useAction } from '@/components/PortalBits';
@@ -25,7 +25,7 @@ export default function ProjectBar() {
     await claimProject(p, t);
     showToast(`${p} is now yours and no longer expires`);
   });
-  const link = () => { const t = hash(); return serverURL() + '/#' + (t.project ? 'project=' + t.project : 'run=' + t.run); };
+  const link = () => { const t = hash(); return serverURL() + hrefFor({ project: t.project, run: t.run, view: null, panel: null }); };
   return (
     <Show when={boardProject()}>{(p) => (
       <div class="projbar" role="group" aria-label="project">
@@ -73,12 +73,19 @@ export function RunsTable() {
         <thead><tr><th>run</th><th>state</th><th>last step</th><th>duration</th></tr></thead>
         <tbody>
           <For each={runs()}>{(r) => {
+            const st = () => runState(r);
             const b = () => liveBadge(r.id);
-            const state = () => { runsVersion(); return r.finished ? 'finished' : b().text || 'running'; };
+            const state = () => (st() === 'finished' ? 'done' : b().text || st());
             return (
               <tr data-run={r.id}>
-                <td title={r.id}>{short(r.name || r.id)}<Show when={short(r.name || r.id) !== short(r.id)}> <span class="dim">{short(r.id)}</span></Show></td>
-                <td><span classList={{ 'live-badge': !r.finished, on: !r.finished && b().on }} title={b().title}>{state()}</span></td>
+                <td title={r.id}>
+                  <a href={hrefFor({ run: r.id, project: null, board: null, view: null, panel: null })}
+                    onClick={(e) => { e.preventDefault(); setHash({ run: r.id, project: null, board: null, view: null, panel: null }, true); }}>
+                    {short(r.name || r.id)}
+                  </a>
+                  <Show when={short(r.name || r.id) !== short(r.id)}> <span class="dim">{short(r.id)}</span></Show>
+                </td>
+                <td><span class={'state-pill ' + st()} title={b().title}><Show when={st() === 'live'}><span class="live-dot" aria-hidden="true" /></Show>{state()}</span></td>
                 <td class="num">{(runsVersion(), r.last_step ?? '-')}</td>
                 <td class="num">{(runsVersion(), duration(r))}</td>
               </tr>

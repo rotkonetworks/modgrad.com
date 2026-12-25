@@ -52,7 +52,7 @@ export interface ForecastView {
 export interface Threshold { value: number; label: string }
 export type PanelSize = 'normal' | 'wide' | 'tall';
 /** how a panel shows its series: a line graph, big current numbers, or a table */
-export type PanelKind = 'graph' | 'stat' | 'table';
+export type PanelKind = 'graph' | 'ridges' | 'stat' | 'table';
 export interface PanelView {
   follow: boolean; hidden: string[]; solo: string | null; y2: string | null; fc: ForecastView; samplesK?: number;
   /** fixed y bounds (null = automatic), in data units */

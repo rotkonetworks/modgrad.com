@@ -1,10 +1,10 @@
 import { createEffect, createSignal, For, Match, on, onMount, Show, Switch } from 'solid-js';
 import { A, initWasm } from '@/lib/wasm';
 import { initTheme } from '@/lib/theme';
-import { hash, onHashChange, targetKey } from '@/lib/hash';
-import { S, loadIndex, indexURL, setSelection, errors, err, dismissErrors, upsertRuns, countRun } from '@/stores/runs';
+import { hash, onHashChange, targetKey, type HashState } from '@/lib/hash';
+import { S, loadIndex, reloadIndex, indexURL, setSelection, errors, err, dismissErrors, upsertRuns, countRun, refreshProjects } from '@/stores/runs';
 import { readerStats, readSeries } from '@/logic/runReader';
-import { prepareLive, attachLive, waitingFor } from '@/stores/live';
+import { prepareLive, attachLive, reconnectLive, waitingFor } from '@/stores/live';
 import { restoreDropped } from '@/stores/drop';
 import {
   initBoard, focusId, settings, undo, findPanel, deletePanel, selPanel, setSelPanel, setStage, addTo, addToNew, toggleFollow, toggleEditing,
@@ -99,11 +99,25 @@ export default function App() {
     wireDnd();
     restoreDropped();
     if (S.api) attachLive();
+    void refreshProjects();
     // small API for other modules and tests
     const w = window as unknown as Record<string, unknown>;
     w.obsAddRuns = upsertRuns;
     w.OBS = { S, A, upsertRuns, readerStats, readSeries, countRun, builder: { board: () => M.board, setBoard, addPanel: (q: string) => addToNew(q), openFocus, closeFocus, runAction } };
     setReady(true);
+  };
+  const switchTarget = async (next: HashState) => {
+    if (next.isNew) await prepareLive();
+    const cur = hash();
+    await reloadIndex(indexURL(cur.project, cur.run));
+    setSelection((s) => {
+      s.clear();
+      if (cur.run) { if (S.byId.has(cur.run)) s.add(cur.run); }
+      else { for (const r of S.runs) if (!r.config.synthetic) s.add(r.id); }
+    });
+    await initBoard();
+    if (S.api) reconnectLive();
+    void refreshProjects();
   };
   onMount(() => {
     initTheme();
@@ -111,9 +125,11 @@ export default function App() {
     void initAccount();
     // leaving the sign-in or account page for another view ends a login waiting in this tab (review r26)
     endExtOnLeavingPortal();
-    // a different data target (run / project / board) is a different page: reload (once data is up;
-    // before that, the first non-portal view starts it on the new target)
-    onHashChange((prev, next) => { if (started && (targetKey(prev) !== targetKey(next) || next.isNew)) location.reload(); });
+    // Zero-reload target switching (project / run / board) for BOTH link clicks (setHash) and Back/Forward (popstate).
+    onHashChange((_prev, next) => { if (started && next.isNew) void switchTarget(next); });
+    createEffect(on(() => targetKey(hash()), (key, prev) => {
+      if (started && prev !== undefined && key !== prev) void switchTarget(hash());
+    }));
     createEffect(on(portalView, (v) => { if (!v && !started) void startData(); }));
   });
   const ctx = () => ({ metrics: [...metricCounts(S.runs).keys()].sort(), fields: fieldsOf(S.runs) });

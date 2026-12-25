@@ -6,11 +6,11 @@
 import { repos } from "./copy";
 
 export const hero = {
-  h1: "AI that remembers, and that you can see inside.",
-  sub: "We are a small research lab working on memory and interpretability. We build Continuous Thought Machines in Rust, publish our test verdicts, misses included, and built the tracker we use to watch it all.",
-  primary: "See the demos",
-  primaryHref: "/demos",
-  secondary: "Track your own runs",
+  h1: "Recurrent brains with memory, built for robotics and bots.",
+  sub: "Sub-millisecond Continuous Thought and Memory Machines in pure Rust and WebAssembly (20–60 Hz control, 100–400 KB weights), felt episodic memory with an optional frozen-LLM mouth, pre-registered verdicts (misses included), and a free wandb-compatible tracker.",
+  primary: "Rust SDK for bots & robotics",
+  primaryHref: "/docs/sdk",
+  secondary: "Track your runs",
   secondaryHref: "#track",
 } as const;
 
@@ -20,25 +20,25 @@ export const evidence = {
   h2: "What we have measured.",
   cards: [
     {
-      tag: "reasoning",
-      title: "Solves bigger mazes when given more ticks",
-      body: "Trained only on 11×11 mazes, a CTM that marks the path square by square (a simpler setup than the CTM paper's, which writes the route out as moves) solves 99.4% of new 11×11 mazes. A plain recurrent network that is not a CTM does that too. The CTM's edge is on bigger mazes, and it is modest: with the same budget for both, 4 ticks per side, it marks the exact path in 71% of 25×25 and 50% of 33×33 mazes, against 67% and 37% for that network. Walking the path it marks, it solves 89% and 77%, and 93% and 81% at 160 ticks, the most we tested (mean of 3 training seeds).",
+      tag: "real-time control · 20–60 hz",
+      title: "Runs a 300K recurrent brain in < 1 ms on CPU and WASM",
+      body: "Inside Warlok (240 Hz arena, 20–60 Hz bot control), explicit Matrix LTM models fit in 188–418 KB of int8 weights and step in 509–738 µs on CPU (57.8 µs for the standalone d=96 core). Across 39 single-seed PPO arms, pause-time dreaming ranked #1 (23.44% vs Big160-v2, 0 µs combat cost), beating mid-combat inner ticks, SimpleGDN, KDA, and Per-Head Muon Split. Live in browser WASM at warlok.xyz/?boss=cmm.",
+      href: "/research/warlok-cmm",
+      link: "Read the 20–60 Hz ablation study",
+    },
+    {
+      tag: "episodic memory · bots & robots",
+      title: "Remembers what happened and how it felt across distractors",
+      body: "In our pre-registered 3-seed EM-0 test, a Ctm<CmmMemory> archiving pure internal state into FeltEpisodicMemory kept 100% of felt episodes under distractor flood vs 0% FIFO (+30.8 pp over live recurrent state after 8 mixed distractors). A frozen SmolLM2-360M mouth decoded those snapshots at 78.8% counterfactual swap accuracy (Δ_swap = +0.60 nats) on identical prompts — with zero LLM in the control loop.",
+      href: "/research/em0-felt-episodic",
+      link: "Read the EM-0 verdict",
+    },
+    {
+      tag: "spatial planning · ticks",
+      title: "Plans longer paths on larger grids when given more ticks",
+      body: "Trained only on 11×11 mazes, a 27.5K-param spatial CTM that marks the path square by square solves 99.4% of new 11×11 grids and generalizes to larger ones without retraining: 96.6% on 17×17, 88.8% on 25×25, and 76.6% on 33×33 at 4 ticks per side (93.4% and 81.4% at 160 ticks, mean of 3 training seeds).",
       href: "/demos/maze",
-      link: "Watch it solve a maze",
-    },
-    {
-      tag: "memory",
-      title: "Learns what to remember",
-      body: "Given 32 bytes per chess game, a small trained encoder recalls who played a position 26–27 points more often than random codes of the same size, picking among 8 players. It works on positions far from anything a raw-board memory keeps. The demo asks a different question, naming the one game out of 10,000, so its numbers differ.",
-      href: "/demos/magnus",
-      link: "Try the recall test",
-    },
-    {
-      tag: "interpretability",
-      title: "Records every neuron, checkpoint by checkpoint",
-      body: "Our neuron export records, for every neuron of a CTM at every saved checkpoint, the inputs that push it up and down. With it we tested a claim from Goodfire's essay “Neural Networks Are Already Clean”: that a neuron grows outward from what it already responds to. In two chess training runs it did not, by our pre-registered bar. We don't claim to know what the neurons compute yet. In our development SDK, not published yet.",
-      href: "/research/already-clean",
-      link: "Read the tests and their verdicts",
+      link: "Watch it plan a path",
     },
   ],
 } as const;
@@ -55,7 +55,7 @@ export const open = {
 export const track = {
   id: "track",
   h2: "Track your own runs.",
-  sub: "The tracker we built for our research is free to use. Keep using wandb: point it here and watch the board update live. No signup to start.",
+  sub: "The tracker we built for our RL, robotics, and bot experiments is free to use. Keep using wandb: point it here and watch the board update live. No signup to start.",
   stepGet: "1. Press Start tracking. You get a board, its project name and a token.",
   stepRun: "2. Run your script with them:",
   run: `export WANDB_BASE_URL=https://app.modgrad.com

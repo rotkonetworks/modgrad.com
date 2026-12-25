@@ -93,8 +93,8 @@ export const demos: Demo[] = [
 ];
 
 /** /demos hub: meta description and the line under its heading (Demos.tsx and prerender.ts). */
-export const DEMOS_DESCRIPTION = "Our models, running in your browser: a maze solver and a chess memory that names a game from one position. Every number on these pages comes from a committed script.";
-export const DEMOS_INTRO = "Each demo runs the trained model on your machine. The number on each card is measured on what the page ships, by a script in our repository (not published yet).";
+export const DEMOS_DESCRIPTION = "Our models running in your browser: a spatial path planner, a compact chess memory, and a live 20–60 Hz CMM arena bot. Every number comes from a committed script.";
+export const DEMOS_INTRO = "Each demo runs the trained model on your machine (CPU/WASM) — planning, compact episodic recall, and real-time bot control. Every card number is measured by a committed script.";
 export const listedDemos = () => demos.filter((d) => d.listed);
 
 export const demoBySlug = (slug: string) => demos.find((d) => d.slug === slug);

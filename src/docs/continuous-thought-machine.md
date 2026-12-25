@@ -116,4 +116,25 @@ from the [results](/research/results#mazes).
 A graph of blocks did no better than one block at matched parameters, so new work
 uses one block; see [results](/research/results).
 
+## Continuous Memory Machines (`modgrad_ctm::cmm`)
+
+For real-time control, robotics, and bots, `modgrad_ctm::cmm` implements an
+ops-generic `Ctm<M>` paired with explicit slot-based Matrix Long-Term Memory
+(`CmmMemory`, [Regan et al., arXiv 2610.07907](https://arxiv.org/abs/2610.07907)):
+
+- **One forward, two modes:** write the controller once over `modgrad_autograd::Ops`;
+  run it on `Tape` during training and `Eager` (zero tape) at 20–60+ Hz on CPU or WASM.
+- **`CoreOptions::cmm_v4(syn_depth)`:** empirically strong RL preset
+  (`InitState::Learned`, `Nlm::TwoStage`, `Pairing::Distinct`, `sync_rmsnorm: true`,
+  uniform synapse biases) paired with `Residual::Gated` and `init_log_spaced_decay`.
+- **Pause-time consolidation:** `SalienceBuffer` + `consolidate_reverse` replays
+  high-salience observations in reverse chronological order during idle/intermission
+  windows (`0 µs` active control overhead, differentiable on `Tape`).
+- **Regularizers:** `settle_penalty` and `lejepa::sigreg` (`EppsPulleyGrid`).
+- **Pure latent export:** `BlockState::extract_latent_tokens(row)` emits `(role, tick, pos, vec)`
+  containing only internal state (`z`, STM, Matrix LTM, normalized sync) for
+  `FeltEpisodicMemory` or `modgrad-mouth`.
+
+See [robotics and bots](/docs/robotics-and-bots) and [Warlok CMM](/research/warlok-cmm).
+
 Next: [the crates →](/docs/crates)

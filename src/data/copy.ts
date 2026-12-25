@@ -1,10 +1,10 @@
 // Page-level copy shared by the app (site.ts, meta.ts) and the prerenderer.
 // Pure data: no import.meta.env here, so prerender.ts can import it under tsx.
 export const siteCopy = {
-  title: "modgrad — AI that remembers, and that you can see inside",
-  tagline: "memory and interpretability research",
+  title: "modgrad — Recurrent brains and memory for robotics and bots",
+  tagline: "real-time recurrent brains and episodic memory in Rust",
   description:
-    "A research lab working on memory and interpretability: Continuous Thought Machines in Rust, results published with their verdicts, live demos, and a free wandb-compatible tracker.",
+    "Continuous Thought and Memory Machines in Rust and WebAssembly for robotics and real-time bots: sub-millisecond 20–60 Hz control, felt episodic memory, pre-registered verdicts, live demos, and a free wandb-compatible tracker.",
 } as const;
 
 // The two public repositories. The tracker (app.modgrad.com and this site) is

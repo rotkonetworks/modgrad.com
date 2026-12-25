@@ -59,7 +59,7 @@ Most recent verdicts are NO, and we publish those too.
   coordinate made it larger instead (NO): the sink is a real unit. The note
   [Is a recurrent network already clean?](/research/already-clean) puts these and the
   other tests of the same outside hypothesis side by side, with figures.
-- **Continuous Memory Machines (CMM).** In our pre-registered synthetic reproduction
+- **Continuous Memory Machines (CMM) & Felt Episodic Memory.** In our pre-registered synthetic reproduction
   (2026-11-04), `modgrad-ctm`'s CMM passed sort length-generalisation (`74.9%` vs
   `70.6%` for plain CTM at `n = 50`, 3 seeds) and failed associative recall as a
   comparative claim because plain CTM tied it (`99.93%` vs `99.95%`). In an
@@ -69,5 +69,11 @@ Most recent verdicts are NO, and we publish those too.
   mid-combat inner ticks, linear delta recurrences (`SimpleGDN`, `KDA`), and Per-Head
   Muon Split; see [CMM at 20–60 Hz (Warlok)](/research/warlok-cmm) or
   [play live against the top CMM in Warlok](https://warlok.xyz/?boss=cmm).
+  In our pre-registered 3-seed [EM-0 felt episodic memory test](/research/em0-felt-episodic)
+  (2026-12-20), archiving pure latent `Ctm<CmmMemory>` snapshots into
+  `FeltEpisodicMemory` passed Q1–Q3 (`100%` exact felt recall vs `0%` FIFO,
+  `+30.8 pp` over live CMM after 8 mixed distractors, `78.8%` counterfactual swap
+  accuracy through frozen `SmolLM2-360M`), while inference-only consolidation showed
+  no benefit (Q4).
 
 Every number above, with its date and verdict: [results](/research/results).

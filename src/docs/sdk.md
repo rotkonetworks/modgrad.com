@@ -2,107 +2,103 @@
 title: Rust SDK
 section: Rust SDK
 order: 100
-description: modgrad's Rust SDK is a Cargo workspace of crates for Continuous Thought Machines, compute backends and training. What is published, a first brain in twenty lines, which packages need ROCm, and the known issues in the published code.
+description: modgrad's Rust SDK is a CPU-first Cargo workspace for Continuous Thought and Memory Machines, felt episodic memory, pause-time consolidation, and optional frozen-LLM bridges — built for robotics and real-time bots.
 ---
 
 # Rust SDK
 
-The modgrad SDK (*modular gradient*) is a Cargo workspace of Rust crates for
-building and training Continuous Thought Machines (CTMs): recurrent networks that
-think over internal ticks instead of stacked layers. It is a library, not a
-framework. You write the training loop; optimizer state, traces and sync buffers are
-ordinary structs.
+The modgrad SDK (*modular gradient*) is a CPU-first Cargo workspace of Rust crates
+for building **real-time recurrent controllers, persistent memory, and embodied
+agents** — from `20–60 Hz` game bots and drone/robot policies (`100–400 KB` `int8`
+checkpoints) to browser WebAssembly. It is a library, not a framework: optimizer
+state, traces, sync buffers, and episodic archives are ordinary Rust structs.
 
-The source is on [GitHub](https://github.com/rotkonetworks/modgrad). The CTM is a
-port of [Sakana AI's design](https://arxiv.org/abs/2505.05522); see
-[the CTM](/docs/continuous-thought-machine). To watch training runs in the app, see
-[log to modgrad from Rust](/docs/log-from-rust).
+Source: [github.com/rotkonetworks/modgrad](https://github.com/rotkonetworks/modgrad).
+To watch training runs live, see [log to modgrad from Rust](/docs/log-from-rust).
 
-## What is published
+## Quickstart (pure CPU, zero GPU toolkits)
 
-These pages describe the public `main` branch. Newer work, including the code behind
-the [results](/research/results), is on our development branch and not published
-yet. The crates use the Rust 2024 edition.
+The entire workspace checks cleanly on CPU with no ROCm or CUDA toolkit installed:
 
-## It does not build from a clean clone yet
-
-`main` (last updated 2026-07-01) does not build from a clean clone: `modgrad-compute`
-depends on a `candle` checkout outside the repository, the `penumbra_arena` example
-has absolute path dependencies, and the `isis/benchmarks/fusion-blossom` submodule
-has no URL.
-
-## A first brain
-
-The published code composes CTMs into a graph of regions. A preset, a training loop
-you write, and a `NeuralComputer` to run it:
-
-```rust
-use modgrad_ctm::graph::{RegionalConfig, RegionalWeights, RegionalAdamW,
-    RegionalGradients, regional_train_token, NeuralComputer};
-
-// obs_dim, out_dims, ticks
-let cfg = RegionalConfig::eight_region_small(128, 256, 16);
-
-let mut w   = RegionalWeights::new(cfg);
-let mut opt = RegionalAdamW::new(&w).with_lr(3e-4);
-
-let mut grads = RegionalGradients::zeros(&w);
-for (token, target) in your_data {
-    let (loss, _pred) = regional_train_token(&w, &mut grads, token, target);
-    opt.step(&mut w, &mut grads);
-    grads.zero();
-}
-
-let mut nc = NeuralComputer::new(w);
-let reply = nc.chat("hello", 100, 0.8);
+```bash
+cargo check --workspace
+cargo run -p bot_controller --release
 ```
 
-`regional_train_token` runs one token forward and backward and adds to the
-gradients; `opt.step` applies them. Other presets: `four_region`, `eight_region`,
-`eight_region_medium`, `eight_region_large`, `eight_region_billion`.
+`examples/bot_controller` trains a `Ctm<CmmMemory>` (`d=48`, `35.8K` params) on a
+partial-observability 2D cue-retention + hazard-evasion task in **0.67 s**
+(`loss 2.1342 → 0.0851`, accuracy **`10.8% → 100.0%`**), runs pause-time reverse
+consolidation + `FeltEpisodicMemory` (`4/4` felt recall vs `0/4` FIFO), and
+benchmarks single-core CPU `Eager` inference (`d=96`, `124.1K` params, `~121 KB`
+`int8`) at **`57.8 µs/step` (~17 kHz)**.
 
-The shortest whole program is `examples/minictm`. It trains on a text file and saves
-`minictm.bin`; with `--chat` and no `--data` it loads that file and chats. It needs
-ROCm to build.
+## A real-time bot/robot controller
 
-## Which packages need ROCm
+```rust
+use std::num::NonZeroU32;
+use modgrad::compute::neuron::SimpleRng;
+use modgrad::prelude::*;
 
-ROCm is linked at build time, so a package that turns it on needs ROCm installed.
-CUDA is loaded at run time and builds without CUDA installed.
+let mut store = ParamStore::new();
+let mut rng = SimpleRng::new(0);
+let cfg = CtmCoreConfig {
+    d_in: 16, d: 96, m_s: 6, nlm_hidden: 8, n_sync: 96, out_dims: 4, syn_depth: 4,
+};
+let mem_cfg = CmmConfig {
+    m_l: 6, blocks: 1, heads: 4, residual: Residual::Gated,
+    cadence: NonZeroU32::new(2).unwrap(), ..Default::default()
+};
+let brain = CmmCtm::<CmmMemory>::build_with(
+    "bot", cfg, CoreOptions::cmm_v4(4), &mem_cfg, &mut store, &mut rng,
+);
+init_log_spaced_decay(&mut store, 0.35, 4.5);
 
-| package | GPU backends on by default | builds without ROCm |
+// Zero-tape inference (CPU or browser WASM)
+let mut ea = Eager;
+let params = store.lift(&mut ea);
+let mut state = brain.init(&mut ea, &params, 1, &Reset::Learned);
+let mut salience = SalienceBuffer::new(8);
+
+let obs = CmmCtm::<CmmMemory>::input(&mut ea, &[0.0f32; 16], 1, 16);
+let action_logits = brain.step(&mut ea, &params, &mut state, &obs, 1);
+salience.push(1.0, obs);
+
+// Pause-time reverse-replay consolidation (0 µs active control overhead)
+let replay = salience.drain_reverse_salient(4);
+consolidate_reverse(&brain, &mut ea, &params, &mut state, &replay, 1);
+
+// Archive pure latent state with separate appraisal affect
+let tokens = state.extract_latent_tokens(0).into_iter()
+    .map(|(role, tick, pos, vec)| ExperienceToken { role, tick, pos, vec })
+    .collect();
+let mut archive = FeltEpisodicMemory::new(Some(16), 0.3);
+let policy = KeepHeadsAndLatestFelt::new(|zone: &u32| *zone as u64);
+archive.record(0, 1, ExperienceSnapshot {
+    enc_dim: 96, tokens, affect: Affect { valence: 0.9, arousal: 0.8, surprise: 0.5 },
+}, &policy);
+let _ = action_logits;
+```
+
+## Build & GPU features
+
+All library crates, `modgrad-mouth`, `isis`, and the full workspace default to
+**CPU**. GPU backends are strictly opt-in:
+
+| command | backend | notes |
 |---|---|---|
-| the library crates (`modgrad-ctm`, `modgrad-compute`, `modgrad-training`, ...) | none (CPU) | yes |
-| the root package `modgrad` (what a bare `cargo build` builds) | CUDA, loaded at run time | yes |
-| `isis-runtime` | ROCm | only with `--no-default-features` |
-| `isis` | ROCm, and CUDA (through `modgrad`) | no |
-| `minictm`, `modgrad-debugger`, `lm_validate`, `qwen_chat` | ROCm, through `isis-runtime` | no |
-| `multimodal_smoke`, `cortex_cerebellum_reader`, `eight_region_v2_brain_smoke`, `qwen_cerebellum_smoke`, and the six `blt_*` examples | ROCm, through `modgrad-compute` | no |
-| the whole workspace (`--workspace`) | all of the above | no, not even with `--no-default-features` |
+| `cargo check --workspace` | CPU | zero GPU toolkits or external checkouts required |
+| `cargo test -p modgrad-ctm --lib -p modgrad-memory -p modgrad-mouth --lib -p modgrad-wasm --lib` | CPU | runs CTM/CMM, `FeltEpisodicMemory`, pure-CPU `modgrad-mouth` gradcheck, and WASM unit tests |
+| `cargo build --release --features cuda` | NVIDIA CUDA | `cudarc` dynamic loading; external `candle-kernels` path dep removed |
+| `cargo build --release --features rocm` | AMD ROCm | requires `/opt/rocm` (`libamdhip64`, `libhipblas`); enables resident HIP kernels and `em0_felt_cmm` |
 
-See [compute backends](/docs/compute-gpu).
-
-## Known issues in the published code
-
-Two bugs on `main` are fixed on the development branch:
-
-- **Batched maze training dropped most gradients.** The maze trainer's batch
-  accumulator copied only the major projections, so the synapse U-Net, the second
-  NLM stage, start states, decays and exit gates never trained. Gradients were also
-  summed without averaging, and the clip norm covered only some tensors.
-- **Synchronization pairs were self-pairs.** For power-of-two widths, every
-  region's left and right pair lists were the same permutation, so the read-out saw
-  squared activations, not synchronization between neurons. Brains with the learned
-  router also ignored their observation.
-
-Results that depend on these paths, including the README's 21×21 maze table,
-predate the fixes.
+See [compute backends](/docs/compute-gpu) for kernel and residency details.
 
 ## Where the work has moved
 
-New work uses a single CTM block instead of the region graph: a graph of three
-blocks did no better than one at matched parameters ([results](/research/results)).
-The single block, its tooling and the per-neuron inspection tool are not published
-yet.
+New work uses a **single ops-generic `Ctm<CmmMemory>` block** (`modgrad_ctm::cmm`)
+plus an addressed **`FeltEpisodicMemory`** archive (`modgrad_memory::experience`),
+with an optional frozen-LLM bridge (`modgrad-mouth`) off the real-time loop. A
+legacy multi-region graph did no better than a single block at matched parameters
+([results](/research/results#one-block-or-a-graph)).
 
-Next: [the Continuous Thought Machine →](/docs/continuous-thought-machine)
+Next: [Robotics and bots guide →](/docs/robotics-and-bots)

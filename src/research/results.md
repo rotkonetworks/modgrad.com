@@ -11,12 +11,13 @@ Newest first. These are the tests behind this site's claims, not every experimen
 have run; more work (memory riders, recall, probes) is recorded in the SDK's research
 ledger. Each test here was pre-registered (question, metric, the bar for YES and our
 prediction, written down before it ran) unless its entry says otherwise, and has its
-verdict as recorded. The code is not published yet.
+verdict as recorded. Code lives in [rotkonetworks/modgrad](https://github.com/rotkonetworks/modgrad).
 
 ## Summary
 
 | date | test | question | verdict |
 |---|---|---|---|
+| 2026-12-20 | [EM-0](/research/em0-felt-episodic) | Two-tier felt episodic memory (`Ctm<CmmMemory>` + `FeltEpisodicMemory` + `modgrad-mouth`, 3 seeds) | **PASS** (Q1–Q3), **NO BENEFIT** (Q4) |
 | 2026-12-17 | [Warlok CMM](/research/warlok-cmm) | *(exploratory, not pre-registered)* CMM at 20–60 Hz RL: 39 ablations, GLM-5/Kimi K3, 84-entrant ladder, frozen-LM bridge | **EXPLORATORY** (1-seed arms) |
 | 2026-11-04 | CMM-repro | Does `modgrad-ctm`'s CMM reproduce the CMM paper on sort length-generalisation and recall? | **NOT REPRODUCED** (sort **PASS**, recall **FAIL**) |
 | 2026-11-02 | T-sink | Is the chess CTM's sink coordinate an artifact a normalisation removes? | **NO** |
@@ -38,6 +39,9 @@ verdict as recorded. The code is not published yet.
 | 2026-10-10 | Graph vs block | Does a graph of CTM blocks beat one block? | **no difference** |
 
 ## Continuous Memory Machines
+
+**EM-0, two-tier felt episodic memory (2026-12-20): PASS (Q1–Q3), NO BENEFIT (Q4).**
+Pre-registered 3-seed test (`seeds = 0, 1, 2`, AMD RX 7600M XT) of `Ctm<CmmMemory>` archiving pure latent `ExperienceSnapshot`s (zero raw obs, zero labels inside `tokens`) into `FeltEpisodicMemory`, decoded through `modgrad-mouth` (`GatedXAttn`) by frozen `SmolLM2-360M-Instruct` over byte-for-byte identical prompts. **Q1 PASS:** `ARCHIVE-FELT@m2.0` `Δ_swap = +0.6032 ± 0.1928 nats`, counterfactual swap accuracy **78.8 ± 7.8%**. **Q2 PASS:** **+30.8 ± 4.4 pp** over `LIVE-CMM` (`47.9 ± 3.6%`) after 8 mixed distractors. **Q3 PASS:** **100.0%** vs **0.0%** FIFO at `m = 2.0` (`+78.8 ± 7.8 pp`), and **50.0%** vs **0.0%** at stress budget `m = 1.5` (`+42.5 ± 3.8 pp`). **Q4 (descriptive): NO BENEFIT** — inference-only `consolidate_reverse` trailed `ARCHIVE-FELT-NC@m2.0` (`82.5 ± 4.5%`) by `-0.0728 ± 0.0058 nats` `Δ_swap`. Full tables and closed-template overfitting caveats: [EM-0 Felt episodic memory](/research/em0-felt-episodic).
 
 **CMM-repro, synthetic paper reproduction (2026-11-04): NOT REPRODUCED (sort-lg PASS, recall FAIL).**
 Pre-registered reproduction of Regan et al. (arXiv 2610.07907), 3 seeds each, matched parameter budgets (`60K` sort-lg, `500K` recall).

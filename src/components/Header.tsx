@@ -1,7 +1,7 @@
 import { A, useLocation } from "@solidjs/router";
 import { createSignal, For, Show } from "solid-js";
 import Logo from "@/components/Logo";
-import { appUrl, nav, site } from "@/data/site";
+import { appUrl, nav } from "@/data/site";
 import { theme, toggleTheme } from "@/lib/theme";
 
 export default function Header() {
@@ -11,18 +11,11 @@ export default function Header() {
     !href.startsWith("http") && href !== "/" && loc.pathname.startsWith(href);
 
   return (
-    <header
-      class="sticky top-0 z-50 border-b border-line"
-      style={{
-        background: "color-mix(in srgb, var(--bg) 78%, transparent)",
-        "backdrop-filter": "blur(14px)",
-        "-webkit-backdrop-filter": "blur(14px)",
-      }}
-    >
-      <div class="container-page flex items-center justify-between h-[58px]">
-        <A href="/" class="flex items-center gap-2.5" onClick={() => setOpen(false)}>
+    <header class="site-header">
+      <div class="container-page flex items-center justify-between h-[62px]">
+        <A href="/" class="flex items-center gap-2.5 group" onClick={() => setOpen(false)}>
           <Logo size={26} id="mg-head" />
-          <span class="text-[1.06rem] font-600 tracking-tight">modgrad</span>
+          <span class="text-[1.08rem] font-600 tracking-tight" style={{ "font-family": "var(--display)" }}>modgrad</span>
         </A>
 
         <nav class="hidden md:flex items-center gap-1">
@@ -34,20 +27,25 @@ export default function Header() {
                   title={item.title}
                   target="_blank"
                   rel="noopener"
-                  class="px-3 py-1.5 text-[.92rem] text-dim hover:text-base transition-colors"
+                  class="px-3 py-1.5 rounded-md text-[.9rem] text-dim hover:text-base hover:bg-panel transition-colors"
                 >
                   {item.label} ↗
                 </a>
               ) : item.app ? (
-                // a full page load: /app/ is modgrad-server, not a route of this app
-                <a href={item.href} rel="external" class="px-3 py-1.5 text-[.92rem] text-dim hover:text-base transition-colors">
+                <a
+                  href={item.href}
+                  rel="external"
+                  title={item.title}
+                  class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[.9rem] text-dim hover:text-base hover:bg-panel transition-colors"
+                >
+                  <span class="live-dot" aria-hidden="true" />
                   {item.label}
                 </a>
               ) : (
                 <A
                   href={item.href}
-                  class="px-3 py-1.5 text-[.92rem] transition-colors"
-                  classList={{ "text-base": isActive(item.href), "text-dim hover:text-base": !isActive(item.href) }}
+                  class="px-3 py-1.5 rounded-md text-[.9rem] transition-colors hover:bg-panel"
+                  classList={{ "text-base bg-panel": isActive(item.href), "text-dim hover:text-base": !isActive(item.href) }}
                 >
                   {item.label}
                 </A>
@@ -62,8 +60,8 @@ export default function Header() {
           >
             {theme() === "dark" ? "☾" : "☀"}
           </button>
-          <a href={appUrl} rel="external" class="inline-flex btn btn-primary h-9 ml-2 px-4 text-[.88rem]">
-            Open app
+          <a href={`${appUrl}new`} rel="external" class="inline-flex btn btn-primary h-9 ml-2 px-4 text-[.86rem]">
+            Start tracking
           </a>
         </nav>
 
@@ -86,7 +84,8 @@ export default function Header() {
                     {item.label} ↗
                   </a>
                 ) : item.app ? (
-                  <a href={item.href} rel="external" class="py-2 text-dim">
+                  <a href={item.href} rel="external" class="py-2 text-dim inline-flex items-center gap-2">
+                    <span class="live-dot" aria-hidden="true" />
                     {item.label}
                   </a>
                 ) : (
@@ -97,8 +96,8 @@ export default function Header() {
               }
             </For>
             <div class="flex items-center gap-3 pt-2">
-              <a href={appUrl} rel="external" class="btn btn-primary h-10 flex-1 justify-center">
-                Open app
+              <a href={`${appUrl}new`} rel="external" class="btn btn-primary h-10 flex-1 justify-center">
+                Start tracking
               </a>
               <button onClick={toggleTheme} class="btn h-10 px-4" aria-label="toggle theme">
                 {theme() === "dark" ? "☾ dark" : "☀ light"}

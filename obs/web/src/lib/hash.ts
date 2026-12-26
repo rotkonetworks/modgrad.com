@@ -110,6 +110,10 @@ function parsePath(pathname: string, search: string): HashState {
     }
     return st;
   }
+  if (head === 'new') {
+    st.isNew = true;
+    return st;
+  }
   if (PORTAL_PATHS.has(head) || VIEW_TABS.has(head)) {
     st.view = head;
   }
@@ -144,7 +148,9 @@ export function formatURL(s: HashState): string {
   const encSeg = (v: string) => v.split('/').map(encodeURIComponent).join('/');
   const v = s.view && s.view !== 'board' ? s.view : null;
   let path = '/';
-  if (v === 'login' || v === 'account' || v === 'claim' || v === 'explore' || v === 'trials') {
+  if (s.isNew && !s.project && !s.run && !s.board && !v) {
+    path = '/new';
+  } else if (v === 'login' || v === 'account' || v === 'claim' || v === 'explore' || v === 'trials') {
     path = '/' + v;
   } else if (v === 'trial' && s.trial) {
     path = '/trials/' + encSeg(s.trial);
@@ -175,7 +181,7 @@ export { hash };
 
 /** Build a shareable href for a patched route state (keeps <a href> clean and native). */
 export function hrefFor(patch: Partial<HashState>): string {
-  const next: HashState = { ...hash(), ...patch, isNew: false };
+  const next: HashState = { ...hash(), ...patch, isNew: patch.isNew ?? false };
   return formatURL(next);
 }
 
@@ -185,7 +191,7 @@ export const targetKey = (s: HashState): string => JSON.stringify([s.run, s.proj
 /** Update route (clean History API path when served over HTTP; legacy hash fallback otherwise).
  *  `push` defaults to true so browser Back/Forward works naturally. */
 export function setHash(patch: Partial<HashState>, push = true): void {
-  const next: HashState = { ...hash(), ...patch, isNew: false };
+  const next: HashState = { ...hash(), ...patch, isNew: patch.isNew ?? false };
   const url = formatURL(next);
   if (push) history.pushState(null, '', url); else history.replaceState(null, '', url);
   setHashSig(next);

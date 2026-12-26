@@ -1,9 +1,13 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#FAF8F3" />
+  <meta name="theme-color" content="#090A0F" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
 
   <title>modgrad — Recurrent brains and memory for robotics and bots</title>
   <meta name="description" content="Continuous Thought and Memory Machines in Rust and WebAssembly for robotics and real-time bots: sub-millisecond 20–60 Hz control, felt episodic memory, pre-registered verdicts, live demos, and a free wandb-compatible tracker." />
@@ -26,10 +30,10 @@
   <meta name="twitter:image" content="https://modgrad.com/og.png" />
 
   <script>
-    // Set theme before first paint to avoid a flash.
+    // Set theme before first paint to avoid a flash (dark default).
     try {
       var t = localStorage.getItem('theme');
-      if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+      document.documentElement.dataset.theme = (t === 'light' || t === 'dark') ? t : 'dark';
     } catch (e) {}
   </script>
 </head>

@@ -102,10 +102,13 @@ export default function Header() {
         <button type="button" class="wideonly" title="re-fetch the index and data" aria-label="reload the index and data" onClick={() => { void reloadIndex(indexURL(hash().project, hash().run)); void refreshProjects(); }}>reload</button>
         <button type="button" class="wideonly" title="cycle theme: auto / light / dark" aria-label={'theme: ' + themeMode() + ', click to cycle'} onClick={cycleTheme}>theme: {themeMode()}</button>
         <Show when={available()}>
+          <a href={hrefFor({ isNew: true, project: null, run: null, board: null, view: null, panel: null, user: null, trial: null })} class="newboardlink"
+            title="Start a fresh zero-signup tracking board with a ready-to-paste WANDB token"
+            onClick={(e) => { e.preventDefault(); setHash({ isNew: true, project: null, run: null, board: null, view: null, panel: null, user: null, trial: null }, true); }}>+ New board</a>
           <a href={hrefFor({ view: 'explore', project: null, run: null, board: null, panel: null, user: null, trial: null })} classList={{ explorelink: true, on: portalView() === 'explore' }} aria-current={portalView() === 'explore' ? 'page' : undefined}
-            title="public boards: what people track here" onClick={(e) => { e.preventDefault(); goExplore(); }}>Explore</a>
+            title="Public boards: live training runs shared by the community" onClick={(e) => { e.preventDefault(); goExplore(); }}>Explore</a>
           <a href={hrefFor({ view: 'trials', project: null, run: null, board: null, panel: null, user: null, trial: null })} classList={{ explorelink: true, on: portalView() === 'trials' || portalView() === 'trial' }} aria-current={portalView() === 'trials' || portalView() === 'trial' ? 'page' : undefined}
-            title="trials: tasks anyone can try to improve, checked by others" onClick={(e) => { e.preventDefault(); goTrials(); }}>Trials</a>
+            title="Trials: tasks anyone can try to improve, checked by others" onClick={(e) => { e.preventDefault(); goTrials(); }}>Trials</a>
         </Show>
         <AccountButton />
         <nav class="tabs" aria-label="views">

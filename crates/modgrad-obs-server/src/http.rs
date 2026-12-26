@@ -674,7 +674,7 @@ fn content_type(p: &std::path::Path) -> &'static str {
 /// Paths the app routes itself (the sign-in links point at `/login`);
 /// they serve the same page as `/`.
 const APP_PATHS: &[&str] = &[
-    "login", "account", "claim", "explore", "trials",
+    "login", "account", "claim", "explore", "trials", "new",
     "runs", "arrays", "cross", "samples", "evals", "chase", "research",
 ];
 
@@ -717,7 +717,7 @@ fn is_spa_route(rel: &str) -> bool {
 const NOT_ENTITIES: &[&str] = &[
     "api", "auth", "files", "graphql", "mcp", "docs", "assets", "pkg", "pkg-mt",
     "runs", "boards", "login", "account", "claim", "static",
-    "p", "r", "b", "u", "explore", "trials", "arrays", "cross", "samples", "evals", "chase", "research",
+    "p", "r", "b", "u", "explore", "trials", "new", "arrays", "cross", "samples", "evals", "chase", "research",
 ];
 
 /// The board a link printed by the `wandb` SDK means, as a path relative to that link

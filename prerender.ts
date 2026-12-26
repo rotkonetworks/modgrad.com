@@ -53,18 +53,18 @@ const DEFAULT_DESC = siteCopy.description;
 const h = esc;
 const p = (t: string) => `<p>${h(t)}</p>`;
 const homeBody =
-  `<main data-prerender><h1>${h(hero.h1)}</h1>${p(hero.sub)}` +
-  `<p><a href="${hero.primaryHref}">${h(hero.primary)}</a> · <a href="${hero.secondaryHref}">${h(hero.secondary)}</a></p>` +
-  `<h2>${h(evidence.h2)}</h2>` +
-  evidence.cards.map((c) => `<h3>${h(c.title)}</h3>${p(c.body)}<p><a href="${c.href}">${h(c.link)}</a></p>`).join("") +
-  `<h2>${h(open.h2)}</h2>${open.body.map(p).join("")}<p><a href="${open.link[1]}">${h(open.link[0])}</a></p>` +
+  `<main data-prerender><h1>${h(hero.h1Start + hero.h1Accent)}</h1>${p(hero.sub)}` +
+  `<p><a href="${hero.primaryHref}">${h(hero.primary)}</a> · <a href="${hero.exploreHref}">${h(hero.explore)}</a> · <a href="${hero.secondaryHref}">${h(hero.secondary)}</a></p>` +
   `<h2 id="${track.id}">${h(track.h2)}</h2>${p(track.sub)}` +
-  `<p>${h(track.stepGet)} <a href="${track.primaryHref}">${h(track.primary)}</a></p>` +
-  `<p>${h(track.stepRun)}</p><pre><code>${h(track.run)}</code></pre>${p(track.note)}` +
+  `<p><a href="${track.primaryHref}">${h(track.primary)}</a></p>` +
+  `<pre><code>${h(track.run)}</code></pre>${p(track.note)}` +
   `<figure><img src="${track.shot}" alt="${h(track.shotAlt)}" width="1400" height="860"><figcaption>${h(track.shotCaption)}</figcaption></figure>` +
   `<ul>${track.works.map(([a, b, c]) => `<li><strong><a href="${c}">${h(a)}</a></strong> ${h(b)}</li>`).join("")}</ul>` +
   track.details.map(p).join("") +
-  `<h2>${h(status.h2)}</h2>${status.body.map(p).join("")}` +
+  `<h2>${h(evidence.h2)}</h2>${p(evidence.sub)}` +
+  evidence.cards.map((c) => `<h3>${h(c.title)}</h3>${p(c.body)}<p><a href="${c.href}">${h(c.link)}</a></p>`).join("") +
+  `<h2>${h(open.h2)}</h2>${p(open.body)}<p><a href="${open.link[1]}">${h(open.link[0])}</a></p>` +
+  `<h2>${h(status.h2)}</h2>${p(status.body)}` +
   `<p><a href="${status.issues[1]}">${h(status.issues[0])}</a></p></main>`;
 emit("/", variant(siteCopy.title, DEFAULT_DESC, "/").replace('<div id="app"></div>', `<div id="app">${homeBody}</div>`));
 

@@ -25,6 +25,7 @@ export const appUrl = `${APP}/`;
 /** Primary header navigation. External links carry `ext: true`. "Open app" (and sign-in,
  *  which lives inside the app) is the header's button, not a nav item. */
 export const nav: readonly { label: string; href: string; ext?: boolean; app?: boolean; title?: string }[] = [
+  { label: "Explore", href: `${APP}/explore`, app: true, title: "Live public training boards on app.modgrad.com" },
   { label: "Docs", href: "/docs" },
   { label: "Research", href: "/research" },
   { label: "Demos", href: "/demos" },

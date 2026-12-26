@@ -10,7 +10,8 @@ const cols: { title: string; links: Link[] }[] = [
   {
     title: "Product",
     links: [
-      { label: "Open app", href: appUrl, app: true },
+      { label: "Start tracking", href: `${appUrl}new`, app: true },
+      { label: "Explore boards", href: `${appUrl}explore`, app: true },
       { label: "Docs", href: "/docs" },
       { label: "Rust SDK", href: "/docs/sdk" },
       { label: "Pricing", href: "/docs/limits" },

@@ -87,10 +87,11 @@ export default function PublicBoards() {
                 <Show when={b.series}>
                   {(s) => (
                     <figure class="mt-1">
-                      <svg viewBox="0 0 240 48" preserveAspectRatio="none" class="w-full h-12 block text-dim" role="img" aria-label={`${s().key} over training`}>
-                        <polyline points={points(s().step, s().value, 240, 48)} fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linejoin="round" />
+                      <svg viewBox="0 0 240 48" preserveAspectRatio="none" class="w-full h-12 block" role="img" aria-label={`${s().key} over training`}>
+                        <polyline points={`1,47 ${points(s().step, s().value, 240, 48)} 239,47`} fill="color-mix(in srgb, var(--accent) 14%, transparent)" stroke="none" />
+                        <polyline points={points(s().step, s().value, 240, 48)} fill="none" stroke="var(--accent)" stroke-width="1.7" vector-effect="non-scaling-stroke" stroke-linejoin="round" />
                       </svg>
-                      <figcaption class="mono text-[.75rem] text-mute truncate">{s().key}</figcaption>
+                      <figcaption class="mono text-[.74rem] text-mute truncate mt-1">{s().key}</figcaption>
                     </figure>
                   )}
                 </Show>

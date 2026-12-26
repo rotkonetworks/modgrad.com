@@ -681,3 +681,21 @@ tr.is-live td:first-child { box-shadow: inset 3px 0 0 #22c55e; }
 .dimlink { color: inherit; opacity: .78; text-decoration: none; }
 .dimlink:hover { opacity: 1; text-decoration: underline; }
 .controls button.on, .brow button.on { background: var(--fg, #fff); color: var(--bg, #0b0d12); border-color: transparent; }
+/* Welcome quickstart card, Explore header bar, and header + New board CTA */
+.newboardlink { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 6px; border: 1px solid var(--accent, #22c55e); background: color-mix(in srgb, var(--accent, #22c55e) 14%, transparent); color: var(--accent, #22c55e); font-weight: 600; font-size: 12px; text-decoration: none; white-space: nowrap; }
+.newboardlink:hover { background: color-mix(in srgb, var(--accent, #22c55e) 24%, transparent); }
+.explore-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.explore-head h2 { margin: 0 0 4px; }
+.explore-head .note { margin: 0; }
+.welcome-rich { max-width: 720px; margin: 40px auto; text-align: left; }
+.welcome-lead { margin: 8px 0 18px; color: var(--dim, #a0a8b8); line-height: 1.5; }
+.welcome-qs { margin: 20px 0 16px; border: 1px solid var(--line, #2a2f3a); border-radius: 10px; background: var(--panel, rgba(127,127,127,.06)); overflow: hidden; }
+.welcome-tabs { display: flex; align-items: center; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--line, #2a2f3a); }
+.welcome-tabs .sp { flex: 1; }
+.welcome-tabs button { border: 1px solid transparent; background: transparent; color: var(--dim, #a0a8b8); border-radius: 6px; padding: 3px 9px; font-size: 12px; cursor: pointer; }
+.welcome-tabs button.on { background: var(--fg, #fff); color: var(--bg, #0b0d12); font-weight: 600; }
+.welcome-tabs .copybtn { border: 1px solid var(--line, #3a404d); color: inherit; }
+.welcome-code { margin: 0; padding: 12px 14px; font-size: 12.5px; line-height: 1.55; overflow-x: auto; }
+.welcome-hint { padding: 8px 14px; border-top: 1px solid var(--line, #2a2f3a); font-size: 12px; }
+.btn.btn-primary { border-color: var(--accent, #22c55e); background: var(--accent, #22c55e); color: #07110b; font-weight: 600; text-decoration: none; }
+.btn.btn-primary:hover { filter: brightness(1.06); }
